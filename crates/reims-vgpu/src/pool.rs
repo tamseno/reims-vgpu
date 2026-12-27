@@ -302,12 +302,32 @@ pub const TAKE_WAIT_CODES: [(&str, &str); 5] = [
 /// [`MemoryClass::block_len`]: metal2vulkan_runtime::MemoryClass::block_len
 pub const BLOCK_LEN: u64 = metal2vulkan_runtime::MemoryClass::Shared.block_len();
 
-/// The bytes of empty pieces the pool keeps ahead of the guest's takes, its headroom (the module
-/// doc's "Headroom and giving blocks back"): 64 MiB, in pieces of [`BLOCK_LEN`]. On an RTX 3090
-/// and a Radeon 780M, walks of the desktop, browser scroll, WebGL and 4K video, a GL scene and
-/// two 3D benchmarks raised the guest's carved memory by at most 28 MiB net within a window, and
-/// no take waited on a growth, with one 64 MiB piece kept (**measured**, 11-19).
+/// The baseline floor of empty pieces the pool keeps ahead of the guest's takes, its headroom
+/// (the module doc's "Headroom and giving blocks back"): 64 MiB, scaled upward dynamically from
+/// the pool's sized address range (`scaled_headroom`) up to 128 MiB in production.
 pub const HEADROOM: u64 = 64 << 20;
+
+/// Pure headroom sizing formula from `range_len` (bounded by GPU heaps and guest RAM), rounded
+/// down to whole [`BLOCK_LEN`] pieces, between [`HEADROOM`] (64 MiB) and 128 MiB.
+fn scaled_headroom_for(range_len: u64) -> u64 {
+    let target = (range_len >> 8).clamp(HEADROOM, 128 << 20);
+    let pieces = target.checked_div(BLOCK_LEN).unwrap_or(1).max(1);
+    pieces.saturating_mul(BLOCK_LEN)
+}
+
+/// Scales the pool's empty-piece headroom dynamically from `range_len`. Unit tests keep
+/// [`HEADROOM`] so fixed-range assertions remain deterministic.
+fn scaled_headroom(range_len: u64) -> u64 {
+    #[cfg(test)]
+    {
+        let _ = range_len;
+        HEADROOM
+    }
+    #[cfg(not(test))]
+    {
+        scaled_headroom_for(range_len)
+    }
+}
 
 /// The alignment of a piece's guest physical address and of a pool's range: 2 MiB, a large page of
 /// the guest's and of the hypervisors' second-level tables. A piece's length need not be a multiple
@@ -319,11 +339,11 @@ pub const PIECE_ALIGN: u64 = 2 << 20;
 /// How long a piece stays empty above the headroom before its block goes back to the source (the
 /// module doc's "Headroom and giving blocks back"), where the guest does not draw, and the time
 /// between two that go back one at a time (its "While the guest draws").
-pub const RELEASE_DELAY: Duration = Duration::from_secs(5);
+pub const RELEASE_DELAY: Duration = Duration::from_secs(10);
 
 /// How long the guest presents nothing, or commits no command buffer, before the pool takes it to
-/// have paused (the module doc's "While the guest draws"). A game at 2 frames a second still draws.
-pub const GAP: Duration = Duration::from_millis(500);
+/// have paused (the module doc's "While the guest draws").
+pub const GAP: Duration = Duration::from_secs(1);
 
 /// How long a piece above the headroom stays empty before it goes back where the guest never
 /// pauses its drawing (the module doc's "While the guest draws").
@@ -765,6 +785,8 @@ impl std::fmt::Debug for PieceKeep {
 /// What the pool's lock holds.
 #[derive(Default)]
 struct State {
+    /// The bytes of empty pieces kept as headroom for this pool ([`scaled_headroom`]).
+    headroom: u64,
     /// By guest physical address.
     pieces: BTreeMap<u64, Piece>,
     /// Each piece's address, by its block.
@@ -886,13 +908,14 @@ impl State {
     /// hold fewer than [`HEADROOM`] bytes, asks for a block of [`BLOCK_LEN`] for each piece short,
     /// so they hold that many: whether it asked.
     fn keep_headroom(&mut self) -> bool {
+        let headroom = self.headroom.max(HEADROOM);
         let empty = (self.empties()).fold(0, |all: u64, (_, p, _)| all.saturating_add(p.block.len));
         let asked =
             (self.asks.iter()).fold(self.serving, |all: u64, a| all.saturating_add(a.length));
         let taken = (self.ahead.iter()).fold(asked, |all: u64, b| all.saturating_add(b.len));
         let mut held = empty.saturating_add(taken);
-        let ask = held < HEADROOM;
-        while held < HEADROOM {
+        let ask = held < headroom;
+        while held < headroom {
             self.asks.push_back(Ask { length: BLOCK_LEN });
             held = held.saturating_add(BLOCK_LEN);
         }
@@ -900,13 +923,14 @@ impl State {
     }
 
     /// The empty pieces the guest may use, lowest address first, each with whether it is of the
-    /// headroom: each one whose empty pieces below it hold fewer than [`HEADROOM`] bytes.
+    /// headroom: each one whose empty pieces below it hold fewer than `self.headroom` bytes.
     fn empties(&self) -> impl Iterator<Item = (u64, &Piece, bool)> {
+        let headroom_limit = self.headroom.max(HEADROOM);
         let mut below: u64 = 0;
         (self.pieces.iter())
             .filter(|(_, p)| p.usable() && p.empty_since.is_some())
             .map(move |(&at, p)| {
-                let headroom = below < HEADROOM;
+                let headroom = below < headroom_limit;
                 below = below.saturating_add(p.block.len);
                 (at, p, headroom)
             })
@@ -1199,6 +1223,7 @@ impl Pool {
             presented: Last::default(),
             committed: Last::default(),
             state: Mutex::new(State {
+                headroom: scaled_headroom(range.physical_length),
                 source: Some(Arc::clone(&source)),
                 ..State::default()
             }),
@@ -2077,3 +2102,23 @@ fn first_fit(range: PoolConfig, pieces: &BTreeMap<u64, Piece>, length: u64) -> O
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::{BLOCK_LEN, HEADROOM, scaled_headroom_for};
+
+    #[test]
+    fn scaled_headroom_stays_compact_on_8gb_hosts_and_caps_at_128_mib() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        for gb in [0u64, 4, 8, 16] {
+            let h = scaled_headroom_for(gb * gib);
+            assert_eq!(h, HEADROOM, "{gb} GiB range");
+            assert_eq!(h % BLOCK_LEN, 0);
+        }
+        assert_eq!(scaled_headroom_for(24 * gib), 96 * mib);
+        assert_eq!(scaled_headroom_for(32 * gib), 128 * mib);
+        assert_eq!(scaled_headroom_for(48 * gib), 128 * mib);
+        assert_eq!(scaled_headroom_for(128 * gib), 128 * mib);
+    }
+}

@@ -169,7 +169,6 @@ use crate::graphics::decode::answers::Answer;
 use crate::graphics::decode::early::EarlyBuffers;
 use crate::graphics::decode::prepass::{Ahead, Prepass, WalkEnd};
 use crate::graphics::decode::shares::ListenSink;
-use crate::graphics::decode::surface_pages::PagesOf;
 use crate::graphics::decode::worker::{Job, Settle, Unsettled, Worker};
 use crate::graphics::decode::{
     AheadSinks, Begun, CacheImports, CompiledPipeline, CompletionSink, DecodeError, Decoders,
@@ -4902,10 +4901,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             // earlier one, which is held off until the view is made (`decode::surface_pages`, "An
             // import over pages imported already"); outside the reset gate too.
             let held = (me.imports_write)
-                .then(|| me.decoder().imports_anew(&pages, &runs, flags))
+                .then(|| me.decoder().imports_anew_and_importers(&pages, &runs, flags))
                 .flatten()
-                .map(|over| {
-                    let contexts = me.hold_importers(&over);
+                .map(|(over, contexts)| {
+                    let contexts = me.hold_importers(&contexts);
                     (contexts, me.decoder().hold_surface_writers(&over))
                 });
             let wants_address = answer.wants_address();
@@ -4974,15 +4973,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     /// counted. Called outside the reset gate and with no lock held; the jobs of other blocks and
     /// the messages of other contexts wait for none of it but ring 0's, behind a message of such
     /// a context there.
-    fn hold_importers(&self, over: &PagesOf) -> Vec<Settle> {
+    fn hold_importers(&self, contexts: &[u32]) -> Vec<Settle> {
+        if contexts.is_empty() {
+            return Vec::new();
+        }
         let decoder = self.decoder();
-        let contexts = decoder.importers(over);
         let begun = self.pool.now();
         let held = (contexts.iter())
             .map(|&context| (self.pages_buffers).begin(pages_context(context), 0, begun))
             .collect();
         let (ended, ends) = std::sync::mpsc::channel();
-        for &context in &contexts {
+        for &context in contexts {
             let ended = ended.clone();
             let told = Box::new(move || {
                 let _ = ended.send(());

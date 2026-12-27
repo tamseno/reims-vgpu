@@ -103,16 +103,25 @@ impl ApiPlatform for RtPlatform {
         Some(Arc::new(import_view))
     }
 
-    /// On Windows, whose kernel probes the pages a driver imports by their pointer: the first byte
-    /// of each is read and written back, at every import of them (**measured** on an Intel GPU;
-    /// `graphics::decode::surface_cache::shapes`, "The hold"), whichever driver asks, as far as
-    /// measured. So a second import of pages undoes the GPU's writes through the first too. Not on
-    /// Linux: with the GPU filling pages through one import while a second of them was made, none
-    /// of 18,419 rounds lost a byte on RADV (Radeon 780M) nor of 7,127 on NVIDIA's driver
-    /// (RTX 2080), nor did a CPU's write during the import on either (**measured**). Not run on
-    /// ANV, nor on macOS.
+    /// Whether importing host pages by pointer writes to those pages during `vkAllocateMemory`.
+    ///
+    /// On Windows, the kernel's `MmProbeAndLockPages` / WDDM lock path may read and write back
+    /// the first byte of each page on some drivers (**measured** on Intel UHD; see
+    /// `graphics::decode::surface_cache::shapes`, "The hold"). Rather than unconditionally
+    /// assuming every Windows driver clobbers imported pages (which disables
+    /// `RGFX_FEATURE_IMPORT_ADDRESSES_LATER` and stalls `SURFACE_PAGES` on every view import),
+    /// probe the live Vulkan device once at startup using `VirtualAlloc(MEM_WRITE_WATCH)`, a
+    /// sentinel pattern check, and a concurrent byte-0 writer check across real
+    /// `import_host_memory` calls. Returns `false` only if all three checks prove clean.
     fn imports_write_pages(&self) -> bool {
-        cfg!(windows)
+        #[cfg(windows)]
+        {
+            probe_imports_write_pages(self)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     /// The process's default device, or the device whose registry ID is `id`
@@ -355,4 +364,376 @@ fn lease_guest_ram(map: &MemoryMap) -> Box<dyn Any + Send + Sync> {
         })
     });
     Box::new((reims_vgpu_vulkan::os::lease_guest_memory(files), held))
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct WindowsImportProbe {
+    writes_pages: bool,
+    dirty_pages: usize,
+    sentinel_ok: bool,
+    concurrent_lost_writes: u64,
+    concurrent_writes: u64,
+    import_failed: bool,
+}
+
+/// One-shot Windows startup probe determining whether `VK_EXT_external_memory_host`
+/// (`import_host_memory`) writes to imported host pages (e.g. via non-atomic `*p = *p` page
+/// probing in `MmProbeAndLockPages`). Cached process-wide once a device is probed; falls back
+/// conservatively to `true` if allocation, device open, or import fails.
+#[cfg(windows)]
+fn probe_imports_write_pages(platform: &RtPlatform) -> bool {
+    static PROBED: OnceLock<bool> = OnceLock::new();
+    if let Some(&cached) = PROBED.get() {
+        return cached;
+    }
+    let Some(device) = platform.system_default_device() else {
+        return true;
+    };
+    let report = run_windows_import_probe(&device, false);
+    drop(device);
+    *PROBED.get_or_init(|| report.writes_pages)
+}
+
+/// Executes the three-stage Windows host-memory import probe on `device`:
+/// 1. `MEM_WRITE_WATCH` dirty-page tracking across an `import_host_memory` round (detects even a
+///    same-value `*p = *p` kernel write-back in ~5 ms).
+/// 2. Full 64 KiB non-zero sentinel verification after import + release.
+/// 3. Concurrent CPU writer hammering byte 0 of all 16 pages with continuous per-page expected
+///    value verification (zero blind window — catches any non-atomic read-modify-write clobber
+///    directly). Skipped in production if stage 1/2 already proved `writes_pages == true` so VM
+///    startup stays fast (~5 ms); always executed when `force_concurrent` is set or stage 1/2 is
+///    clean.
+#[cfg(windows)]
+fn run_windows_import_probe(
+    device: &<RtPlatform as Platform>::Device,
+    force_concurrent: bool,
+) -> WindowsImportProbe {
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use parking_lot::{Condvar, Mutex};
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const WRITE_WATCH_FLAG_RESET: u32 = 0x01;
+
+    const PAGE_LEN: usize = 4096;
+    const PAGES: usize = 16;
+    const PROBE_LEN: usize = PAGE_LEN * PAGES;
+    const CONCURRENT_ROUNDS: usize = 256;
+    const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+    let failed = || WindowsImportProbe {
+        writes_pages: true,
+        dirty_pages: 0,
+        sentinel_ok: false,
+        concurrent_lost_writes: 0,
+        concurrent_writes: 0,
+        import_failed: true,
+    };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32)
+        -> *mut c_void;
+        fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+        fn ResetWriteWatch(base: *mut c_void, region_size: usize) -> u32;
+        fn GetWriteWatch(
+            flags: u32,
+            base: *mut c_void,
+            region_size: usize,
+            addresses: *mut *mut c_void,
+            count: *mut usize,
+            granularity: *mut u32,
+        ) -> u32;
+    }
+
+    struct ProbeMemory {
+        ptr: NonNull<u8>,
+    }
+
+    impl Drop for ProbeMemory {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was returned by `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT, ...)`.
+            let _ = unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    let wait_release = |done: &Arc<(Mutex<bool>, Condvar)>| -> bool {
+        let mut finished = done.0.lock();
+        if !*finished {
+            let _ = done.1.wait_for(&mut finished, RELEASE_WAIT);
+        }
+        *finished
+    };
+
+    // SAFETY: allocates 64 KiB of private read-write memory with write-watch tracking.
+    let raw = unsafe {
+        VirtualAlloc(
+            std::ptr::null_mut(),
+            PROBE_LEN,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        )
+    };
+    let Some(ptr) = NonNull::new(raw.cast::<u8>()) else {
+        log::info!(
+            "Windows host-memory import probe: VirtualAlloc(MEM_WRITE_WATCH) failed ({}); \
+             assuming imports_write_pages=true",
+            std::io::Error::last_os_error()
+        );
+        return failed();
+    };
+    let mem = ProbeMemory { ptr };
+
+    // Stage 1 & 2: fill deterministic non-zero sentinels, reset write-watch, import once, drop,
+    // wait for release, then query write-watch and verify all bytes.
+    // SAFETY: `mem.ptr` owns `PROBE_LEN` writable bytes and no other thread touches them yet.
+    let slice = unsafe { std::slice::from_raw_parts_mut(mem.ptr.as_ptr(), PROBE_LEN) };
+    for (idx, byte) in slice.iter_mut().enumerate() {
+        *byte = ((idx ^ 0xA5) & 0xFF) as u8;
+    }
+    // SAFETY: valid `MEM_WRITE_WATCH` allocation base and exact byte size.
+    let reset_status = unsafe { ResetWriteWatch(mem.ptr.as_ptr().cast(), PROBE_LEN) };
+    if reset_status != 0 {
+        log::info!(
+            "Windows host-memory import probe: ResetWriteWatch failed ({reset_status}); \
+             assuming imports_write_pages=true"
+        );
+        return failed();
+    }
+
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal = Arc::clone(&released);
+    let release_cb: Box<dyn FnOnce() + Send> = Box::new(move || {
+        *signal.0.lock() = true;
+        signal.1.notify_all();
+    });
+    // SAFETY: `mem.ptr` is 64 KiB-aligned, mapped read-write for `PROBE_LEN`, and kept mapped
+    // until `release_cb` fires (or leaked on timeout).
+    let imported = unsafe {
+        device
+            .rt()
+            .import_host_memory(mem.ptr, PROBE_LEN as u64, Some(release_cb))
+    };
+    let Ok((block, _memory_type)) = imported else {
+        log::info!(
+            "Windows host-memory import probe: import_host_memory unavailable; \
+             assuming imports_write_pages=true"
+        );
+        return failed();
+    };
+    drop(block);
+    if !wait_release(&released) {
+        log::warn!(
+            "Windows host-memory import probe: timed out waiting for import release; \
+             assuming imports_write_pages=true"
+        );
+        std::mem::forget(mem);
+        return failed();
+    }
+
+    let mut dirty_addrs = [std::ptr::null_mut::<c_void>(); PAGES * 2];
+    let mut dirty_count = dirty_addrs.len();
+    let mut granularity = 0u32;
+    // SAFETY: valid `MEM_WRITE_WATCH` region and live output buffers.
+    let watch_status = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            mem.ptr.as_ptr().cast(),
+            PROBE_LEN,
+            dirty_addrs.as_mut_ptr(),
+            &mut dirty_count,
+            &mut granularity,
+        )
+    };
+    if watch_status != 0 {
+        log::info!(
+            "Windows host-memory import probe: GetWriteWatch failed ({watch_status}); \
+             assuming imports_write_pages=true"
+        );
+        return failed();
+    }
+
+    // SAFETY: `mem.ptr` is still exclusively owned after `release_cb` completed.
+    let sentinel_ok = unsafe { std::slice::from_raw_parts(mem.ptr.as_ptr(), PROBE_LEN) }
+        .iter()
+        .enumerate()
+        .all(|(idx, &byte)| byte == ((idx ^ 0xA5) & 0xFF) as u8);
+
+    if (!sentinel_ok || dirty_count > 0) && !force_concurrent {
+        let report = WindowsImportProbe {
+            writes_pages: true,
+            dirty_pages: dirty_count,
+            sentinel_ok,
+            concurrent_lost_writes: 0,
+            concurrent_writes: 0,
+            import_failed: false,
+        };
+        log::info!(
+            "Windows host-memory import probe: dirty_pages={}/{PAGES}, sentinel_ok={} \
+             (write-watch proved kernel page-write) -> imports_write_pages=true",
+            report.dirty_pages,
+            report.sentinel_ok
+        );
+        return report;
+    }
+
+    // Stage 3: concurrent byte-0 writer check across `CONCURRENT_ROUNDS` back-to-back imports.
+    // Tracks the exact expected value per page across iterations so there is zero blind window
+    // if the kernel performs a non-atomic `*p = *p` read-modify-write back at any point.
+    let stop = Arc::new(AtomicBool::new(false));
+    let lost_writes = Arc::new(AtomicU64::new(0));
+    let total_writes = Arc::new(AtomicU64::new(0));
+    let base_addr = mem.ptr.as_ptr() as usize;
+    let mut all_released = true;
+    let writer_stop = Arc::clone(&stop);
+    let writer_lost = Arc::clone(&lost_writes);
+    let writer_total = Arc::clone(&total_writes);
+    let writer = crate::singleton::spawn_off_wake_path(
+        "reims-vgpu.import-probe".to_owned(),
+        move || {
+            let mut expected = [0u64; PAGES];
+            for (page, slot) in expected.iter_mut().enumerate() {
+                let init = (page as u64).wrapping_add(1);
+                let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
+                // SAFETY: `base_addr + page * PAGE_LEN` is 4 KiB-aligned inside `mem`.
+                unsafe { (&*word_ptr).store(init, Ordering::Relaxed) };
+                *slot = init;
+            }
+            let mut writes: u64 = 0;
+            while !writer_stop.load(Ordering::Relaxed) {
+                for (page, slot) in expected.iter_mut().enumerate() {
+                    let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
+                    // SAFETY: `base_addr + page * PAGE_LEN` is 4 KiB-aligned inside `mem`,
+                    // kept live until after this thread is joined.
+                    let word = unsafe { &*word_ptr };
+                    let observed = word.load(Ordering::Relaxed);
+                    if observed != *slot {
+                        writer_lost.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let next = slot.wrapping_add(1);
+                    word.store(next, Ordering::Relaxed);
+                    *slot = next;
+                    writes = writes.wrapping_add(1);
+                }
+            }
+            for (page, &slot) in expected.iter().enumerate() {
+                let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
+                // SAFETY: `mem` is still live until after this thread joins.
+                let observed = unsafe { (&*word_ptr).load(Ordering::Relaxed) };
+                if observed != slot {
+                    writer_lost.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            writer_total.store(writes, Ordering::Relaxed);
+        },
+    );
+    let mut import_failed = false;
+    if let Ok(handle) = writer {
+        for _ in 0..CONCURRENT_ROUNDS {
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let signal = Arc::clone(&done);
+            let cb: Box<dyn FnOnce() + Send> = Box::new(move || {
+                *signal.0.lock() = true;
+                signal.1.notify_all();
+            });
+            // SAFETY: `mem.ptr` stays live until after `done` fires (or `mem` is forgotten).
+            let res = unsafe {
+                device
+                    .rt()
+                    .import_host_memory(mem.ptr, PROBE_LEN as u64, Some(cb))
+            };
+            match res {
+                Ok((blk, _)) => {
+                    drop(blk);
+                    if !wait_release(&done) {
+                        all_released = false;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    import_failed = true;
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    } else {
+        import_failed = true;
+    }
+
+    if !all_released {
+        std::mem::forget(mem);
+        log::warn!(
+            "Windows host-memory import probe: concurrent round timed out waiting for release; \
+             assuming imports_write_pages=true"
+        );
+        return failed();
+    }
+
+    let lost = lost_writes.load(Ordering::Relaxed);
+    let writes = total_writes.load(Ordering::Relaxed);
+    let report = WindowsImportProbe {
+        writes_pages: import_failed || !sentinel_ok || dirty_count > 0 || lost > 0,
+        dirty_pages: dirty_count,
+        sentinel_ok,
+        concurrent_lost_writes: lost,
+        concurrent_writes: writes,
+        import_failed,
+    };
+    log::info!(
+        "Windows host-memory import probe: dirty_pages={}/{PAGES}, sentinel_ok={}, \
+         concurrent_lost_writes={} across {} writes / {CONCURRENT_ROUNDS} rounds, \
+         import_failed={} -> imports_write_pages={}",
+        report.dirty_pages,
+        report.sentinel_ok,
+        report.concurrent_lost_writes,
+        report.concurrent_writes,
+        report.import_failed,
+        report.writes_pages
+    );
+    report
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Runs the empirical Windows host-memory import probe against the live Vulkan device (when
+    /// present) and verifies conservative fallback on devices lacking `VK_EXT_external_memory_host`
+    /// as well as consistent caching across repeated calls.
+    #[test]
+    fn windows_import_probe_completes_and_caches() {
+        let platform = RtPlatform::process();
+        let Some(device) = platform.system_default_device() else {
+            // Headless / CI hosts without a Vulkan GPU must conservatively assume page writes.
+            assert!(platform.imports_write_pages());
+            return;
+        };
+        let report = run_windows_import_probe(&device, true);
+        eprintln!("windows_import_probe report: {report:?}");
+        if report.import_failed {
+            // GPUs lacking `VK_EXT_external_memory_host` must fall back conservatively to true.
+            assert!(
+                report.writes_pages,
+                "failed import probe must fall back conservatively to imports_write_pages=true"
+            );
+        } else {
+            assert!(report.sentinel_ok, "sentinel bytes corrupted");
+        }
+        drop(device);
+        let first = platform.imports_write_pages();
+        let second = platform.imports_write_pages();
+        assert_eq!(first, second, "probe result must be cached consistently");
+        assert_eq!(first, report.writes_pages);
+        let _ = platform.let_go_of_devices(std::time::Duration::from_secs(5));
+    }
 }

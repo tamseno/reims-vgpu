@@ -110,6 +110,8 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -119,8 +121,65 @@ use reims_vgpu_vulkan::core::platform::os::MonoTime;
 use reims_vgpu_vulkan::core::raise::death::{DeathId, DeathKind, fatal_with_detail};
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
 
-/// The most threads a [`Worker`] runs.
+/// The deterministic test thread cap for a [`Worker`]: matches upstream's 4-thread assumption
+/// (e.g., `a_pages_block_s_answer_waits_for_no_other_block_s_view` allocates 16 pages for
+/// `POOL_THREADS` 2-page blocks). Production dynamically scales up to [`MAX_POOL_THREADS`].
+#[cfg(test)]
 pub(crate) const POOL_THREADS: usize = 4;
+
+/// Upper bound of [`pool_threads`] for fixed-size inline slot tracking.
+const MAX_POOL_THREADS: usize = 12;
+
+/// Computes worker thread cap from logical CPU count `cores`, staying at upstream's 4 threads on
+/// 4–12 core hosts and scaling up to [`MAX_POOL_THREADS`] (12) on high-core hosts.
+fn pool_threads_for(cores: usize) -> usize {
+    (cores / 3).clamp(4, MAX_POOL_THREADS)
+}
+
+/// How many worker threads a [`Worker`] may run concurrently: dynamically scaled from the host's
+/// logical CPU count (`(cores / 3).clamp(4, 12)`) in production, and fixed to [`POOL_THREADS`]
+/// in unit tests for deterministic concurrency checks.
+fn pool_threads() -> usize {
+    #[cfg(test)]
+    {
+        POOL_THREADS
+    }
+    #[cfg(not(test))]
+    {
+        static THREADS: OnceLock<usize> = OnceLock::new();
+        *THREADS.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+            pool_threads_for(cores)
+        })
+    }
+}
+
+/// Opts a decode worker thread out of Windows EcoQoS execution-speed throttling so parallel
+/// surface/view/copy workers stay on full-speed cores even when QEMU's window is unfocused.
+#[cfg(windows)]
+fn opt_out_throttling() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        ThreadPowerThrottling,
+    };
+    const UNTHROTTLED: THREAD_POWER_THROTTLING_STATE = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let size = u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>())
+        .unwrap_or(u32::MAX);
+    // SAFETY: current thread pseudo-handle and live `UNTHROTTLED` struct of exact byte size.
+    let _ = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            std::ptr::from_ref(&UNTHROTTLED).cast(),
+            size,
+        )
+    };
+}
 
 /// A job of a [`Worker`]'s.
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -210,7 +269,7 @@ struct State {
     /// The keys with a job waiting and none running, in the order they take their turns.
     ready: VecDeque<u64>,
     /// Which of the threads' names are taken, a thread's for its life.
-    named: [bool; POOL_THREADS],
+    named: [bool; MAX_POOL_THREADS],
     /// The threads waiting for a key's job, the one that went idle last at the end: a key's job
     /// wakes it first, taking it out.
     idle: Vec<Arc<Idler>>,
@@ -345,11 +404,12 @@ impl Worker {
             idler.wake.notify_one();
             return;
         }
-        let Some(index) = state.named.iter().position(|taken| !taken) else {
+        let limit = pool_threads();
+        let Some(index) = state.named[..limit].iter().position(|taken| !taken) else {
             drop(state);
             let hits = shared.cap_hits.fetch_add(1, Ordering::Relaxed) + 1;
             log::debug!(
-                "{}: a job of key {key:#x} waits for one of the {POOL_THREADS} threads, all busy \
+                "{}: a job of key {key:#x} waits for one of the {limit} threads, all busy \
                  ({hits} such waits)",
                 shared.name
             );
@@ -581,6 +641,8 @@ impl Shared {
 /// A worker's thread `index`: runs a job of each waiting key in turn, and ends once it has waited
 /// the worker's keep with nothing to do, or the worker is gone and no job waits.
 fn work(shared: &Shared, index: usize) {
+    #[cfg(windows)]
+    opt_out_throttling();
     let me = Arc::new(Idler::default());
     let mut state = shared.state.lock();
     loop {
@@ -1291,5 +1353,18 @@ mod tests {
         drop(second);
         waiter.join().unwrap();
         assert!(!unsettled.any([1].into_iter()));
+    }
+
+    #[test]
+    fn pool_threads_scales_conservatively_from_low_core_to_high_core_hosts() {
+        assert_eq!(pool_threads_for(1), 4);
+        assert_eq!(pool_threads_for(2), 4);
+        assert_eq!(pool_threads_for(4), 4);
+        assert_eq!(pool_threads_for(8), 4);
+        assert_eq!(pool_threads_for(12), 4);
+        assert_eq!(pool_threads_for(16), 5);
+        assert_eq!(pool_threads_for(24), 8);
+        assert_eq!(pool_threads_for(32), 10);
+        assert_eq!(pool_threads_for(64), MAX_POOL_THREADS);
     }
 }

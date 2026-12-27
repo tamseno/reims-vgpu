@@ -282,7 +282,7 @@ pub fn of_function(
     function: &RtObj<RtFunction>,
 ) -> Result<RtObj<RtComputePipeline>, NsErrorText> {
     let stage = function.stage();
-    specialized(WITH_FUNCTION, &stage)?;
+    specialized(device.rt().stage_entries(), WITH_FUNCTION, &stage)?;
     let descriptor = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(stage));
     make(device, WITH_FUNCTION, &descriptor)
 }
@@ -299,7 +299,7 @@ pub fn of_descriptor(
         library.unreachable()
     }
     let mut stage = desc.function.stage();
-    specialized(WITH_DESCRIPTOR, &stage)?;
+    specialized(device.rt().stage_entries(), WITH_DESCRIPTOR, &stage)?;
     stage.linked = linked_functions(&desc.linked);
     let mut d = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(stage));
     let fields = &desc.fields;
@@ -325,10 +325,11 @@ pub fn of_descriptor(
 /// refusal, or the translator's of the function's constants. Neither names the function, whose
 /// name is the guest's.
 pub(super) fn specialized(
+    entries: &StageEntries,
     sel: &'static str,
     stage: &rt::FunctionDescriptor,
 ) -> Result<(), NsErrorText> {
-    match stage.needs_specialization(&Budget::standard(), &StageEntries::default()) {
+    match stage.needs_specialization(&Budget::standard(), entries) {
         Ok(false) => Ok(()),
         Ok(true) => {
             let why = "a function that declares function constants was made unspecialized";
@@ -798,7 +799,8 @@ mod tests {
                 let library = rt::Library::from_metallib(OPTIONAL).expect("a library");
                 let kernel = library.function(NAME).expect("the kernel");
                 let stage = rt::FunctionDescriptor::new(kernel);
-                let refused = specialized(WITH_FUNCTION, &stage).expect_err("a refusal");
+                let refused = specialized(&StageEntries::default(), WITH_FUNCTION, &stage)
+                    .expect_err("a refusal");
                 super::super::unbuilt::say(&format!("test: NSError: {}\n", refused.description));
             },
         );

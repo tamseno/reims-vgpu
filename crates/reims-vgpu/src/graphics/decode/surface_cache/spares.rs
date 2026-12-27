@@ -226,7 +226,6 @@ where
     /// being made, up to the depth, made one at a time and each kept once made, the oldest spare
     /// dropped past [`MOST_SPARES`]. `make`'s `None` makes no spare, and ends those makes.
     /// Nothing waits for them.
-    #[cfg(any(windows, test))]
     pub(super) fn want(&self, ask: K, make: impl FnMut() -> Option<T> + Send + 'static) {
         self.hand_over(ask, make, false);
     }

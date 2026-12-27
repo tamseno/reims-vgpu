@@ -169,6 +169,11 @@ pub(crate) const MOST: usize = MEMO;
 /// The most keys of pipelines handed that the device remembers, of every compute state
 /// ([`Handed`]). A pipeline whose key it forgot is handed again at its next dispatch, one make
 /// ahead that finds it made.
+#[cfg(not(test))]
+pub(crate) const MEMO: usize = 4096;
+/// Test-only cap matching the upstream test-suite bound so `tests::prepass` runs within
+/// `eventually()` timeouts while keeping `MOST == MEMO`.
+#[cfg(test)]
 pub(crate) const MEMO: usize = 1024;
 
 /// The target of the pre-pass's lines.

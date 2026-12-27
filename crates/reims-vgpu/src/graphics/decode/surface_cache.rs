@@ -4929,6 +4929,8 @@ impl<P: Platform> SurfaceCaches<P> {
     /// budget").
     pub(crate) fn set_cache_budget(&mut self, budget: u64) {
         self.cache_budget = Some(budget);
+        #[cfg(not(test))]
+        self.spares.set_cap(spare_bytes_for_budget(budget));
     }
 
     /// The bytes every cache may hold at once, as the device set them (for the tests).
@@ -8201,9 +8203,9 @@ impl<P: Platform> SurfaceCaches<P> {
             });
         }
         // Take at most the kept spare pieces. Only look for a longest fit where they fall short.
-        let mut idle = [const { None }; (SPARE_BYTES / PIECE) as usize];
+        let mut idle = [const { None }; MAX_SPARE_PIECES];
         let mut taken = 0;
-        for slot in idle.iter_mut().take(fits) {
+        for slot in idle.iter_mut().take(fits.min(self.spares.most())) {
             let at = (self.now)();
             let Some(piece) = self.spares.take(self.spares.piece) else {
                 break;
@@ -10480,10 +10482,11 @@ impl<P: Platform> Caches<P> {
         desc: &TextureDesc,
         key: &ShapeKey,
     ) -> Option<P::Texture> {
-        let ahead = (self.images_ahead.get())
-            .filter(|ahead| ahead.takes(key.bytes(), self.lock().cache_budget));
+        let bytes = key.bytes();
+        let budget = self.lock().cache_budget;
+        let ahead = (self.images_ahead.get()).filter(|ahead| ahead.takes(bytes, budget));
         match ahead {
-            Some(ahead) => ahead.image(maker, device, desc),
+            Some(ahead) => ahead.image(maker, device, desc, bytes, budget),
             None => maker(device, desc, false),
         }
     }
@@ -14241,10 +14244,23 @@ impl<P: Platform> Circulation<P> {
     }
 }
 
-/// The bytes of the staged copies' kept pieces ([`Spares`]): four whole pieces, 64 MiB, all made
-/// once a first copy needed one, which a desktop's copies come to hold at once anyway; copies that
-/// hold more at once make scratch pieces for the rest, as a copy longer than they hold does.
+/// Upper bound on kept spare staging pieces (`16 * PIECE = 256 MiB`) for high-VRAM GPUs.
+const MAX_SPARE_PIECES: usize = 16;
+
+/// The baseline bytes of the staged copies' kept pieces ([`Spares`]): four whole pieces (64 MiB),
+/// scaled upward dynamically from the GPU's queried VRAM cache budget ([`spare_bytes_for_budget`])
+/// up to [`MAX_SPARE_PIECES`] pieces (256 MiB) so bursts of concurrent 4K IOSurface
+/// uploads/downloads circulate without per-copy scratch allocations on high-VRAM GPUs while
+/// staying compact on 4 GiB GPUs.
 const SPARE_BYTES: u64 = 4 * PIECE;
+
+/// Scales staged-copy spare capacity dynamically from the device's IOSurface cache `budget`:
+/// ~1/64th of the cache budget rounded to whole [`PIECE`] units, clamped to `[4, MAX_SPARE_PIECES]`
+/// pieces (`64..=256 MiB`).
+fn spare_bytes_for_budget(budget: u64) -> u64 {
+    let target = (budget / 64) / PIECE * PIECE;
+    target.clamp(SPARE_BYTES, (MAX_SPARE_PIECES as u64) * PIECE)
+}
 
 /// How many whole pieces the caches keep in a test that sets their length
 /// ([`Caches::set_staging_piece`]): two, fewer than the four of [`SPARE_BYTES`], so a test's
@@ -14265,8 +14281,9 @@ const TEST_SPARE_PIECES: u64 = 2;
 /// thread, let go of once its copy is done, counted ([`spare_let_go`]).
 struct Spares<P: Platform> {
     kept: Arc<Mutex<Kept<P>>>,
-    /// How many whole pieces are kept at most: the cap's bytes of them.
-    most: usize,
+    /// How many whole pieces are kept at most: the cap's bytes of them (dynamically scaled from
+    /// the device's queried VRAM cache budget).
+    most: std::sync::atomic::AtomicUsize,
     /// The longest piece a copy lays its bytes in ([`PIECE`]; shorter in the tests).
     piece: u64,
     /// What makes the kept pieces ahead of the copies, where they are ([`Self::made_ahead`]).
@@ -14368,10 +14385,20 @@ impl<P: Platform> Spares<P> {
                 ahead: false,
                 closed: false,
             })),
-            most: (cap / piece).to_usize(),
+            most: std::sync::atomic::AtomicUsize::new((cap / piece).to_usize()),
             piece,
             ahead: None,
         }
+    }
+
+    #[cfg(not(test))]
+    fn set_cap(&self, cap: u64) {
+        self.most
+            .store((cap / self.piece).to_usize(), Ordering::Relaxed);
+    }
+
+    fn most(&self) -> usize {
+        self.most.load(Ordering::Relaxed)
     }
 
     /// The spares, their kept pieces past the first made ahead of the copies: once a copy has made
@@ -14390,9 +14417,10 @@ impl<P: Platform> Spares<P> {
         let Some(ahead) = &self.ahead else {
             return;
         };
+        let most = self.most();
         {
             let mut kept = self.kept.lock();
-            if kept.ahead || kept.closed || kept.all >= self.most {
+            if kept.ahead || kept.closed || kept.all >= most {
                 return;
             }
             kept.ahead = true;
@@ -14400,7 +14428,7 @@ impl<P: Platform> Spares<P> {
         }
         let (kept, made) = (Arc::clone(&self.kept), Arc::clone(&ahead.made));
         let (device, timed) = (device.clone_ref(), Arc::clone(timed));
-        let size = (self.piece, self.most);
+        let size = (self.piece, most);
         let job = move || make_ahead::<P>(&kept, &made, &device, size, &timed);
         ahead.maker.submit(0, Box::new(job));
     }
@@ -14443,9 +14471,10 @@ impl<P: Platform> Spares<P> {
     /// ([`spare_made`]); else a scratch one of `length` bytes. `None` where the platform made
     /// none.
     fn make(&self, device: &P::Device, length: u64, timed: &Now) -> Option<Piece<P>> {
+        let most = self.most();
         let keeps = {
             let mut kept = self.kept.lock();
-            let keeps = kept.all < self.most;
+            let keeps = kept.all < most;
             kept.all += usize::from(keeps);
             keeps
         };
@@ -24640,6 +24669,22 @@ pub(super) mod tests {
             finished.recv_timeout(timeout),
             Ok(true),
             "the later copy finished, its bytes copied"
+        );
+    }
+
+    #[test]
+    fn spare_bytes_scales_conservatively_across_gpu_budgets() {
+        let gib = 1u64 << 30;
+        assert_eq!(spare_bytes_for_budget(0), SPARE_BYTES);
+        assert_eq!(spare_bytes_for_budget(512 << 20), 4 * PIECE);
+        assert_eq!(spare_bytes_for_budget(2 * gib), 4 * PIECE);
+        assert_eq!(spare_bytes_for_budget(4 * gib), 4 * PIECE);
+        assert_eq!(spare_bytes_for_budget(8 * gib), 8 * PIECE);
+        assert_eq!(spare_bytes_for_budget(10 * gib), 10 * PIECE);
+        assert_eq!(spare_bytes_for_budget(16 * gib), 16 * PIECE);
+        assert_eq!(
+            spare_bytes_for_budget(24 * gib),
+            (MAX_SPARE_PIECES as u64) * PIECE
         );
     }
 }

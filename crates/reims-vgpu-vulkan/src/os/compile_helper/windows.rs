@@ -31,6 +31,12 @@ use crate::core::platform::os::vm::HostVm as _;
 /// The most pages `QueryWorkingSetEx` is asked of at once: 16 MiB of 4 KiB pages.
 const PAGES_ASKED: u64 = 4096;
 
+/// Ranges up to this many pages (128 MiB at 4 KiB pages) are walked page by page for exact
+/// residency; larger ranges (such as multi-gigabyte VM guest RAM) use a single stratified
+/// `PAGES_ASKED`-page probe so room queries complete in sub-millisecond O(1) time instead of
+/// issuing thousands of `QueryWorkingSetEx` syscalls.
+const EXACT_WALK_PAGES: u64 = 32_768;
+
 /// The host's memory status; `None` where Windows does not say.
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: a MEMORYSTATUSEX is plain data, which zero bytes make a valid one.
@@ -58,22 +64,48 @@ pub(super) fn committable() -> Option<u64> {
 }
 
 /// How many bytes of `ranges` (each a host address and a length) are not resident in this
-/// process, by `QueryWorkingSetEx`, page by page: what the guest takes as it touches them, or as
-/// they come back from the page file. The guest's RAM is a section the page files back, charged
-/// in full at its creation, which takes physical memory page by page as it is touched. A range it
-/// cannot read counts as resident.
+/// process, by `QueryWorkingSetEx`: what the guest takes as it touches them, or as they come back
+/// from the page file. The guest's RAM is a section the page files back, charged in full at its
+/// creation, which takes physical memory page by page as it is touched. Small ranges (at most
+/// [`EXACT_WALK_PAGES`] pages) are checked page by page; larger ranges (multi-gigabyte VM RAM)
+/// are estimated via one [`PAGES_ASKED`]-page stratified sample so checking free memory never
+/// stalls compile threads behind thousands of syscalls. A range it cannot read counts as resident.
 pub(super) fn unresident(ranges: &[(u64, u64)]) -> u64 {
     let page = crate::os::OsVm::new().page_size();
+    if page == 0 {
+        return 0;
+    }
+    let mut aligned = Vec::with_capacity(ranges.len());
+    let mut total_pages = 0_u64;
+    for &(host, length) in ranges {
+        if length == 0 {
+            continue;
+        }
+        let start = host - host % page;
+        let end = host.saturating_add(length);
+        let pages = end.saturating_sub(start).div_ceil(page);
+        if pages > 0 {
+            aligned.push((start, pages));
+            total_pages = total_pages.saturating_add(pages);
+        }
+    }
+    if total_pages == 0 {
+        return 0;
+    }
+    if total_pages > EXACT_WALK_PAGES {
+        return unresident_sampled(&aligned, total_pages, page);
+    }
     let mut asked = Vec::new();
     let mut out = 0_u64;
-    for &(host, length) in ranges {
-        let end = host.saturating_add(length);
-        let mut at = host - host % page;
-        while at < end {
-            let count = (end - at).div_ceil(page).min(PAGES_ASKED);
+    for &(start, pages) in &aligned {
+        let mut done = 0_u64;
+        while done < pages {
+            let count = (pages - done).min(PAGES_ASKED);
             asked.clear();
             asked.extend((0..count).map(|n| PSAPI_WORKING_SET_EX_INFORMATION {
-                VirtualAddress: std::ptr::without_provenance_mut((at + n * page).to_usize()),
+                VirtualAddress: std::ptr::without_provenance_mut(
+                    start.saturating_add((done + n).saturating_mul(page)).to_usize(),
+                ),
                 VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK { Flags: 0 },
             }));
             let size = u32::try_from(size_of_val(asked.as_slice())).unwrap_or(0);
@@ -85,14 +117,72 @@ pub(super) fn unresident(ranges: &[(u64, u64)]) -> u64 {
             if read != 0 {
                 let not = (asked.iter())
                     // SAFETY: every form of the union is the same bits. The lowest is `Valid`.
-                    .filter(|page| unsafe { page.VirtualAttributes.Flags } & 1 == 0)
+                    .filter(|entry| unsafe { entry.VirtualAttributes.Flags } & 1 == 0)
                     .count();
                 out = out.saturating_add(not.to_u64().saturating_mul(page));
             }
-            at += count * page;
+            done += count;
         }
     }
     out
+}
+
+/// Stratified O(1) residency estimate over `aligned` (`(page_aligned_start, page_count)` pairs
+/// summing to `total_pages`) using a single `K32QueryWorkingSetEx` batch of [`PAGES_ASKED`]
+/// evenly spaced pages across the combined guest RAM span.
+fn unresident_sampled(aligned: &[(u64, u64)], total_pages: u64, page: u64) -> u64 {
+    let samples = PAGES_ASKED.min(total_pages);
+    let mut asked = Vec::with_capacity(samples.to_usize());
+    let mut range_idx = 0_usize;
+    let mut range_base = 0_u64;
+    let denom = u128::from(samples).saturating_mul(2);
+    for k in 0..samples {
+        let target = (u128::from(k).saturating_mul(2).saturating_add(1))
+            .saturating_mul(u128::from(total_pages))
+            / denom;
+        let target = u64::try_from(target)
+            .unwrap_or(total_pages - 1)
+            .min(total_pages - 1);
+        while let Some(&(_, count)) = aligned.get(range_idx) {
+            if target < range_base.saturating_add(count) {
+                break;
+            }
+            range_base = range_base.saturating_add(count);
+            range_idx += 1;
+        }
+        let Some(&(start, _)) = aligned.get(range_idx) else {
+            break;
+        };
+        let offset = target.saturating_sub(range_base);
+        asked.push(PSAPI_WORKING_SET_EX_INFORMATION {
+            VirtualAddress: std::ptr::without_provenance_mut(
+                start.saturating_add(offset.saturating_mul(page)).to_usize(),
+            ),
+            VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK { Flags: 0 },
+        });
+    }
+    if asked.is_empty() {
+        return 0;
+    }
+    let size = u32::try_from(size_of_val(asked.as_slice())).unwrap_or(0);
+    // SAFETY: the pseudo-handle of this process, and a live buffer of `size` bytes, whose
+    // attributes the call writes; it reads no memory at the addresses.
+    let read = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), size) };
+    if read == 0 {
+        return 0;
+    }
+    let not = (asked.iter())
+        // SAFETY: every form of the union is the same bits. The lowest is `Valid`.
+        .filter(|entry| unsafe { entry.VirtualAttributes.Flags } & 1 == 0)
+        .count()
+        .to_u64();
+    let sampled = asked.len().to_u64();
+    let unresident_pages = u128::from(not)
+        .saturating_mul(u128::from(total_pages))
+        / u128::from(sampled);
+    u64::try_from(unresident_pages)
+        .unwrap_or(total_pages)
+        .saturating_mul(page)
 }
 
 /// The host's logical CPUs, in every processor group; `None` where Windows does not say.
@@ -235,4 +325,32 @@ pub(super) fn alive(pid: u32) -> bool {
     // SAFETY: the handle is ours, closed once.
     unsafe { CloseHandle(process) };
     !ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::platform::os::vm::KernReturn;
+
+    /// Verifies that the O(1) stratified sampler accurately measures untouched (100% unresident)
+    /// and half-touched (~50% unresident) multi-megabyte sections in a single `QueryWorkingSetEx`
+    /// call.
+    #[test]
+    fn sampled_unresident_tracks_untouched_and_half_touched_sections() {
+        const LEN: u64 = 64 << 20;
+        let vm = crate::os::OsVm::new();
+        let page = vm.page_size();
+        let at = vm.allocate_anywhere(LEN).expect("a section's view");
+        let start = at.addr().to_u64();
+        let pages = LEN / page;
+        assert_eq!(unresident_sampled(&[(start, pages)], pages, page), LEN);
+        // SAFETY: the first half lies within the newly allocated view, owned solely by this test.
+        unsafe { std::ptr::write_bytes(at.as_ptr::<u8>(), 1, usize::try_from(LEN / 2).unwrap()) };
+        let left = unresident_sampled(&[(start, pages)], pages, page);
+        assert!(
+            (LEN / 2 - (4 << 20)..=LEN / 2 + (4 << 20)).contains(&left),
+            "expected ~32 MiB unresident, got {left}"
+        );
+        assert_eq!(vm.deallocate(at, LEN), KernReturn::SUCCESS);
+    }
 }
