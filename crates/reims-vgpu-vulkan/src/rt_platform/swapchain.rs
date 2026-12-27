@@ -139,8 +139,9 @@ use crate::core::sync::MutexGuard;
 use crate::core::trace;
 use crate::swapchain::{
     Acquired, COLOR_SPACE, END_WAIT_NS, Early, Fences, Frame, Present, Presents, RETIRED, Refused,
-    Refusing, Remaking, TAKE_NS, Turn, Unmade, WAIT_NS, WSI, WindowSystem, extent_for, format_of,
-    image_usage, images_for, present_mode, refused, remake, take_image, takes_turns,
+    Refusing, Remaking, TAKE_NS, Turn, Unmade, WAIT_NS, WSI, WindowSystem, choose_present_mode,
+    extent_for, format_of, image_usage, images_for, is_latest_frame_mode, present_mode_name,
+    refused, remake, take_image, takes_turns,
 };
 
 use super::RtObj;
@@ -332,6 +333,277 @@ impl Chain {
     }
 }
 
+/// Windows in-flight present limiter for `FIFO_LATEST_READY` / `MAILBOX` swapchains using
+/// `VK_KHR_present_wait`.
+///
+/// Permits at most two presents in flight (`made - 1`, leaving >= 2 of 4 swapchain images free)
+/// so `FIFO_LATEST_READY` / `MAILBOX` can supersede an early unshown frame with zero extra
+/// latency while preventing unbounded FIFO queue buildup under driver-forced VSync.
+#[derive(Debug, Default)]
+struct MailboxPace {
+    /// Highest present id confirmed shown or superseded on the current swapchain.
+    shown: u64,
+    /// Driver confirmed `vkWaitForPresentKHR` signalling at least once.
+    tells: bool,
+    /// Logged activation once.
+    logged: bool,
+}
+
+impl MailboxPace {
+    /// Resets the present watermark when a new swapchain is created after `made` presents.
+    fn begin(&mut self, made: u64) {
+        self.shown = made;
+    }
+
+    /// Waits until `made - 1` (at most 2 in flight) is shown/superseded, polling in `TAKE_NS`
+    /// slices up to `WAIT_NS`. Returns `true` when safe to acquire, `false` on timeout.
+    fn wait(
+        &mut self,
+        made: u64,
+        mut now: impl FnMut() -> u64,
+        mut shows: impl FnMut(u64, u64) -> Result<bool, vk::Result>,
+    ) -> bool {
+        if !self.tells {
+            let oldest = self.shown.saturating_add(1);
+            if oldest > made {
+                return true;
+            }
+            match shows(oldest, 0) {
+                Ok(true) => {
+                    self.tells = true;
+                    self.shown = oldest;
+                }
+                Ok(false) => return true,
+                Err(_) => {
+                    self.shown = oldest;
+                    return true;
+                }
+            }
+        }
+        let target = made.saturating_sub(1);
+        if target <= self.shown {
+            return true;
+        }
+        let (began, mut waited) = (now(), false);
+        loop {
+            match shows(target, if waited { TAKE_NS } else { 0 }) {
+                Ok(true) => {
+                    self.shown = target;
+                    return true;
+                }
+                Err(_) => {
+                    self.shown = target;
+                    return true;
+                }
+                Ok(false) => {
+                    if now().saturating_sub(began) >= WAIT_NS {
+                        return false;
+                    }
+                    waited = true;
+                }
+            }
+        }
+    }
+}
+
+/// Lightweight, zero-allocation present-pacing histogram owned by [`RtSwapchain`] on its render
+/// thread. Logs periodic 30-second summaries of active inter-present intervals (`p50/p95/p99/max`),
+/// `wait_turn` / `MailboxPace` waits, `vkAcquireNextImageKHR`, `wait_until_scheduled`,
+/// `with_present_queue` lock wait, and `vkQueuePresentKHR` latency (plus slow-call count).
+#[derive(Debug)]
+struct PresentPacingStats {
+    /// Start of the current 30-second reporting window, in monotonic nanoseconds.
+    window_start_ns: u64,
+    /// Monotonic timestamp of the previous successful present (`0` before the first).
+    last_present_ns: u64,
+    /// Total successful presents in this window.
+    presents: u64,
+    /// Active inter-present gaps counted (excluding idle pauses `> 100 ms`).
+    active_gaps: u64,
+    /// Histogram of active inter-present intervals in 0.5 ms buckets (`0..31.5 ms`, bucket 63 = `>= 31.5 ms`).
+    gap_buckets: [u32; 64],
+    /// Longest active inter-present interval observed in this window, in nanoseconds.
+    gap_max_ns: u64,
+    /// Number of `wait_turn` calls that blocked (`>= 50 us`).
+    turn_waits: u64,
+    /// Cumulative `wait_turn` duration in nanoseconds.
+    turn_wait_total_ns: u64,
+    /// Longest single `wait_turn` duration in nanoseconds.
+    turn_wait_max_ns: u64,
+    /// Longest single `vkAcquireNextImageKHR` take in nanoseconds.
+    acquire_max_ns: u64,
+    /// Longest single `wait_until_scheduled` wait in nanoseconds.
+    sched_wait_max_ns: u64,
+    /// Longest single wait to enter `with_present_queue` in nanoseconds.
+    queue_lock_max_ns: u64,
+    /// Longest single `vkQueuePresentKHR` call in nanoseconds.
+    present_call_max_ns: u64,
+    /// Count of `vkQueuePresentKHR` calls taking `>= 4 ms` in this window.
+    present_call_slow: u64,
+}
+
+impl Default for PresentPacingStats {
+    fn default() -> Self {
+        Self {
+            window_start_ns: 0,
+            last_present_ns: 0,
+            presents: 0,
+            active_gaps: 0,
+            gap_buckets: [0; 64],
+            gap_max_ns: 0,
+            turn_waits: 0,
+            turn_wait_total_ns: 0,
+            turn_wait_max_ns: 0,
+            acquire_max_ns: 0,
+            sched_wait_max_ns: 0,
+            queue_lock_max_ns: 0,
+            present_call_max_ns: 0,
+            present_call_slow: 0,
+        }
+    }
+}
+
+impl PresentPacingStats {
+    /// Reporting cadence in nanoseconds (30 seconds).
+    const REPORT_INTERVAL_NS: u64 = 30_000_000_000;
+    /// Minimum presents in a window before emitting an `INFO` summary.
+    const MIN_PRESENTS_TO_LOG: u64 = 60;
+    /// Upper bound for active inter-present intervals (100 ms); longer gaps are idle pauses.
+    const MAX_ACTIVE_GAP_NS: u64 = 100_000_000;
+    /// Bucket width in nanoseconds (0.5 ms).
+    const BUCKET_NS: u64 = 500_000;
+    /// Threshold above which a single `vkQueuePresentKHR` call counts as slow (4 ms).
+    const SLOW_PRESENT_CALL_NS: u64 = 4_000_000;
+
+    /// Records one `wait_turn` duration.
+    fn record_turn_wait(&mut self, waited_ns: u64) {
+        if waited_ns >= 50_000 {
+            self.turn_waits = self.turn_waits.saturating_add(1);
+            self.turn_wait_total_ns = self.turn_wait_total_ns.saturating_add(waited_ns);
+            self.turn_wait_max_ns = self.turn_wait_max_ns.max(waited_ns);
+        }
+    }
+
+    /// Records one `vkAcquireNextImageKHR` take duration.
+    fn record_acquire(&mut self, elapsed_ns: u64) {
+        self.acquire_max_ns = self.acquire_max_ns.max(elapsed_ns);
+    }
+
+    /// Records one completed present at monotonic timestamp `now_ns` with its pre-present waits
+    /// (`sched_ns`, `q_lock_ns`) and pure `vkQueuePresentKHR` call duration `call_ns`.
+    /// Periodically logs and resets every 30 s of active presenting.
+    fn record_present(
+        &mut self,
+        now_ns: u64,
+        sched_ns: u64,
+        q_lock_ns: u64,
+        call_ns: u64,
+        mode_name: &str,
+    ) {
+        if self.window_start_ns == 0 {
+            self.window_start_ns = now_ns;
+        }
+        self.presents = self.presents.saturating_add(1);
+        self.sched_wait_max_ns = self.sched_wait_max_ns.max(sched_ns);
+        self.queue_lock_max_ns = self.queue_lock_max_ns.max(q_lock_ns);
+        self.present_call_max_ns = self.present_call_max_ns.max(call_ns);
+        if call_ns >= Self::SLOW_PRESENT_CALL_NS {
+            self.present_call_slow = self.present_call_slow.saturating_add(1);
+        }
+        if self.last_present_ns != 0 {
+            let gap = now_ns.saturating_sub(self.last_present_ns);
+            if gap > 0 && gap <= Self::MAX_ACTIVE_GAP_NS {
+                self.active_gaps = self.active_gaps.saturating_add(1);
+                let idx = usize::try_from(gap / Self::BUCKET_NS)
+                    .unwrap_or(self.gap_buckets.len() - 1)
+                    .min(self.gap_buckets.len() - 1);
+                self.gap_buckets[idx] = self.gap_buckets[idx].saturating_add(1);
+                self.gap_max_ns = self.gap_max_ns.max(gap);
+            }
+        }
+        self.last_present_ns = now_ns;
+        if now_ns.saturating_sub(self.window_start_ns) >= Self::REPORT_INTERVAL_NS {
+            self.flush(now_ns, mode_name);
+        }
+    }
+
+    /// Returns the upper edge (in ms) of the bucket holding quantile `pct` (0..=100).
+    fn quantile_ms(&self, pct: u64) -> f64 {
+        if self.active_gaps == 0 {
+            return 0.0;
+        }
+        let target = self
+            .active_gaps
+            .saturating_mul(pct)
+            .div_ceil(100)
+            .max(1);
+        let mut seen = 0u64;
+        for (idx, &count) in self.gap_buckets.iter().enumerate() {
+            seen = seen.saturating_add(u64::from(count));
+            if seen >= target {
+                return (idx + 1) as f64 * (Self::BUCKET_NS as f64 / 1e6);
+            }
+        }
+        self.gap_max_ns as f64 / 1e6
+    }
+
+    /// Logs the current window when active and resets window accumulators.
+    fn flush(&mut self, now_ns: u64, mode_name: &str) {
+        let elapsed_s = now_ns.saturating_sub(self.window_start_ns) as f64 / 1e9;
+        if self.presents >= Self::MIN_PRESENTS_TO_LOG && elapsed_s > 0.0 {
+            if self.active_gaps == 0 {
+                log::info!(
+                    target: TARGET,
+                    "window swapchain pacing ({elapsed_s:.1}s, mode {mode_name}, {} presents): \
+                     idle (0 active gaps); sched max {:.1}ms; q_lock max {:.1}ms; \
+                     present_call max {:.1}ms ({} >=4ms)",
+                    self.presents,
+                    self.sched_wait_max_ns as f64 / 1e6,
+                    self.queue_lock_max_ns as f64 / 1e6,
+                    self.present_call_max_ns as f64 / 1e6,
+                    self.present_call_slow,
+                );
+            } else {
+                log::info!(
+                    target: TARGET,
+                    "window swapchain pacing ({elapsed_s:.1}s, mode {mode_name}, {} presents): \
+                     interval p50<={:.1}ms p95<={:.1}ms p99<={:.1}ms max={:.1}ms ({} active gaps); \
+                     wait_turn {} in {:.1}ms (max {:.1}ms); acquire max {:.1}ms; \
+                     sched max {:.1}ms; q_lock max {:.1}ms; \
+                     present_call max {:.1}ms ({} >=4ms)",
+                    self.presents,
+                    self.quantile_ms(50),
+                    self.quantile_ms(95),
+                    self.quantile_ms(99),
+                    self.gap_max_ns as f64 / 1e6,
+                    self.active_gaps,
+                    self.turn_waits,
+                    self.turn_wait_total_ns as f64 / 1e6,
+                    self.turn_wait_max_ns as f64 / 1e6,
+                    self.acquire_max_ns as f64 / 1e6,
+                    self.sched_wait_max_ns as f64 / 1e6,
+                    self.queue_lock_max_ns as f64 / 1e6,
+                    self.present_call_max_ns as f64 / 1e6,
+                    self.present_call_slow,
+                );
+            }
+        }
+        self.window_start_ns = now_ns;
+        self.presents = 0;
+        self.active_gaps = 0;
+        self.gap_buckets.fill(0);
+        self.gap_max_ns = 0;
+        self.turn_waits = 0;
+        self.turn_wait_total_ns = 0;
+        self.turn_wait_max_ns = 0;
+        self.acquire_max_ns = 0;
+        self.sched_wait_max_ns = 0;
+        self.queue_lock_max_ns = 0;
+        self.present_call_max_ns = 0;
+        self.present_call_slow = 0;
+    }
+}
+
 /// A window's swapchain on the rt platform's device (the module doc), on the window's render
 /// thread.
 pub struct RtSwapchain {
@@ -361,11 +633,15 @@ pub struct RtSwapchain {
     presents: Presents,
     /// The presents' fences, where the device has present fences.
     fences: Option<Fences>,
-    /// `VK_KHR_present_wait`'s commands, where the window's draws wait for their turn
-    /// ([`takes_turns`]): each present then carries its number.
+    /// `VK_KHR_present_wait` commands, where the window's draws wait for their turn
+    /// ([`takes_turns`]) or cap Windows in-flight presents ([`MailboxPace`]): each present then
+    /// carries its number.
     present_wait: Option<khr::present_wait::Device>,
-    /// When a draw may take its image, where it waits for that.
+    /// When a draw may take its image, where it waits for that in FIFO.
     turn: Turn,
+    /// Windows in-flight limiter for `FIFO_LATEST_READY` / `MAILBOX` swapchains (`Some` only on
+    /// Windows with a latest-frame mode and `VK_KHR_present_wait`).
+    mailbox_pace: Option<MailboxPace>,
     /// A refresh of the window's screen, in nanoseconds; 0 where it is not known
     /// ([`RtSwapchain::set_refresh`]).
     refresh: u64,
@@ -400,6 +676,8 @@ pub struct RtSwapchain {
     /// ([`RtSwapchain::wait_idle`]), made at the first such wait; unsignalled, with nothing
     /// pending on it, between waits.
     drained: Option<vk::Fence>,
+    /// Periodic present-pacing histogram telemetry (render thread only).
+    pacing: PresentPacingStats,
 }
 
 impl std::fmt::Debug for RtSwapchain {
@@ -486,17 +764,22 @@ impl RtSwapchain {
         let modes =
             unsafe { surface_api.get_physical_device_surface_present_modes(physical, surface) }
                 .map_err(|e| destroy(refused("vkGetPhysicalDeviceSurfacePresentModesKHR", e)))?;
-        let mode = present_mode(&modes);
+        let mode = choose_present_mode(
+            &modes,
+            device.has_fifo_latest_ready(),
+            cfg!(target_os = "windows"),
+        );
         // SAFETY: a valid create info, on rt's live device.
         let fence = unsafe { vk.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| destroy(refused("vkCreateFence", e)))?;
         drop(wsi);
         let fences = device.has_present_fences().then(Fences::default);
-        let waits = takes_turns(mode, device.has_present_wait());
-        let present_wait = waits.then(|| {
-            let raw = device.rt().raw();
-            khr::present_wait::Device::new(raw.instance, raw.device)
-        });
+        let has_wait = device.has_present_wait();
+        let mailbox_paced =
+            cfg!(target_os = "windows") && is_latest_frame_mode(mode) && has_wait;
+        let waits = takes_turns(mode, has_wait) || mailbox_paced;
+        let present_wait = waits.then(|| khr::present_wait::Device::new(raw.instance, raw.device));
+        let mailbox_pace = mailbox_paced.then(MailboxPace::default);
         Ok(RtSwapchain {
             device: device.clone_ref(),
             vk,
@@ -513,6 +796,7 @@ impl RtSwapchain {
             fences,
             present_wait,
             turn: Turn::default(),
+            mailbox_pace,
             refresh: 0,
             stale: false,
             pending: None,
@@ -526,6 +810,7 @@ impl RtSwapchain {
             told: None,
             settling: None,
             drained: None,
+            pacing: PresentPacingStats::default(),
         })
     }
 
@@ -744,8 +1029,10 @@ impl RtSwapchain {
             },
             elapsed,
         );
+        let acquire_elapsed = elapsed();
         long.end("window-take");
-        self.blocked = self.blocked.saturating_add(elapsed());
+        self.blocked = self.blocked.saturating_add(acquire_elapsed);
+        self.pacing.record_acquire(acquire_elapsed);
         match taken {
             Ok((index, suboptimal)) => {
                 self.stale |= suboptimal;
@@ -796,16 +1083,34 @@ impl RtSwapchain {
                 }
             }
         };
-        let told = self.turn.tells();
-        let came = (self.turn).wait(self.presents.made, self.refresh, now, shows);
-        if self.turn.tells() && !told {
-            log::info!(
-                target: TARGET,
-                "the driver tells when a frame is shown: the window's draws wait for that"
-            );
-        }
+        let came = if let Some(pace) = self.mailbox_pace.as_mut() {
+            let came = pace.wait(self.presents.made, now, shows);
+            if pace.tells && !pace.logged {
+                pace.logged = true;
+                log::info!(
+                    target: TARGET,
+                    "a window's {} swapchain caps in-flight presents via VK_KHR_present_wait \
+                     (prevents FIFO queue lag and queue stalls under driver-forced VSync)",
+                    present_mode_name(self.mode)
+                );
+            }
+            came
+        } else {
+            let told = self.turn.tells();
+            let came = (self.turn).wait(self.presents.made, self.refresh, now, shows);
+            if self.turn.tells() && !told {
+                log::info!(
+                    target: TARGET,
+                    "the driver tells when a frame is shown (VK_KHR_present_wait): the window's \
+                     draws wait for that"
+                );
+            }
+            came
+        };
+        let waited_ns = now().saturating_sub(began);
         long.end("window-turn");
-        self.blocked = self.blocked.saturating_add(now().saturating_sub(began));
+        self.blocked = self.blocked.saturating_add(waited_ns);
+        self.pacing.record_turn_wait(waited_ns);
         if let Some(e) = failed {
             // The take answers what else it says of the swapchain.
             self.note("vkWaitForPresentKHR", e);
@@ -1035,10 +1340,12 @@ impl RtSwapchain {
         // The image's frame is waited for before its swapchain goes, presented or not.
         image.last = Some(raw.clone());
         image.acquired = false;
-        let scheduling = trace::on().then(trace::now);
+        let sched_start = trace::now();
+        let scheduling = trace::on().then_some(sched_start);
         let began = long_waits::begin();
         let scheduled = raw.wait_until_scheduled();
         began.end("window-scheduled");
+        let sched_ns = trace::now().saturating_sub(sched_start);
         if scheduled.is_err() || raw.status() == rt::CommandBufferStatus::Error {
             if self.device.is_lost() {
                 // rt's loss, set before the frame ended with it: nothing is presented or made
@@ -1086,7 +1393,7 @@ impl RtSwapchain {
         }
         let api = &self.swapchain_api;
         let counted = window_times::on();
-        let mailbox = self.mode == vk::PresentModeKHR::MAILBOX;
+        let mailbox = is_latest_frame_mode(self.mode);
         let mut called = 0;
         let mut call_returned = 0;
         let mut held = None;
@@ -1097,7 +1404,7 @@ impl RtSwapchain {
             // image was taken from this swapchain and its semaphore's signal is submitted, as its
             // command buffer is scheduled. A fence is chained only where the device enabled
             // `swapchainMaintenance1`, and is unsignalled with nothing pending on it; a number,
-            // above every one before it, only where the device enabled `presentId`.
+            // above every one before it, only where the device enabled `presentId` or `presentId2`.
             let presented = unsafe { api.queue_present(queue, &info) };
             call_returned = trace::now();
             held = call.end();
@@ -1106,20 +1413,18 @@ impl RtSwapchain {
         let asked = scheduling.map(|_| trace::now());
         let began = long_waits::begin();
         let wsi = WSI.lock();
-        let locking = counted.then(trace::now);
+        let lock_began = trace::now();
         let presented = self.device.rt().with_present_queue(present);
         let returned = scheduling.map(|_| trace::now());
         drop(wsi);
         present_call::say_returned(held);
         began.end("window-present");
+        let queue_lock_ns = called.saturating_sub(lock_began);
         self.blocked = call_returned.saturating_sub(called);
-        if let Some(locking) = locking {
+        if counted {
             // From the window system's lock taken to the call's start, rt's lock of its
             // presenting queue; then the call.
-            window_times::presented(
-                called.saturating_sub(locking),
-                call_returned.saturating_sub(called),
-            );
+            window_times::presented(queue_lock_ns, self.blocked);
         }
         if let (Some(scheduling), Some(asked), Some(returned)) = (scheduling, asked, returned) {
             // winpresent (timed at the call's return): when the wait for the frame's command
@@ -1134,6 +1439,14 @@ impl RtSwapchain {
         }
         match presented {
             Ok(suboptimal) => {
+                let now_ns = crate::os::OsClock::new().now_mono().as_nanos();
+                self.pacing.record_present(
+                    now_ns,
+                    sched_ns,
+                    queue_lock_ns,
+                    self.blocked,
+                    present_mode_name(self.mode),
+                );
                 self.stale |= suboptimal;
                 return Present::Taken;
             }
@@ -1495,7 +1808,7 @@ impl RtSwapchain {
                 "the window's surface has no pixels for now".to_owned(),
             ))
         })?;
-        let count = images_for(&caps, self.is_mailbox(), cfg!(windows));
+        let count = images_for(&caps, is_latest_frame_mode(self.mode), cfg!(windows));
         let usage = image_usage(&caps);
         let alpha = if (caps.supported_composite_alpha).contains(vk::CompositeAlphaFlagsKHR::OPAQUE)
         {
@@ -1534,8 +1847,7 @@ impl RtSwapchain {
         let told = (count, images.len());
         if self.told != Some(told) {
             self.told = Some(told);
-            // One of the two modes `present_mode` picks, by name: ash builds its enums without `Debug`.
-            let mode = if self.is_mailbox() { "MAILBOX" } else { "FIFO" };
+            let mode = present_mode_name(self.mode);
             log::info!(
                 target: TARGET,
                 "a window's swapchain presents with {mode}, {} images ({count} asked for)",
@@ -1543,6 +1855,9 @@ impl RtSwapchain {
             );
         }
         self.turn.begin(self.presents.made);
+        if let Some(pace) = self.mailbox_pace.as_mut() {
+            pace.begin(self.presents.made);
+        }
         Ok(Chain {
             raw,
             size,
@@ -1665,6 +1980,8 @@ impl Drop for RtSwapchain {
     /// surface. With rt's device known lost, it waits for none of it, and its only Vulkan calls
     /// are the destroys (the module doc, "A lost device").
     fn drop(&mut self) {
+        let now_ns = crate::os::OsClock::new().now_mono().as_nanos();
+        self.pacing.flush(now_ns, present_mode_name(self.mode));
         let last = self.retire();
         self.retired.extend(last);
         // An image pending with no swapchain left: its fence is settled before it goes.
@@ -1702,6 +2019,102 @@ mod tests {
         (RtRefusal::ALL.iter())
             .map(|k| crate::answer::counted(k.code()))
             .collect()
+    }
+
+    /// `PresentPacingStats` tracks active inter-present interval quantiles while ignoring idle
+    /// pauses (`> 100 ms`) and resets cleanly on window flush.
+    #[test]
+    fn present_pacing_stats_computes_quantiles_and_ignores_idle_gaps() {
+        let mut stats = PresentPacingStats::default();
+        let mut t = 1_000_000_000u64;
+        // 100 frames at 160 Hz (6.25 ms) + 2 stutter frames (12.5 ms) + 1 idle pause (500 ms).
+        for i in 0..103 {
+            let call_ns = if i == 80 { 6_500_000 } else { 120_000 };
+            stats.record_present(t, 80_000, 15_000, call_ns, "FIFO_LATEST_READY");
+            if i == 50 {
+                t += 500_000_000; // idle pause ignored in active interval histogram
+            } else if i == 80 || i == 90 {
+                t += 12_500_000; // 2x refresh spike
+            } else {
+                t += 6_250_000;
+            }
+        }
+        stats.record_turn_wait(2_400_000);
+        stats.record_acquire(350_000);
+        assert_eq!(stats.presents, 103);
+        assert_eq!(stats.active_gaps, 101);
+        assert!((stats.quantile_ms(50) - 6.5).abs() < 0.01);
+        assert!((stats.quantile_ms(95) - 6.5).abs() < 0.01);
+        assert!((stats.quantile_ms(99) - 13.0).abs() < 0.01);
+        assert_eq!(stats.gap_max_ns, 12_500_000);
+        assert_eq!(stats.turn_waits, 1);
+        assert_eq!(stats.acquire_max_ns, 350_000);
+        assert_eq!(stats.sched_wait_max_ns, 80_000);
+        assert_eq!(stats.queue_lock_max_ns, 15_000);
+        assert_eq!(stats.present_call_max_ns, 6_500_000);
+        assert_eq!(stats.present_call_slow, 1);
+    }
+
+    /// `MailboxPace` probes non-blockingly until the driver confirms `vkWaitForPresentKHR`, caps
+    /// in-flight presents to `made - 1` (at most 2 in flight), times out cleanly without
+    /// deadlocking an occluded window, and resets its watermark on swapchain remake.
+    #[test]
+    fn mailbox_pace_caps_in_flight_presents_and_handles_timeouts() {
+        let mut pace = MailboxPace::default();
+        let mut clock = 0u64;
+        // Before any present, no wait happens.
+        assert!(pace.wait(0, || clock, |_, _| panic!("should not query")));
+        // Non-blocking probe when present 1 is not yet shown lets draw 2 proceed.
+        let mut seen = Vec::new();
+        assert!(pace.wait(
+            1,
+            || clock,
+            |id, timeout| {
+                seen.push((id, timeout));
+                Ok(false)
+            }
+        ));
+        assert_eq!(seen, [(1, 0)]);
+        assert!(!pace.tells);
+
+        // Once driver confirms present 1 shown, `tells` activates and present 3 waits for 2.
+        assert!(pace.wait(2, || clock, |id, _| Ok(id <= 1)));
+        assert!(pace.tells);
+        assert_eq!(pace.shown, 1);
+
+        // With 3 presents made, waits for present 2 (leaving at most 2 in flight).
+        let mut waited_ids = Vec::new();
+        let mut polls = 0u32;
+        assert!(pace.wait(
+            3,
+            || {
+                clock += TAKE_NS;
+                clock
+            },
+            |id, _| {
+                waited_ids.push(id);
+                polls += 1;
+                Ok(polls >= 3)
+            }
+        ));
+        assert_eq!(waited_ids, [2, 2, 2]);
+        assert_eq!(pace.shown, 2);
+
+        // Occluded window that never signals present 3 times out cleanly after WAIT_NS.
+        let mut now_ns = 0u64;
+        assert!(!pace.wait(
+            4,
+            || {
+                now_ns += TAKE_NS * 2;
+                now_ns
+            },
+            |_, _| Ok(false)
+        ));
+
+        // Remake resets watermark to `made`.
+        pace.begin(10);
+        assert_eq!(pace.shown, 10);
+        assert!(pace.wait(11, || 0, |_, _| panic!("should not wait at 1 in flight")));
     }
 
     /// The next image of `swapchain` for a window of `size` pixels, taken again while the
@@ -1832,11 +2245,7 @@ mod tests {
             .map(|(_, _, line)| line)
             .collect();
         let images = (swapchain.chain.as_ref()).map_or(0, |c| c.images.len());
-        let mode = if swapchain.is_mailbox() {
-            "MAILBOX"
-        } else {
-            "FIFO"
-        };
+        let mode = present_mode_name(swapchain.mode);
         let start = format!("a window's swapchain presents with {mode}, {images} images (");
         assert!(
             told.len() == 1 && told[0].starts_with(&start) && told[0].ends_with(" asked for)"),
@@ -2406,18 +2815,24 @@ mod tests {
         let Some((_platform, device, mut swapchain)) = over_headless() else {
             return;
         };
-        let fifo = !swapchain.is_mailbox();
+        let fifo = swapchain.mode == vk::PresentModeKHR::FIFO;
+        let has_wait = device.has_present_wait();
+        let windows_latest_paced =
+            cfg!(target_os = "windows") && is_latest_frame_mode(swapchain.mode) && has_wait;
         assert_eq!(
             swapchain.present_wait.is_some(),
-            fifo && device.has_present_wait() && crate::os::SHORT_WAITS
+            (fifo && has_wait && crate::os::SHORT_WAITS) || windows_latest_paced
         );
-        if !device.has_present_wait() {
+        if !has_wait {
             eprintln!("skipped: the device waits for no present to show");
             return;
         }
         swapchain.mode = vk::PresentModeKHR::FIFO;
+        swapchain.mailbox_pace = None;
         let raw = device.rt().raw();
-        swapchain.present_wait = Some(khr::present_wait::Device::new(raw.instance, raw.device));
+        if swapchain.present_wait.is_none() {
+            swapchain.present_wait = Some(khr::present_wait::Device::new(raw.instance, raw.device));
+        }
         swapchain.set_refresh(8_333_333);
         for n in 0..6 {
             let size = [(64, 48), (80, 40)][n / 3];
@@ -3004,5 +3419,61 @@ mod tests {
             .each_ref()
             .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(counted, [3, 3], "surfaces made, destroyed");
+    }
+
+    /// On a live Vulkan GPU whose driver enables `VK_KHR/EXT_present_mode_fifo_latest_ready` and
+    /// offers `FIFO_LATEST_READY` on a window surface, the swapchain selects `FIFO_LATEST_READY`
+    /// on Windows and acquires/presents frames cleanly with zero refusals.
+    #[test]
+    fn fifo_latest_ready_presents_on_vulkan_window() {
+        let before = refusals();
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let Some((_stage, surface)) = Stage::new(&device, (128, 96)) else {
+            return;
+        };
+        let (entry, instance) = device.instance().raw();
+        let surface_api = khr::surface::Instance::new(entry, instance);
+        // SAFETY: live physical device and surface of the same instance.
+        let offered = unsafe {
+            surface_api
+                .get_physical_device_surface_present_modes(device.rt().raw().physical_device, surface)
+        }
+        .unwrap_or_default();
+        // SAFETY: `surface` is live and owned by this test until passed into `RtSwapchain::new`.
+        let mut swapchain = unsafe { RtSwapchain::new(&device, surface) }.expect("swapchain");
+        eprintln!(
+            "live vulkan window swapchain: has_fifo_latest_ready={}, has_present_wait={}, \
+             mode={}, present_wait={}, mailbox_paced={}",
+            device.has_fifo_latest_ready(),
+            device.has_present_wait(),
+            present_mode_name(swapchain.mode),
+            swapchain.present_wait.is_some(),
+            swapchain.mailbox_pace.is_some(),
+        );
+        if cfg!(target_os = "windows")
+            && device.has_fifo_latest_ready()
+            && offered.contains(&crate::swapchain::FIFO_LATEST_READY)
+            && std::env::var_os("REIMS_VGPU_PRESENT_MODE").is_none()
+        {
+            assert_eq!(
+                swapchain.mode.as_raw(),
+                crate::swapchain::FIFO_LATEST_READY.as_raw(),
+                "Windows should pick FIFO_LATEST_READY when both device and surface offer it"
+            );
+        }
+        for _ in 0..4 {
+            let frame = take(&mut swapchain, (128, 96));
+            let made = clear_and_commit(&device, &swapchain, frame);
+            assert_eq!(swapchain.present(frame, &made), Present::Taken);
+        }
+        eprintln!(
+            "live vulkan window post-present: presents={}, present_call_max_us={}",
+            swapchain.pacing.presents,
+            swapchain.pacing.present_call_max_ns / 1000,
+        );
+        drop(swapchain);
+        assert!(!device.is_lost());
+        assert_eq!(refusals(), before);
     }
 }

@@ -5339,6 +5339,8 @@ impl Shared {
 
     /// The control thread (the module doc).
     fn control_thread(&self) {
+        #[cfg(windows)]
+        wake::Wake::opt_out_throttling();
         while !self.ending() {
             if self.quiesced.load(Ordering::Acquire) {
                 self.wake.sleep_for(None, Some(Duration::from_millis(20)));
@@ -7471,6 +7473,8 @@ impl Shared {
     /// ([`Self::wait_unplugged`]); its refreshes start again a period after its wake, on a grid
     /// of their own.
     fn refresh_thread(&self, display: u32) {
+        #[cfg(windows)]
+        wake::Wake::opt_out_throttling();
         let Some(shown) = self.displays.get(display as usize) else {
             return;
         };
@@ -7487,22 +7491,88 @@ impl Shared {
         // refresh after it keep, as a refresh the thread sleeps to keeps the period read before
         // its sleep: a rate set meanwhile applies from the refresh after.
         let mut held = None;
+        #[cfg(windows)]
+        let mut dwm_sync: Option<(u64, u64)> = None;
+        #[cfg(windows)]
+        let mut dwm_refreshes: u64 = 0;
+        #[cfg(windows)]
+        let mut dwm_snapped = false;
         while !self.ending() {
             if self.wait_unplugged(display, shown) {
                 grid = RefreshGrid::new(now_ns());
                 held = None;
+                #[cfg(windows)]
+                {
+                    dwm_sync = None;
+                    dwm_refreshes = 0;
+                    dwm_snapped = false;
+                }
                 continue;
             }
-            let period = held.take().unwrap_or_else(|| self.refresh_period_ns(shown));
+            let mode_period = held.take().unwrap_or_else(|| self.refresh_period_ns(shown));
+            #[cfg(windows)]
+            let period = if display == 0 {
+                // Re-query DWM composition timing at startup, after unplug, and once per ~160
+                // refreshes (~1 s at 160 Hz) to track the exact host panel cadence without beat
+                // drift; only apply when DWM's period is within +/-1% of the display mode's period
+                // so non-native modes and synthetic tests stay on their configured rate.
+                if dwm_sync.is_none() || dwm_refreshes.is_multiple_of(160) {
+                    dwm_sync = wake::Wake::dwm_vblank_timing();
+                }
+                match dwm_sync {
+                    Some((dwm_period, dwm_vblank))
+                        if dwm_period.abs_diff(mode_period).saturating_mul(100) <= mode_period =>
+                    {
+                        if !dwm_snapped {
+                            let err_ns = grid.align_phase(dwm_period, dwm_vblank, u64::MAX);
+                            dwm_snapped = true;
+                            static DWM_LOGGED: AtomicBool = AtomicBool::new(false);
+                            if !DWM_LOGGED.swap(true, Ordering::Relaxed) {
+                                log::info!(
+                                    "display 0 refresh aligned to Windows DWM vblank \
+                                     (period {:.4} ms vs mode {:.4} ms, initial phase shift {} us)",
+                                    dwm_period as f64 / 1e6,
+                                    mode_period as f64 / 1e6,
+                                    err_ns / 1_000
+                                );
+                            }
+                        } else if dwm_refreshes.is_multiple_of(160) {
+                            // Gently steer phase by at most 50 us per ~1 s check so guest
+                            // VBLANK timestamps stay strictly monotonic and smooth.
+                            let max_step = 50_000u64.min(dwm_period / 16);
+                            let _ = grid.align_phase(dwm_period, dwm_vblank, max_step);
+                        }
+                        dwm_period
+                    }
+                    _ => {
+                        dwm_snapped = false;
+                        mode_period
+                    }
+                }
+            } else {
+                mode_period
+            };
+            #[cfg(not(windows))]
+            let period = mode_period;
             if self.wait_idle(display, shown) {
                 grid.pass(period, now_ns());
-                held = Some(period);
+                held = Some(mode_period);
+                #[cfg(windows)]
+                {
+                    dwm_sync = None;
+                    dwm_refreshes = 0;
+                    dwm_snapped = false;
+                }
                 continue;
             }
             let now = now_ns();
             let wait = |tick| self.sleep_to_tick(shown, now, tick);
             if !self.refresh_on_grid(display, &mut grid, period, now, wait) {
                 break;
+            }
+            #[cfg(windows)]
+            {
+                dwm_refreshes = dwm_refreshes.wrapping_add(1);
             }
         }
     }
@@ -7534,16 +7604,24 @@ impl Shared {
     /// whether the device goes on.
     fn sleep_to_tick(&self, shown: &Display, now: u64, tick: u64) -> bool {
         let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
-        let mut left = tick.saturating_sub(now);
+        let mut cur = now;
+        let mut left = tick.saturating_sub(cur);
         while left > part {
+            #[cfg(windows)]
+            wake::Wake::sleep_until_ns(cur.saturating_add(part));
+            #[cfg(not(windows))]
             std::thread::sleep(REFRESH_SLEEP_PART);
             shown.woke();
             if self.ending() {
                 return false;
             }
-            left = tick.saturating_sub(now_ns());
+            cur = now_ns();
+            left = tick.saturating_sub(cur);
         }
         if left > 0 {
+            #[cfg(windows)]
+            wake::Wake::sleep_until_ns(tick);
+            #[cfg(not(windows))]
             std::thread::sleep(Duration::from_nanos(left));
             shown.woke();
         }
@@ -7907,6 +7985,33 @@ impl RefreshGrid {
         }
         self.last = tick;
         (tick, ticks)
+    }
+
+    /// Steers the grid's phase toward `phase_ns` (mod `period`) by at most `max_step_ns`,
+    /// returning the signed phase error before steering (positive when `self.last` trails
+    /// `phase_ns`). Keeping `max_step_ns < period` guarantees that subsequent [`Self::advance`]
+    /// ticks stay strictly monotonic.
+    #[cfg(windows)]
+    pub(crate) fn align_phase(&mut self, period: u64, phase_ns: u64, max_step_ns: u64) -> i64 {
+        if period == 0 {
+            return 0;
+        }
+        let rem = if self.last >= phase_ns {
+            (self.last - phase_ns) % period
+        } else {
+            let back = (phase_ns - self.last) % period;
+            if back == 0 { 0 } else { period - back }
+        };
+        if rem <= period / 2 {
+            let step = rem.min(max_step_ns);
+            self.last = self.last.saturating_sub(step);
+            i64::try_from(rem).unwrap_or(i64::MAX)
+        } else {
+            let early = period - rem;
+            let step = early.min(max_step_ns);
+            self.last = self.last.saturating_add(step);
+            -i64::try_from(early).unwrap_or(i64::MAX)
+        }
     }
 }
 

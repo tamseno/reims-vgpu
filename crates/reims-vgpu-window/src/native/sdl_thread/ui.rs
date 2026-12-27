@@ -105,7 +105,7 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::panic::Location;
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -276,6 +276,34 @@ fn wake() {
     }
 }
 
+/// Wakes the UI thread from the high-res smooth-scroll pacer via a dedicated, coalesced SDL user
+/// event so `WM_MOUSEMOVE` wakes never prematurely fire scroll ticks.
+#[cfg(target_os = "windows")]
+static SCROLL_TICK_KIND: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
+static SCROLL_TICK_DUE: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the UI thread for one scheduled smooth-scroll tick (coalesced if one is already pending).
+#[cfg(target_os = "windows")]
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn wake_scroll_tick() {
+    let kind = SCROLL_TICK_KIND.load(Ordering::Acquire);
+    if kind == 0 {
+        return;
+    }
+    if SCROLL_TICK_DUE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: an all-zero event is a valid one to fill; SDL copies it into its queue, from any
+    // thread.
+    unsafe {
+        let mut event: SDL_Event = std::mem::zeroed();
+        event.r#type = kind;
+        SDL_PushEvent(&mut event);
+    }
+}
+
 /// The host's screens (the module doc): the snapshot, waited for up to [`FIRST_SNAPSHOT`] where
 /// none is taken yet, off the UI thread, and taken after SDL's events are handed over where the
 /// UI thread waits for work with no window open. Empty where none comes.
@@ -389,8 +417,19 @@ fn start_video_through(choice: Choice) -> bool {
         SDL_SetX11EventHook(Some(x11_event), std::ptr::null_mut());
     }
     // SAFETY: SDL's video runs.
-    let kind = unsafe { SDL_RegisterEvents(1) };
-    WAKE.store(kind, Ordering::Release);
+    #[cfg(target_os = "windows")]
+    {
+        let base = unsafe { SDL_RegisterEvents(2) };
+        WAKE.store(base, Ordering::Release);
+        if base != 0 && base != u32::MAX {
+            SCROLL_TICK_KIND.store(base.saturating_add(1), Ordering::Release);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let kind = unsafe { SDL_RegisterEvents(1) };
+        WAKE.store(kind, Ordering::Release);
+    }
     let driver = super::sdl::video_driver();
     log::info!(
         "windows open through SDL's {driver} driver{}",
@@ -420,6 +459,8 @@ fn driver_note(driver: &str, wayland_session: bool, choice: Choice) -> &'static 
 /// (the module doc), the sink let go of once it is chosen.
 fn run(sink: Option<Arc<dyn FrameSink>>) {
     ON_UI.with(|on| on.set(true));
+    #[cfg(target_os = "windows")]
+    super::super::windows::boost_interactive_thread("reims-vgpu.ui");
     let started = {
         let Some(_step) = exit_gate::step() else {
             exit_gate::stay()
@@ -458,6 +499,11 @@ fn serve(started: bool) {
             wait_in_sdl();
         } else {
             wait_for_work();
+        }
+        #[cfg(target_os = "windows")]
+        if SCROLL_TICK_DUE.swap(false, Ordering::AcqRel) {
+            // SAFETY: SDL's monotonic clock.
+            crate::sdl::shell::smooth_scroll_tick(unsafe { SDL_GetTicksNS() });
         }
         #[cfg(target_os = "linux")]
         {

@@ -162,9 +162,9 @@ use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonCreate;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::Ime::{ImmAssociateContextEx, ImmGetContext, ImmReleaseContext};
 use windows_sys::Win32::UI::Input::{
     GetCurrentInputMessageSource, IMO_INJECTED, IMO_UNAVAILABLE, INPUT_MESSAGE_ORIGIN_ID,
@@ -173,10 +173,11 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CallWindowProcW, GWLP_WNDPROC, GetWindowInfo, HCBT_ACTIVATE, HCBT_DESTROYWND,
-    IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
-    MSG as WinMsg, MessageBoxW, PostMessageW, SetDlgItemTextW, SetWindowLongPtrW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOWINFO, WM_COMMAND, WM_ENTERMENULOOP,
-    WM_ENTERSIZEMOVE, WM_KEYDOWN, WM_QUERYENDSESSION, WM_SIZING, WM_SYSKEYDOWN, WNDPROC,
+    HCURSOR, HTCLIENT, IDC_ARROW, IDCANCEL, IDOK, LoadCursorW, MB_DEFBUTTON2, MB_ICONWARNING,
+    MB_OK, MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW, SetCursor,
+    SetDlgItemTextW, SetWindowLongPtrW, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOWINFO,
+    WM_COMMAND, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_KEYDOWN, WM_QUERYENDSESSION, WM_SETCURSOR,
+    WM_SIZING, WM_SYSKEYDOWN, WNDPROC,
 };
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
@@ -347,9 +348,114 @@ const HOLDS: &str = "macOS is running in this VM. Cancel, and shut macOS down fi
 /// What it shows while the VM is being saved ([`Topic::Saving`]).
 const HOLDS_SAVING: &str = "This VM is being saved, and turns off by itself.";
 
+/// What cursor `session_proc` sets on `WM_SETCURSOR` inside a window's client area (`HTCLIENT`),
+/// bypassing SDL3's `WIN_CreateAnimatedCursorInternal` (`ACON` animated cursor) path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeCursor {
+    /// Leave cursor handling to SDL (default arrow / non-guest / relative lock).
+    Sdl,
+    /// Hide the cursor over the client area (`SetCursor(null)`).
+    Hidden,
+    /// Show this static Win32 hardware `HCURSOR` (non-null pointer stored as `usize`).
+    Handle(usize),
+}
+
 thread_local! {
     /// The procedure SDL gave its windows, all of one class, which [`session_proc`] stands before.
     static SDL_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+    /// Per-window static Win32 hardware cursor state, keyed by `HWND as usize`.
+    static CURSORS: RefCell<Vec<(usize, NativeCursor)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Sets the native Win32 cursor state for `hwnd`, optionally calling `SetCursor` immediately when
+/// the window currently holds mouse focus (`apply_now`). Must be called BEFORE destroying any
+/// previous `HCURSOR` handle that was installed on `hwnd`.
+///
+/// # Safety
+///
+/// On the UI thread that owns `hwnd`; any `NativeCursor::Handle(h)` must name a live `HCURSOR`
+/// kept alive until replaced or forgotten via [`forget_cursor`].
+pub(crate) unsafe fn set_window_cursor(
+    hwnd: *mut c_void,
+    cursor: NativeCursor,
+    apply_now: bool,
+) {
+    if hwnd.is_null() {
+        return;
+    }
+    let key = hwnd as usize;
+    CURSORS.with(|cursors| {
+        let mut cursors = cursors.borrow_mut();
+        if let Some((_, existing)) = cursors.iter_mut().find(|(at, _)| *at == key) {
+            *existing = cursor;
+        } else {
+            cursors.push((key, cursor));
+        }
+    });
+    if apply_now {
+        // Always apply when requested: SDL (e.g. exiting relative mouse mode or regaining focus)
+        // can reset Win32's active thread cursor while `CURSORS[hwnd]` stays unchanged, and
+        // Win32's `SetCursor` is an O(1) no-op when the cursor handle is already active.
+        // SAFETY: on the UI thread with mouse focus; `cursor` is live per the caller's promise.
+        unsafe { apply_native_cursor(cursor) };
+    }
+}
+
+/// Forgets any native cursor state installed for `hwnd` (called before the window's `CursorCache`
+/// drops and destroys its `HCURSOR` handles).
+///
+/// # Safety
+///
+/// On the UI thread that owns `hwnd`.
+pub(crate) unsafe fn forget_cursor(hwnd: *mut c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    let key = hwnd as usize;
+    let had_handle = CURSORS.with(|cursors| {
+        let mut cursors = cursors.borrow_mut();
+        let pos = cursors.iter().position(|&(at, _)| at == key);
+        pos.map(|idx| cursors.remove(idx).1)
+    });
+    if matches!(had_handle, Some(NativeCursor::Handle(_))) {
+        // SAFETY: replace with the system arrow before the old HCURSOR is destroyed.
+        unsafe { apply_native_cursor(NativeCursor::Sdl) };
+    }
+}
+
+/// Looks up the native cursor state installed for `hwnd`.
+fn cursor_of(hwnd: HWND) -> NativeCursor {
+    CURSORS.with(|cursors| {
+        cursors
+            .borrow()
+            .iter()
+            .find(|&&(at, _)| at == hwnd as usize)
+            .map_or(NativeCursor::Sdl, |&(_, cursor)| cursor)
+    })
+}
+
+/// Applies `cursor` immediately via Win32 `SetCursor`.
+///
+/// # Safety
+///
+/// On the UI thread; any `NativeCursor::Handle(h)` must be a live `HCURSOR`.
+unsafe fn apply_native_cursor(cursor: NativeCursor) {
+    match cursor {
+        NativeCursor::Handle(h) if h != 0 => {
+            // SAFETY: live static HCURSOR owned by the window's CursorCache.
+            unsafe { SetCursor(h as HCURSOR) };
+        }
+        NativeCursor::Hidden => {
+            // SAFETY: null hides the cursor in Win32.
+            unsafe { SetCursor(null_mut()) };
+        }
+        NativeCursor::Handle(_) | NativeCursor::Sdl => {
+            // SAFETY: standard system arrow cursor (shared handle, not destroyed).
+            let arrow = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
+            // SAFETY: valid system cursor handle (or null if unavailable).
+            unsafe { SetCursor(arrow) };
+        }
+    }
 }
 
 /// Has the window whose handle is `hwnd` hold the end of the person's session (the module doc, "A
@@ -371,13 +477,34 @@ pub(super) unsafe fn hold_session(hwnd: *mut c_void) {
     SDL_PROC.set(unsafe { std::mem::transmute::<isize, WNDPROC>(before) });
 }
 
-/// The window's procedure: no to the end of the session, with the reason, and SDL's for all else.
+/// The window's procedure: handles `WM_SETCURSOR` in the client area with our static Win32
+/// hardware `HCURSOR`, answers no to `WM_QUERYENDSESSION`, and forwards everything else to SDL.
 unsafe extern "system" fn session_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_SETCURSOR {
+        let hit_test = (lparam as usize & 0xFFFF) as u32;
+        if hit_test == HTCLIENT {
+            match cursor_of(hwnd) {
+                NativeCursor::Handle(h) if h != 0 => {
+                    // SAFETY: live static HCURSOR owned by this window's CursorCache on this thread.
+                    unsafe { SetCursor(h as HCURSOR) };
+                    return TRUE as LRESULT;
+                }
+                NativeCursor::Hidden => {
+                    // SAFETY: null hides the cursor over the client area.
+                    unsafe { SetCursor(null_mut()) };
+                    return TRUE as LRESULT;
+                }
+                NativeCursor::Handle(_) | NativeCursor::Sdl => {}
+            }
+        }
+        // SAFETY: non-client hit tests (resize borders, title bar) and Sdl mode go to SDL.
+        return unsafe { CallWindowProcW(SDL_PROC.get(), hwnd, message, wparam, lparam) };
+    }
     if message != WM_QUERYENDSESSION {
         // SAFETY: the window's procedure before this one, with the message as it came.
         return unsafe { CallWindowProcW(SDL_PROC.get(), hwnd, message, wparam, lparam) };
@@ -394,6 +521,227 @@ unsafe extern "system" fn session_proc(
         "Windows asks to end the session: the VM runs, so the window says no"
     );
     FALSE as LRESULT
+}
+
+/// Windows 11 `THREAD_POWER_THROTTLING_STATE` (`processthreadsapi.h`).
+#[repr(C)]
+struct ThreadPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+/// `SetThreadInformation` signature (`processthreadsapi.h`).
+type SetThreadInformationFn =
+    unsafe extern "system" fn(*mut c_void, i32, *const c_void, u32) -> BOOL;
+
+/// Opts the current interactive thread (UI, render, or scroll pacer) out of Windows EcoQoS
+/// execution-speed throttling without modifying scheduling priority or CPU affinity, so QEMU's
+/// main loop and WHPX vCPUs are never preempted or starved.
+pub(crate) fn boost_interactive_thread(role: &str) {
+    const THREAD_POWER_THROTTLING: i32 = 3;
+    const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    static SET_INFO: OnceLock<Option<SetThreadInformationFn>> = OnceLock::new();
+    let set_info = *SET_INFO.get_or_init(|| {
+        let kernel32 = wide("kernel32.dll");
+        // SAFETY: NUL-terminated DLL name; kernel32 is always loaded.
+        let module = unsafe { GetModuleHandleW(kernel32.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: live module handle and NUL-terminated export name.
+        let proc = unsafe { GetProcAddress(module, c"SetThreadInformation".as_ptr().cast()) }?;
+        // SAFETY: kernel32's SetThreadInformation matches the documented Win32 signature.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetThreadInformationFn>(
+                proc,
+            )
+        })
+    });
+
+    // SAFETY: pseudo-handle for the calling thread.
+    let thread = unsafe { GetCurrentThread() };
+    let mut eco_off = false;
+    if let Some(call) = set_info {
+        let state = ThreadPowerThrottlingState {
+            version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
+        };
+        // SAFETY: valid ThreadPowerThrottlingState for the current thread.
+        eco_off = unsafe {
+            call(
+                thread,
+                THREAD_POWER_THROTTLING,
+                (&raw const state).cast(),
+                size_of::<ThreadPowerThrottlingState>() as u32,
+            )
+        } != FALSE;
+    }
+    log::debug!("thread {role}: EcoQoS opt-out={eco_off} (scheduling priority unchanged)");
+}
+
+/// DWM `UNSIGNED_RATIO` (`dwmapi.h`, packed to 1 byte).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+struct UnsignedRatio {
+    numerator: u32,
+    denominator: u32,
+}
+
+/// Win32 `DWM_TIMING_INFO` (`dwmapi.h`, `#include <pshpack1.h>` — 292 bytes).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy)]
+struct DwmTimingInfo {
+    cb_size: u32,
+    rate_refresh: UnsignedRatio,
+    qpc_refresh_period: u64,
+    rate_compose: UnsignedRatio,
+    qpc_vblank: u64,
+    c_refresh: u64,
+    c_dx_refresh: u32,
+    qpc_compose: u64,
+    c_frame: u64,
+    c_dx_present: u32,
+    c_refresh_frame: u64,
+    c_frame_submitted: u64,
+    c_dx_present_submitted: u32,
+    c_frame_confirmed: u64,
+    c_dx_present_confirmed: u32,
+    c_refresh_confirmed: u64,
+    c_dx_refresh_confirmed: u32,
+    c_frames_late: u64,
+    c_frames_outstanding: u32,
+    c_frame_displayed: u64,
+    qpc_frame_displayed: u64,
+    c_refresh_frame_displayed: u64,
+    c_frame_complete: u64,
+    qpc_frame_complete: u64,
+    c_frame_pending: u64,
+    qpc_frame_pending: u64,
+    c_frames_displayed: u64,
+    c_frames_complete: u64,
+    c_frames_pending: u64,
+    c_frames_available: u64,
+    c_frames_dropped: u64,
+    c_frames_missed: u64,
+    c_refresh_next_displayed: u64,
+    c_refresh_next_presented: u64,
+    c_refreshes_displayed: u64,
+    c_refreshes_presented: u64,
+    c_refresh_started: u64,
+    c_pixels_received: u64,
+    c_pixels_drawn: u64,
+    c_buffers_empty: u64,
+}
+
+/// `DwmGetCompositionTimingInfo` signature (`dwmapi.h`).
+type DwmGetCompositionTimingInfoFn =
+    unsafe extern "system" fn(HWND, *mut DwmTimingInfo) -> HRESULT;
+
+/// Exact physical monitor VBlank timing read from DWM + QPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DwmTiming {
+    /// Physical refresh period in nanoseconds (e.g. `6_250_200` for 159.9949 Hz).
+    pub(crate) period_ns: u64,
+    /// Last DWM VBlank timestamp in QPC ticks.
+    pub(crate) qpc_vblank: i64,
+    /// Physical refresh period in QPC ticks.
+    pub(crate) qpc_refresh_period: i64,
+    /// QPC ticks per second.
+    pub(crate) qpc_freq: i64,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[cfg_attr(test, allow(dead_code))]
+    fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> BOOL;
+    fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> BOOL;
+}
+
+/// Reads the current QPC counter value.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn qpc_now() -> i64 {
+    let mut counter = 0i64;
+    // SAFETY: `counter` is a valid stack pointer.
+    unsafe { QueryPerformanceCounter(&raw mut counter) };
+    counter
+}
+
+/// Reads the QPC frequency in ticks per second.
+pub(crate) fn qpc_frequency() -> i64 {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut freq = 0i64;
+        // SAFETY: `freq` is a valid stack pointer.
+        unsafe { QueryPerformanceFrequency(&raw mut freq) };
+        freq.max(1)
+    })
+}
+
+/// Queries DWM for the desktop's exact physical VBlank period and phase anchor.
+pub(crate) fn dwm_vblank_timing() -> Option<DwmTiming> {
+    static CALL: OnceLock<Option<DwmGetCompositionTimingInfoFn>> = OnceLock::new();
+    let call = (*CALL.get_or_init(|| {
+        let dwmapi = wide("dwmapi.dll");
+        // SAFETY: NUL-terminated system DLL name.
+        let module = unsafe { LoadLibraryW(dwmapi.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: live module handle and NUL-terminated export name.
+        let proc =
+            unsafe { GetProcAddress(module, c"DwmGetCompositionTimingInfo".as_ptr().cast()) }?;
+        // SAFETY: dwmapi's export matches the documented Win32 signature.
+        Some(unsafe {
+            std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                DwmGetCompositionTimingInfoFn,
+            >(proc)
+        })
+    }))?;
+
+    // SAFETY: DwmTimingInfo is POD; all zeroes with cb_size set is valid.
+    let mut info: DwmTimingInfo = unsafe { std::mem::zeroed() };
+    info.cb_size = size_of::<DwmTimingInfo>() as u32;
+    // SAFETY: null HWND queries desktop composition timing per Microsoft docs.
+    let hr = unsafe { call(null_mut(), &raw mut info) };
+    if hr < 0 {
+        return None;
+    }
+    let qpc_freq = qpc_frequency();
+    let qpc_period = info.qpc_refresh_period;
+    let qpc_vblank = info.qpc_vblank;
+    let period_ns = if qpc_period > 0 && qpc_freq > 0 {
+        let ns = (u128::from(qpc_period) * 1_000_000_000u128 + u128::from(qpc_freq as u64) / 2)
+            / u128::from(qpc_freq as u64);
+        u64::try_from(ns).ok()?
+    } else {
+        let rate = info.rate_refresh;
+        if rate.numerator == 0 || rate.denominator == 0 {
+            return None;
+        }
+        let ns = (u128::from(rate.denominator) * 1_000_000_000u128) / u128::from(rate.numerator);
+        u64::try_from(ns).ok()?
+    };
+    // Accept physical refresh periods between 30 Hz and 400 Hz.
+    if !(2_500_000..=33_333_334).contains(&period_ns) {
+        return None;
+    }
+    let qpc_refresh_period = if qpc_period > 0 {
+        i64::try_from(qpc_period).ok()?
+    } else {
+        let ticks = (u128::from(period_ns) * u128::from(qpc_freq as u64)) / 1_000_000_000u128;
+        i64::try_from(ticks).ok()?.max(1)
+    };
+    Some(DwmTiming {
+        period_ns,
+        qpc_vblank: i64::try_from(qpc_vblank).unwrap_or(0),
+        qpc_refresh_period,
+        qpc_freq,
+    })
 }
 
 /// Whether the window whose handle is `hwnd` has an input context, which an input method composes
@@ -1217,5 +1565,68 @@ mod tests {
             assert_eq!(GetWindowTextLengthW(hwnd), 5);
             DestroyWindow(hwnd);
         }
+    }
+
+    /// `DwmTimingInfo` matches Windows' 1-byte-packed `DWM_TIMING_INFO` ABI (292 bytes) and reads
+    /// a valid refresh period when DWM is running.
+    #[test]
+    fn dwm_timing_info_layout_matches_win32_abi() {
+        assert_eq!(size_of::<DwmTimingInfo>(), 292);
+        assert!(qpc_now() > 0);
+        assert!(qpc_frequency() > 0);
+        if let Some(timing) = dwm_vblank_timing() {
+            assert!((2_500_000..=33_333_334).contains(&timing.period_ns));
+            assert!(timing.qpc_refresh_period > 0);
+            assert!(timing.qpc_freq > 0);
+        }
+    }
+
+    /// Subclassed window intercepts `WM_SETCURSOR` in `HTCLIENT` when a native cursor override is
+    /// installed, and forwards non-client hit tests and `NativeCursor::Sdl` to the original proc.
+    #[test]
+    fn session_proc_handles_client_wm_setcursor_override() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, HTLEFT, SendMessageW,
+        };
+        let hwnd = hidden_window();
+        // SAFETY: `hwnd` is a live window of this thread.
+        unsafe { hold_session(hwnd) };
+        // Default state (`NativeCursor::Sdl`) delegates to original proc.
+        // SAFETY: live window of this thread.
+        unsafe { set_window_cursor(hwnd, NativeCursor::Hidden, false) };
+        // SAFETY: WM_SETCURSOR with HTCLIENT in low word of lParam.
+        let handled = unsafe { SendMessageW(hwnd, WM_SETCURSOR, hwnd as WPARAM, HTCLIENT as LPARAM) };
+        assert_eq!(handled, TRUE as LRESULT);
+        // Non-client hit test must NOT be swallowed by our override.
+        // SAFETY: WM_SETCURSOR with HTLEFT.
+        let non_client =
+            unsafe { SendMessageW(hwnd, WM_SETCURSOR, hwnd as WPARAM, HTLEFT as LPARAM) };
+        assert_eq!(non_client, 0);
+        // SAFETY: cleanup on owning thread.
+        unsafe {
+            forget_cursor(hwnd);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    /// `boost_interactive_thread` opts out of EcoQoS without changing thread priority or CPU
+    /// affinity.
+    #[test]
+    fn boost_interactive_thread_opts_out_of_ecoqos_without_priority_boost() {
+        use windows_sys::Win32::System::Threading::GetThreadPriority;
+        let (before, after) = std::thread::scope(|s| {
+            s.spawn(|| {
+                // SAFETY: current thread pseudo-handle.
+                let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+                boost_interactive_thread("test-interactive");
+                boost_interactive_thread("test-interactive");
+                // SAFETY: current thread pseudo-handle.
+                let after = unsafe { GetThreadPriority(GetCurrentThread()) };
+                (before, after)
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(after, before);
     }
 }

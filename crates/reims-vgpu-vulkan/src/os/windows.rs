@@ -19,6 +19,7 @@ mod vm;
 use std::ffi::CStr;
 
 pub use clock::WindowsClock;
+pub use hints::ask_wake_slice;
 pub use lease::{GuestMemoryLease, lease_guest_memory};
 pub use threads::WindowsThreads;
 pub use vm::WindowsVm;
@@ -51,10 +52,12 @@ pub type OsThreads = WindowsThreads;
 /// Mach VM's calls.
 pub type OsVm = WindowsVm;
 
-/// Installs what the process's platform needs before it runs, once: nothing on Windows. A view
-/// holds its section's handle where Linux's holds a file open, and Windows has no soft limit on a
-/// process's handles to raise, as Linux has on its open files.
-pub fn install_process_services() {}
+/// Installs what the process's platform needs before it runs, once: opts the process out of
+/// Windows 11 timer-resolution and execution-speed power throttling so focus changes or occlusion
+/// never degrade high-resolution VBLANK/scroll/poll timer precision (`hints`).
+pub fn install_process_services() {
+    hints::opt_out_process_throttling();
+}
 
 /// A compile-pool make ended after `took` of wall time: nothing on Windows. Handing back the heap
 /// a heavy make left free is glibc's on Linux (`os/linux/heap_trim.rs`); Windows' allocator
