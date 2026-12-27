@@ -121,9 +121,11 @@ use reims_vgpu_vulkan::core::platform::os::MonoTime;
 use reims_vgpu_vulkan::core::raise::death::{DeathId, DeathKind, fatal_with_detail};
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
 
-/// The deterministic test thread cap for a [`Worker`].
+/// The deterministic test thread cap for a [`Worker`]: matches upstream's 4-thread assumption
+/// (e.g., `a_pages_block_s_answer_waits_for_no_other_block_s_view` allocates 16 pages for
+/// `POOL_THREADS` 2-page blocks). Production dynamically scales up to [`MAX_POOL_THREADS`].
 #[cfg(test)]
-pub(crate) const POOL_THREADS: usize = 8;
+pub(crate) const POOL_THREADS: usize = 4;
 
 /// Upper bound of [`pool_threads`] for fixed-size inline slot tracking.
 const MAX_POOL_THREADS: usize = 12;

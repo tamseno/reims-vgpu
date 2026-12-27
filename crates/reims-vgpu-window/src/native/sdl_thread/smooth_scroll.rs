@@ -309,9 +309,27 @@ impl SmoothScroll {
     ///   accumulates distance without overwriting `last_tick_ns`, returning `None` unless a full
     ///   refresh period has already elapsed — so mid-frame notches never suppress the next
     ///   DWM-locked pacer tick.
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn push(&mut self, lines: (f64, f64), now_ns: u64) -> Option<SmoothEmit> {
+        let period_ns = if !self.gesture_open {
+            target_period_ns()
+        } else {
+            self.period_ns
+        };
+        self.push_with_period(lines, now_ns, period_ns)
+    }
+
+    /// Core implementation of [`Self::push`] taking an explicit display `period_ns` (applied when
+    /// opening a new gesture) so unit tests run deterministically on headless CI runners regardless
+    /// of host monitor refresh rate.
+    fn push_with_period(
+        &mut self,
+        lines: (f64, f64),
+        now_ns: u64,
+        period_ns: u64,
+    ) -> Option<SmoothEmit> {
         if !self.gesture_open {
-            self.period_ns = target_period_ns();
+            self.period_ns = period_ns;
         }
         let was_open = self.gesture_open;
         let base = step_points();
@@ -630,13 +648,11 @@ mod tests {
 
     #[test]
     fn smooth_scroll_glides_at_native_hz_and_settles_cleanly_without_coast_jump() {
-        let mut s = SmoothScroll {
-            period_ns: 6_250_000,
-            ..SmoothScroll::default()
-        };
+        const PERIOD_160HZ: u64 = 6_250_000;
+        let mut s = SmoothScroll::default();
         let mut now = 1_000_000_000u64;
         let first = s
-            .push((1.0, 0.0), now)
+            .push_with_period((1.0, 0.0), now, PERIOD_160HZ)
             .expect("initial notch emits Began immediately");
         assert_eq!(first.phase, ScrollPhase::Began);
         assert!(!first.coast);
@@ -666,7 +682,7 @@ mod tests {
 
         let mut skipped_active_ticks = 0u32;
         for _ in 0..80 {
-            now += 6_250_000; // 160 Hz
+            now += PERIOD_160HZ; // 160 Hz
             match s.tick(now) {
                 Some(emit) => {
                     assert!(
@@ -712,22 +728,48 @@ mod tests {
             (total_pts - DEFAULT_STEP_POINTS).abs() <= 2.0,
             "total distance {total_pts:.2} pt should match {DEFAULT_STEP_POINTS} pt"
         );
+
+        // Also verify deterministic 60 Hz glide & settle (headless/standard panel cadence).
+        const PERIOD_60HZ: u64 = 16_666_667;
+        let mut s60 = SmoothScroll::default();
+        let mut t60 = 2_000_000_000u64;
+        let first60 = s60
+            .push_with_period((1.0, 0.0), t60, PERIOD_60HZ)
+            .expect("60 Hz notch emits Began immediately");
+        assert_eq!(first60.phase, ScrollPhase::Began);
+        let mut total60 = i64::from(first60.delta.0);
+        let mut ended60 = false;
+        for _ in 0..40 {
+            t60 += PERIOD_60HZ;
+            let emit = s60.tick(t60).expect("60 Hz tick emits every frame until settled");
+            assert_eq!(emit.delta.0 % 256, 0);
+            total60 += i64::from(emit.delta.0);
+            if emit.phase == ScrollPhase::Ended {
+                ended60 = true;
+                break;
+            }
+        }
+        assert!(ended60 && !s60.is_active());
+        assert!(((total60 as f64 / 256.0) - DEFAULT_STEP_POINTS).abs() <= 2.0);
     }
 
     #[test]
     fn smooth_scroll_medium_cadence_notches_stay_one_unbroken_gesture() {
+        const PERIOD_160HZ: u64 = 6_250_000;
         let mut s = SmoothScroll::default();
         let mut now = 1_000_000_000u64;
-        let first = s.push((1.0, 0.0), now).expect("notch 1 emits Began");
+        let first = s
+            .push_with_period((1.0, 0.0), now, PERIOD_160HZ)
+            .expect("notch 1 emits Began");
         assert_eq!(first.phase, ScrollPhase::Began);
 
         // Simulate medium-speed browsing (notches every 80 ms — previously thrashed at 50 ms).
         let mut next_notch = now + 80_000_000;
         let mut notches_sent = 1u32;
         for _ in 0..45 {
-            now += 6_250_000;
+            now += PERIOD_160HZ;
             if notches_sent < 4 && now >= next_notch {
-                if let Some(emit) = s.push((1.0, 0.0), now) {
+                if let Some(emit) = s.push_with_period((1.0, 0.0), now, PERIOD_160HZ) {
                     assert_eq!(
                         emit.phase,
                         ScrollPhase::Changed,
@@ -750,41 +792,47 @@ mod tests {
 
     #[test]
     fn smooth_scroll_mid_frame_push_does_not_suppress_next_160hz_tick() {
+        const PERIOD_160HZ: u64 = 6_250_000;
         let mut s = SmoothScroll::default();
         let t0 = 1_000_000_000u64;
-        let first = s.push((1.0, 0.0), t0).expect("first notch emits Began");
+        let first = s
+            .push_with_period((1.0, 0.0), t0, PERIOD_160HZ)
+            .expect("first notch emits Began");
         assert_eq!(first.phase, ScrollPhase::Began);
 
         // Second notch lands mid-frame (+3.5 ms into a 6.25 ms frame): must accumulate cleanly
         // without emitting an unaligned step or overwriting last_tick_ns.
-        assert_eq!(s.push((1.0, 0.0), t0 + 3_500_000), None);
+        assert_eq!(s.push_with_period((1.0, 0.0), t0 + 3_500_000, PERIOD_160HZ), None);
 
         // The scheduled 160 Hz DWM tick at +6.25 ms MUST still fire squarely on the grid!
         let on_grid = s
-            .tick(t0 + 6_250_000)
+            .tick(t0 + PERIOD_160HZ)
             .expect("mid-frame push must not suppress the next 160 Hz tick");
         assert_eq!(on_grid.phase, ScrollPhase::Changed);
         assert!(on_grid.delta.0 > first.delta.0, "accumulated second notch boosts next tick");
 
         // Another notch arriving +2 ms after tick 1 also leaves tick 2 at +12.50 ms intact.
-        assert_eq!(s.push((1.0, 0.0), t0 + 8_250_000), None);
+        assert_eq!(s.push_with_period((1.0, 0.0), t0 + 8_250_000, PERIOD_160HZ), None);
         let tick2 = s
-            .tick(t0 + 12_500_000)
+            .tick(t0 + PERIOD_160HZ * 2)
             .expect("subsequent mid-frame push must not suppress tick 2");
         assert_eq!(tick2.phase, ScrollPhase::Changed);
     }
 
     #[test]
     fn smooth_scroll_reversing_direction_and_cancel_behave_cleanly() {
+        const PERIOD_160HZ: u64 = 6_250_000;
         let mut s = SmoothScroll::default();
         let t0 = 1_000_000_000u64;
-        let up = s.push((1.0, 0.0), t0).expect("first notch emits Began");
+        let up = s
+            .push_with_period((1.0, 0.0), t0, PERIOD_160HZ)
+            .expect("first notch emits Began");
         assert!(up.delta.0 > 0);
         assert_eq!(up.phase, ScrollPhase::Began);
 
         // Reversal after >= 1 period emits immediately in the opposite direction.
         let down = s
-            .push((-1.0, 0.0), t0 + 12_500_000)
+            .push_with_period((-1.0, 0.0), t0 + PERIOD_160HZ * 2, PERIOD_160HZ)
             .expect("push after full period emits immediately");
         assert!(down.delta.0 < 0);
         assert_eq!(down.phase, ScrollPhase::Changed);
@@ -804,7 +852,7 @@ mod tests {
 
         // Tiny single-step impulse that settles immediately never leaves an unclosed Began.
         let tiny = s
-            .push((0.001, 0.0), t0 + 50_000_000)
+            .push_with_period((0.001, 0.0), t0 + 50_000_000, PERIOD_160HZ)
             .expect("tiny push emits single event");
         assert_eq!(tiny.phase, ScrollPhase::None);
         assert!(!s.is_active());
