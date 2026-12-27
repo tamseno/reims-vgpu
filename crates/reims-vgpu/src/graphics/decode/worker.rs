@@ -14,7 +14,7 @@
 //! was reset since its begin (the caller's count of resets, kept in the settle).
 //!
 //! **Keys.** A worker runs the jobs handed over under one key one at a time, in the order they were
-//! handed over, and those of different keys at once, on at most [`POOL_THREADS`] threads named
+//! handed over, and those of different keys at once, on at most [`pool_threads`] threads named
 //! `<name>-<i>`. A thread is started when a key's job finds none waiting, and ends once it has
 //! waited [`KEEP`] with nothing to do; a key's job wakes one waiting thread, never more, the one
 //! that went idle last, so the threads a steady load runs at once take its jobs and stay through
@@ -137,7 +137,7 @@ fn pool_threads_for(cores: usize) -> usize {
 }
 
 /// How many worker threads a [`Worker`] may run concurrently: dynamically scaled from the host's
-/// logical CPU count (`(cores / 3).clamp(4, 12)`) in production, and fixed to [`POOL_THREADS`]
+/// logical CPU count (`(cores / 3).clamp(4, 12)`) in production, and fixed to `POOL_THREADS`
 /// in unit tests for deterministic concurrency checks.
 fn pool_threads() -> usize {
     #[cfg(test)]
@@ -224,7 +224,7 @@ pub(crate) fn in_job() -> bool {
     TURN.get().is_some()
 }
 
-/// The library's threads named `<name>-<i>`, at most [`POOL_THREADS`] of them, that run the jobs
+/// The library's threads named `<name>-<i>`, at most [`pool_threads`] of them, that run the jobs
 /// handed over under each key one at a time, in the order handed over, inside a library entry (the
 /// module doc, "Keys"). Its drop ends the threads once the jobs handed over are done, without
 /// waiting for them.
