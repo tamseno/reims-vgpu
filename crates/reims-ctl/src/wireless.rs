@@ -404,7 +404,64 @@ fn halves(
             })
         },
     };
-    halves_with(profile, graphics, network_on, host, &asks)
+    let result = halves_with(profile, graphics, network_on, host, &asks);
+    #[cfg(windows)]
+    let result = result.map(|mut h| {
+        if host.os == Os::Windows
+            && profile == Profile::Q35X86_64
+            && windows_bt_bridge_ready()
+            && (asks.qemu_has)(BLUETOOTH_DEVICE, "address")
+        {
+            h.bluetooth = Ok(());
+        }
+        h
+    });
+    result
+}
+
+/// Returns whether the local Windows Bluetooth HCI bridge (`reims-win-bt-bridge`) is listening.
+#[cfg(windows)]
+pub(crate) fn windows_bt_bridge_ready() -> bool {
+    let addr_str = std::env::var("REIMS_VGPU_BT_BRIDGE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:41955".to_string());
+    let Ok(addr) = addr_str.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
+}
+
+/// Reads the host Bluetooth adapter BD_ADDR written by `reims-win-bt-bridge`, if available.
+#[cfg(windows)]
+fn windows_bt_adapter_address() -> Option<Address> {
+    if let Ok(path) = std::env::var("REIMS_VGPU_BT_ADDRESS_FILE")
+        && let Some(addr) = Address::read(Path::new(&path))
+    {
+        return Some(addr);
+    }
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let path = PathBuf::from(local_app_data)
+        .join("reims-vgpu")
+        .join("bt-adapter-address");
+    Address::read(&path)
+}
+
+/// Reads how many BLE advertising sets `reims-win-bt-bridge` probed on the host adapter, validated
+/// against the adapter's BD_ADDR (`"<bd_addr> <sets>\n"`).
+#[cfg(windows)]
+pub(crate) fn windows_bt_guest_sets() -> Option<u8> {
+    let addr = windows_bt_adapter_address()?;
+    if let Ok(path) = std::env::var("REIMS_VGPU_BT_SETS_FILE")
+        && !path.trim().is_empty()
+    {
+        return crate::bluetooth_advertising::written(Path::new(path.trim()), addr);
+    }
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let path = PathBuf::from(local_app_data)
+        .join("reims-vgpu")
+        .join("bt-guest-sets");
+    crate::bluetooth_advertising::written(&path, addr)
 }
 
 /// [`halves`], the host answering through `asks`.
@@ -712,6 +769,10 @@ pub fn drivers_of(
 /// The address of the host's adapter that a VM's Bluetooth adapter is linked to, where the host
 /// says it.
 pub fn host_address() -> Option<Address> {
+    #[cfg(windows)]
+    if let Some(addr) = windows_bt_adapter_address() {
+        return Some(addr);
+    }
     bluetooth_sharing::Files::host().shared_address(&bluetooth_address::of_controller)
 }
 

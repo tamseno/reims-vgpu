@@ -22,12 +22,31 @@ use crate::table::Ctx;
 use crate::{ffi, handle, null_handle, sized};
 
 /// The arbiter's socket, which a device that may share the host's adapter connects to.
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 const ARBITER: &str = sharing::SOCKET;
 /// A path where nothing listens: where the arbiter is installed, a connect to its own socket
 /// starts it, and it takes the host's adapter.
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 const ARBITER: &str = "/nonexistent/reims-vgpu-bt-arbiter/guests";
+#[cfg(all(test, windows))]
+const ARBITER: &str = "127.0.0.1:1";
+
+/// Resolves the arbiter endpoint (Unix socket path, or on Windows the loopback TCP bridge address).
+fn arbiter_endpoint() -> std::path::PathBuf {
+    #[cfg(all(not(test), windows))]
+    {
+        if let Ok(addr) = std::env::var("REIMS_VGPU_BT_BRIDGE")
+            && !addr.trim().is_empty()
+        {
+            return addr.trim().into();
+        }
+        sharing::SOCKET.into()
+    }
+    #[cfg(any(test, not(windows)))]
+    {
+        ARBITER.into()
+    }
+}
 
 /// The most of the controller's bytes the library keeps waiting for the guest; past it, an
 /// answer is dropped whole and counted.
@@ -165,7 +184,7 @@ pub unsafe extern "C" fn rvg_bluetooth_device_create(
                 let sharing = Sharing {
                     identity: c.identity,
                     sets: sharing::uses_sets(std::env::var_os(sharing::SETS_VAR).as_deref()),
-                    socket: ARBITER.into(),
+                    socket: arbiter_endpoint(),
                     host: Arc::new(host),
                 };
                 Device::sharing(config, sharing)

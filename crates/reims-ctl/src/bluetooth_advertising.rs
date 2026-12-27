@@ -39,6 +39,11 @@ pub const VARIABLE: &str = "REIMS_VGPU_BLUETOOTH_SETS";
 
 /// What the OpenCore image of `vm`, which has a Bluetooth adapter at this start, is to name.
 pub fn named(vm: &Vm) -> Named {
+    #[cfg(windows)]
+    if crate::wireless::windows_bt_bridge_ready() {
+        let leaves = crate::wireless::windows_bt_guest_sets().is_some_and(|sets| sets > 0);
+        return named_where(vm, leaves);
+    }
     let leaves = Files::host().leaves_sets(&crate::bluetooth_address::of_controller);
     named_where(vm, leaves)
 }
@@ -57,6 +62,10 @@ fn named_where(vm: &Vm, leaves: bool) -> Named {
 /// that comes back from a suspend runs with the argument it had, also where the service was
 /// installed anew since and has yet to write.
 pub fn told(vm: &Vm) -> bool {
+    #[cfg(windows)]
+    if crate::wireless::windows_bt_bridge_ready() {
+        return told_by(vm, &|| true);
+    }
     told_by(vm, &|| Files::host().is_this_installs())
 }
 
@@ -136,6 +145,7 @@ mod tests {
             ("15.7.9", "24G830", true),
             ("15.8.2", "24H232", true),
             ("26.7.2", "25G332", true),
+            ("26.7.5", "25G512", true),
         ] {
             crate::macos::tests::macos_disk(&vm.disk(), version, build);
             assert!(!starts(false), "{version}");
@@ -144,5 +154,19 @@ mod tests {
             assert_eq!(told_by(&vm, &|| true), has, "{version}");
             assert!(!starts(false), "{version}");
         }
+    }
+
+    /// The Windows bridge's `bt-guest-sets` file uses the same `<bd_addr> <sets>\n` format.
+    #[test]
+    fn windows_bridge_sets_format_parses_adapter_address() {
+        let env = crate::testenv::Env::new("win-bt-sets");
+        let file = env.root.join("bt-guest-sets");
+        let adapter = Address::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]).unwrap();
+        let other = Address::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x56]).unwrap();
+        std::fs::write(&file, "02:11:22:33:44:55 6\n").unwrap();
+        assert_eq!(written(&file, adapter), Some(6));
+        assert_eq!(written(&file, other), None);
+        std::fs::write(&file, "02:11:22:33:44:55 0\n").unwrap();
+        assert_eq!(written(&file, adapter), Some(0));
     }
 }

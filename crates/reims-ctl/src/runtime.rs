@@ -2635,6 +2635,19 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
                 )),
             }
         }
+        // Mark the primary virtio-net-pci card (addr=0x3) built-in so Apple ID / iCloud /
+        // Continuity treat en0 as a Mac's built-in Ethernet across starts and OpenCore renewals.
+        if vm.config.network.enabled {
+            match crate::opencore::match_network_builtin(vm) {
+                Ok(true) => progress(
+                    "its OpenCore image now marks the VM's network card built-in for Apple services",
+                ),
+                Ok(false) => {}
+                Err(e) => w.push(format!(
+                    "{name}'s OpenCore image couldn't mark its network card built-in ({e:#})"
+                )),
+            }
+        }
     }
     w
 }

@@ -402,6 +402,125 @@ fn rewrite_config(
 /// free space as it mounts it at a start.
 const START_TRIM: [&str; 3] = ["Kernel", "Quirks", "SetApfsTrimTimeout"];
 
+/// OpenCore `DeviceProperties > Add` dictionary path and the PCI path of QEMU's primary wired NIC
+/// (`virtio-net-pci,...,addr=0x3`, `crate::qemu`).
+const DEVICE_PROPERTIES_ADD: [&str; 2] = ["DeviceProperties", "Add"];
+const NETWORK_PCI_PATH: &str = "PciRoot(0x0)/Pci(0x3,0x0)";
+
+/// Inserts XML `snippet` at the end of a `<dict/>` or `<dict>...</dict>` element spanning `all`.
+fn insert_into_dict(text: &mut String, all: std::ops::Range<usize>, snippet: &str) -> Result<()> {
+    let elem = &text[all.clone()];
+    if elem.starts_with("<dict") && elem.ends_with("/>") {
+        text.replace_range(all, &format!("<dict>{snippet}</dict>"));
+        Ok(())
+    } else if elem.starts_with("<dict") && elem.ends_with("</dict>") {
+        let at = all.end - "</dict>".len();
+        text.insert_str(at, snippet);
+        Ok(())
+    } else {
+        bail!("expected a <dict> element in config.plist");
+    }
+}
+
+/// The config.plist `bytes` with `DeviceProperties > Add > PciRoot(0x0)/Pci(0x3,0x0)` marking
+/// the VM's primary `virtio-net-pci` (`addr=0x3`) NIC as built-in Ethernet (`built-in = <01>`,
+/// `device_type = "ethernet"`), which Apple Account / iCloud / Continuity services require on
+/// `en0`; None where `DeviceProperties > Add` is absent or `PciRoot(0x0)/Pci(0x3,0x0)` already
+/// sets `built-in`. Keeps its byte length where inter-tag whitespace gives the room
+/// ([`nvram::fit`]) so in-place writes into qcow2 images need no new clusters.
+fn with_network_builtin(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut wanted = Config::parse(bytes)?;
+    let Some(add) = wanted
+        .0
+        .get_mut("DeviceProperties")
+        .and_then(plist::Value::as_dictionary_mut)
+        .and_then(|dp| dp.get_mut("Add"))
+        .and_then(plist::Value::as_dictionary_mut)
+    else {
+        return Ok(None);
+    };
+    let existing = add
+        .get(NETWORK_PCI_PATH)
+        .and_then(plist::Value::as_dictionary);
+    if existing.is_some_and(|d| d.contains_key("built-in")) {
+        return Ok(None);
+    }
+    let has_entry = add.contains_key(NETWORK_PCI_PATH);
+    let has_device_type = existing.is_some_and(|d| d.contains_key("device_type"));
+    if has_entry && existing.is_none() {
+        return Ok(None);
+    }
+
+    let old = std::str::from_utf8(bytes).context("its config.plist is not UTF-8 text")?;
+    let mut text = old.to_string();
+
+    if has_entry {
+        let nic = nvram::value(old, &["DeviceProperties", "Add", NETWORK_PCI_PATH])?
+            .context("its config.plist has no network DeviceProperties dict")?;
+        let mut snippet = String::from("<key>built-in</key><data>AQ==</data>");
+        if !has_device_type {
+            snippet.push_str("<key>device_type</key><string>ethernet</string>");
+        }
+        insert_into_dict(&mut text, nic.all, &snippet)?;
+        let nic_dict = add
+            .get_mut(NETWORK_PCI_PATH)
+            .and_then(plist::Value::as_dictionary_mut)
+            .context("network DeviceProperties entry is not a dictionary")?;
+        nic_dict.insert("built-in".into(), plist::Value::Data(vec![0x01]));
+        if !has_device_type {
+            nic_dict.insert(
+                "device_type".into(),
+                plist::Value::String("ethernet".into()),
+            );
+        }
+    } else {
+        let add_el = nvram::value(old, &DEVICE_PROPERTIES_ADD)?
+            .context("its config.plist has no DeviceProperties > Add")?;
+        let snippet = format!(
+            "<key>{NETWORK_PCI_PATH}</key><dict><key>built-in</key><data>AQ==</data><key>device_type</key><string>ethernet</string></dict>"
+        );
+        insert_into_dict(&mut text, add_el.all, &snippet)?;
+        let mut nic_dict = plist::Dictionary::new();
+        nic_dict.insert("built-in".into(), plist::Value::Data(vec![0x01]));
+        nic_dict.insert(
+            "device_type".into(),
+            plist::Value::String("ethernet".into()),
+        );
+        add.insert(NETWORK_PCI_PATH.into(), plist::Value::Dictionary(nic_dict));
+    }
+
+    let text = nvram::fit(text, old.len()).into_bytes();
+    ensure!(
+        Config::parse(&text)?.0 == wanted.0,
+        "the new config.plist does not read as the old one with built-in Ethernet on {NETWORK_PCI_PATH}"
+    );
+    Ok(Some(text))
+}
+
+/// Ensures a stopped x86-64 VM's OpenCore image marks its primary network card (`addr=0x3`)
+/// built-in (`DeviceProperties > Add > PciRoot(0x0)/Pci(0x3,0x0) > built-in = <01>`), and returns
+/// whether that changed the image; written and refused as [`match_processor_type`] says.
+pub fn match_network_builtin(vm: &Vm) -> Result<bool> {
+    let Some(q) = vm.config.q35.as_ref() else {
+        return Ok(false);
+    };
+    if !vm.config.network.enabled {
+        return Ok(false);
+    }
+    let now = read_file(&vm.path(&q.opencore), q.opencore_format, CONFIG_PLIST)?;
+    let Some(wanted) = now.map(|c| with_network_builtin(&c)).transpose()?.flatten() else {
+        return Ok(false);
+    };
+    let wanted = Config::parse(&wanted)?;
+    rewrite_config(vm, with_network_builtin, |config| {
+        ensure!(
+            config.0 == wanted.0,
+            "the copy does not read back with built-in Ethernet on {NETWORK_PCI_PATH}"
+        );
+        Ok(())
+    })
+}
+
 /// The config.plist `bytes` with macOS's own time to TRIM its free space at a start (-1) in place
 /// of none (0), as reims-util's images have it; None for one with another value, which its user
 /// chose, or without the key. It keeps its length where the whitespace between its tags gives the
@@ -1047,6 +1166,10 @@ fn renewal(
             };
             write_sip(&new, &value?).context("set System Integrity Protection in the new image")?;
         }
+        if vm.config.network.enabled {
+            write_network_builtin(&new)
+                .context("mark the VM's network card built-in in the new image")?;
+        }
         let config = Config::read(&new, ImageFormat::Qcow2)
             .context("read the new OpenCore image before replacing the old one")?;
         ensure!(
@@ -1186,6 +1309,23 @@ fn config_plist(image: &Path, format: ImageFormat) -> Result<Vec<u8>> {
 fn write_sip(new: &Path, value: &str) -> Result<()> {
     let made = config_plist(new, ImageFormat::Qcow2)?;
     let edited = sip::with(&made, value)?;
+    let disk = Disk::open_rw(new, ImageFormat::Qcow2)?;
+    let volume = Fat32::open(&disk, esp(&disk)?)?;
+    if edited.len() == made.len() {
+        volume.overwrite(CONFIG_PLIST, &edited)?;
+    } else {
+        volume.replace(CONFIG_PLIST, &edited)?;
+    }
+    disk.sync()
+}
+
+/// Ensures `DeviceProperties > Add > PciRoot(0x0)/Pci(0x3,0x0)` has `built-in = <01>` and
+/// `device_type = "ethernet"` in `new`, a qcow2 image reims-util just made.
+fn write_network_builtin(new: &Path) -> Result<()> {
+    let made = config_plist(new, ImageFormat::Qcow2)?;
+    let Some(edited) = with_network_builtin(&made)? else {
+        return Ok(());
+    };
     let disk = Disk::open_rw(new, ImageFormat::Qcow2)?;
     let volume = Fat32::open(&disk, esp(&disk)?)?;
     if edited.len() == made.len() {
@@ -6388,5 +6528,82 @@ pub(crate) mod tests {
         assert!(warned.is_empty(), "{warned:?}");
         assert_eq!(read(), Some(0));
         assert!(said.last().unwrap().contains("to OpenCore"), "{said:?}");
+    }
+
+    /// Adds a `DeviceProperties` section (with generous indentation whitespace like real OpenCore
+    /// configs) before `<key>Kernel</key>` in `plist`.
+    fn with_device_properties(plist: &str, add_xml: &str) -> String {
+        let pad = "\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+        let at = plist.find("<key>Kernel</key>").unwrap();
+        let dp = format!(
+            "<key>DeviceProperties</key>{pad}<dict>{pad}<key>Add</key>{pad}{add_xml}{pad}<key>Delete</key>{pad}<dict/>{pad}</dict>{pad}"
+        );
+        format!("{}{dp}{}", &plist[..at], &plist[at..])
+    }
+
+    /// Real OpenCore images (both empty `<dict/>` from `reims-util` and ones with other user
+    /// DeviceProperties) get `PciRoot(0x0)/Pci(0x3,0x0) -> { built-in = <01>, device_type =
+    /// "ethernet" }` cleanly in place on both raw and qcow2, keeping exact file length and leaving
+    /// NVRAM Bluetooth keys untouched; idempotent once present, and a no-op where DeviceProperties
+    /// is absent.
+    #[test]
+    fn network_builtin_marks_en0_in_place_and_keeps_nvram() {
+        let env = crate::testenv::Env::new("network-builtin");
+        assert_eq!(with_network_builtin(plist("").as_bytes()).unwrap(), None);
+
+        let empty_dp = with_device_properties(&plist(&enabled("A.kext")), "<dict/>");
+        let with_bt = nvram::with_bluetooth(empty_dp.as_bytes(), Named::AdapterWithSets)
+            .unwrap()
+            .unwrap();
+
+        for format in [ImageFormat::Raw, ImageFormat::Qcow2] {
+            let dir = env.root.join(format.as_str());
+            std::fs::create_dir_all(&dir).unwrap();
+            let raw = image_of(&[("EFI/OC/config.plist", &with_bt)]);
+            let bytes = match format {
+                ImageFormat::Raw => raw,
+                ImageFormat::Qcow2 => qcow2(&raw),
+            };
+            let v = on_reims_vgpu(&dir, &bytes, format);
+            let path = v.path(&v.config.q35.as_ref().unwrap().opencore);
+            assert!(match_network_builtin(&v).unwrap(), "{format:?}");
+            let cfg = Config::read(&path, format).unwrap();
+            let nic = cfg
+                .dict(&["DeviceProperties", "Add", NETWORK_PCI_PATH])
+                .expect("network PCI DeviceProperties added");
+            assert_eq!(nic.get("built-in").and_then(plist::Value::as_data), Some(&[0x01][..]));
+            assert_eq!(
+                nic.get("device_type").and_then(plist::Value::as_string),
+                Some("ethernet")
+            );
+            // Bluetooth NVRAM keys stay intact.
+            assert!(nvram::uses_sets(&cfg.0), "bt_pcie_srs=1 preserved");
+            assert_eq!(std::fs::read(&path).unwrap().len(), bytes.len());
+            // Idempotent on second call.
+            assert!(!match_network_builtin(&v).unwrap(), "{format:?}");
+        }
+
+        // Preserves other user DeviceProperties entries and partial NIC entry lacking `built-in`.
+        let partial = with_device_properties(
+            &plist(""),
+            "<dict><key>PciRoot(0x0)/Pci(0x2,0x0)</key><dict><key>foo</key><string>bar</string></dict><key>PciRoot(0x0)/Pci(0x3,0x0)</key><dict><key>model</key><string>VirtIO</string></dict></dict>",
+        );
+        let edited = with_network_builtin(partial.as_bytes()).unwrap().unwrap();
+        assert_eq!(edited.len(), partial.len());
+        let cfg = Config::parse(&edited).unwrap();
+        assert_eq!(
+            cfg.dict(&["DeviceProperties", "Add", "PciRoot(0x0)/Pci(0x2,0x0)"])
+                .and_then(|d| d.get("foo"))
+                .and_then(plist::Value::as_string),
+            Some("bar")
+        );
+        let nic = cfg.dict(&["DeviceProperties", "Add", NETWORK_PCI_PATH]).unwrap();
+        assert_eq!(nic.get("model").and_then(plist::Value::as_string), Some("VirtIO"));
+        assert_eq!(nic.get("built-in").and_then(plist::Value::as_data), Some(&[0x01][..]));
+        assert_eq!(
+            nic.get("device_type").and_then(plist::Value::as_string),
+            Some("ethernet")
+        );
+        assert_eq!(with_network_builtin(&edited).unwrap(), None);
     }
 }
