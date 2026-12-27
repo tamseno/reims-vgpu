@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "reims-win-bt-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Universal Windows USB HCI Bluetooth bridge for Reims vGPU (usb-reims-bt over loopback TCP)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
