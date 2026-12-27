@@ -1,0 +1,151 @@
+name: CI Full
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-full-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  LIBRARY_APT: >-
+    cmake clang qemu-utils libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev
+    libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev libegl-dev
+    libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev xvfb
+
+jobs:
+  linux-full:
+    name: Linux full sweep (clippy, rustdoc, tests, qemu.patch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          read -ra packages <<< "$LIBRARY_APT"
+          sudo apt-get install -y "${packages[@]}"
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-full
+          workspaces: |
+            . -> target
+            crates/reims-ctl -> target
+
+      - name: Verify patches/qemu.patch applies cleanly to vendor/qemu
+        run: git -C vendor/qemu apply --check ../../patches/qemu.patch
+
+      - name: Clippy workspace (all features, warnings denied)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Rustdoc workspace (Linux & Windows cross-doc)
+        env:
+          RUSTDOCFLAGS: -D warnings
+          DOC_FEATURES: reims-vgpu-vulkan/testkit,reims-vgpu/testkit,reims-vgpu-window/sdl-no-link
+        run: |
+          cargo doc --workspace --no-deps --document-private-items --keep-going --features "$DOC_FEATURES"
+          rustup target add x86_64-pc-windows-gnullvm
+          cargo doc --workspace --no-deps --document-private-items --keep-going \
+            --target x86_64-pc-windows-gnullvm --features "$DOC_FEATURES"
+
+      - name: Test workspace (ci profile, full unsharded)
+        run: |
+          ulimit -c 0
+          cargo nextest run --profile ci --no-fail-fast \
+            -p reims-vgpu-graphics -p reims-vgpu-wireless -p reims-vgpu-vulkan \
+            -p reims-vgpu-window -p reims-vgpu -p reims-vgpu-video
+
+      - name: Clippy and test reims-ctl
+        run: |
+          cargo clippy --manifest-path crates/reims-ctl/Cargo.toml --all-targets -- -D warnings
+          cargo nextest run --manifest-path crates/reims-ctl/Cargo.toml --no-fail-fast
+
+  windows-full:
+    name: Windows full sweep (CLANG64 clippy, tests, bt-bridge)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: clang
+      CXX: clang++
+      AR: llvm-ar
+      CC_x86_64_pc_windows_gnullvm: clang
+      CXX_x86_64_pc_windows_gnullvm: clang++
+      AR_x86_64_pc_windows_gnullvm: llvm-ar
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          path-type: inherit
+          install: >-
+            make diffutils mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja
+
+      - name: Install Rust toolchain (x86_64-pc-windows-gnullvm)
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          echo "RUSTUP_TOOLCHAIN=$channel-x86_64-pc-windows-gnullvm" >> "$GITHUB_ENV"
+          rustup toolchain install --profile minimal --component clippy,rustfmt "$channel-x86_64-pc-windows-gnullvm"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-full
+          workspaces: |
+            . -> target
+            tools/reims-win-bt-bridge -> target
+
+      - name: Verify patches/qemu.patch applies cleanly to vendor/qemu
+        run: git -C vendor/qemu apply --check ../../patches/qemu.patch
+
+      - name: Clippy workspace (all features, warnings denied)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test workspace (ci profile, GPU-free)
+        run: |
+          cargo nextest run --profile ci --target x86_64-pc-windows-gnullvm --no-fail-fast \
+            -p reims-vgpu-graphics -p reims-vgpu-wireless -p reims-vgpu-vulkan \
+            -p reims-vgpu-window -p reims-vgpu -p reims-vgpu-video
+          cargo test --target x86_64-pc-windows-gnullvm -p reims-vgpu-c -- bluetooth
+
+      - name: Clippy and test tools/reims-win-bt-bridge
+        run: |
+          cargo clippy --manifest-path tools/reims-win-bt-bridge/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path tools/reims-win-bt-bridge/Cargo.toml
