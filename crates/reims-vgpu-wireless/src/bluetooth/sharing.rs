@@ -77,18 +77,22 @@
 //! minute whatever ended them (`Pace`). A reset inside the wait makes no link, and the model
 //! answers alone until a later one.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::{Duration, Instant};
 
 use super::commands::{KNOWN, RESET, SUCCESS};
 use super::h4;
 
 /// The arbiter's socket for guests, which its binary listens on.
+#[cfg(not(windows))]
 pub const SOCKET: &str = "/run/reims-vgpu-bt-arbiter/guests";
+/// The Windows Bluetooth bridge loopback TCP address (`REIMS_VGPU_BT_BRIDGE` overrides it).
+#[cfg(windows)]
+pub const SOCKET: &str = "127.0.0.1:41955";
 
 /// The opcode of the model's first packet on a link, before any of the guest's: a command in the
 /// vendor group that names the guest's LE identity, and says whether it uses advertising sets
@@ -120,40 +124,40 @@ pub const WRITE_WAIT_MS: u64 = 1000;
 /// The most links that may end in [`LINKS_WITHIN`] before the model makes no other: with the next
 /// one, a start of the service for each stays below its unit's limit, 5 starts in 60 s
 /// (reims-ctl's `bluetooth_sharing.rs`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) const LINKS_MOST: usize = 4;
 /// See [`LINKS_MOST`]: the unit's 60 s, and some more, as the service starts after the link.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const LINKS_WITHIN: Duration = Duration::from_secs(70);
 /// The wait after a link that the arbiter ended with nothing served, doubled for each one after
 /// it, up to [`REFUSED_WAIT_MOST`] (INFERRED: a user who turned the host's adapter on, or another
 /// virtual machine off, finds the guest's switch working within it).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const REFUSED_WAIT: Duration = Duration::from_secs(5);
 /// See [`REFUSED_WAIT`].
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const REFUSED_WAIT_MOST: Duration = Duration::from_secs(40);
 
 /// The wait before the model looks for the arbiter (INFERRED: one that is started or installed
 /// again is found soon after), doubled for each link in a row that ended before it had
 /// [`LASTED`], up to [`LOOK_WAIT_MOST`].
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const LOOK_WAIT: Duration = Duration::from_secs(5);
 /// See [`LOOK_WAIT`]: a service that can't share is started, and ends, at most once in it for a
 /// virtual machine's looks.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const LOOK_WAIT_MOST: Duration = Duration::from_secs(5 * 60);
 /// The wait before the model looks again where the service has another adapter than the one the
 /// guest has the address of: past the 5 minutes a service with no guest goes on for, so that each
 /// look starts it anew, which takes the first adapter once it is back.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub const OTHER_ADAPTER_WAIT: Duration = Duration::from_secs(6 * 60);
 /// How long a link that served the guest is up before the service counts as one that stays.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const LASTED: Duration = Duration::from_secs(60);
 
 /// When the model may link again, by how its last links ended.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Default)]
 pub(super) struct Pace {
     /// When the latest links ended that may have cost the service a start, at most
@@ -167,7 +171,7 @@ pub(super) struct Pace {
     short: u32,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Pace {
     /// A link was made at `now`.
     pub(super) fn linked(&mut self, now: Instant) {
@@ -274,7 +278,7 @@ pub fn valid_identity(identity: [u8; 6]) -> bool {
 
 /// Whether `address`, in HCI's byte order, is an adapter's own and not one a host made up for its
 /// machine: its locally administered bit, the second of its most significant byte, is not set.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn an_adapters(address: [u8; 6]) -> bool {
     let [.., top] = address;
     top & 0x02 == 0

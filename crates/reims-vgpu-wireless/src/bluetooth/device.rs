@@ -3,15 +3,19 @@
 //! and, where it shares the host's adapter, its link to the arbiter ([`super::sharing`]).
 
 use std::collections::{BTreeSet, VecDeque};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{ErrorKind, Read, Write};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::net::Shutdown;
+#[cfg(windows)]
+use std::net::{SocketAddr, TcpStream};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,7 +23,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use super::commands::{self, Controller, Effect};
 use super::h4::{self, Limits, Split, Splitter};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::sharing;
 use super::sharing::{Host, Sharing};
 use crate::requests::Requests;
@@ -37,16 +41,26 @@ pub struct Config {
 }
 
 /// The most bytes a link's thread reads from the arbiter at once.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const LINK_READ: usize = 4096;
+
+/// Bounded loopback TCP connect timeout on Windows (a listening local bridge connects in `<1 ms`,
+/// while an unbound loopback port retries SYNs until timeout).
+#[cfg(windows)]
+const WINDOWS_CONNECT_WAIT: Duration = Duration::from_millis(50);
+
+/// Bounded read poll timeout on Windows so `unlink` / `Drop` finishes promptly even if Winsock
+/// does not immediately wake a blocked `recv()` on `shutdown()`.
+#[cfg(windows)]
+const WINDOWS_READ_POLL: Duration = Duration::from_millis(50);
 
 /// The most times in [`FAILURES_WITHIN`] the guest is told that its controller failed: past it,
 /// a service that dies again after each return is no longer followed, and the guest's Bluetooth
 /// stays the model's until the guest resets it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) const FAILURES_MOST: usize = 3;
 /// See [`FAILURES_MOST`].
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const FAILURES_WITHIN: Duration = Duration::from_secs(60);
 
 /// The unit of an inquiry's length.
@@ -99,12 +113,12 @@ struct Inner {
     /// Whether the device is being released.
     released: bool,
     /// Where the device shares the host's adapter: its link to the arbiter.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     shared: Option<Shared>,
 }
 
 /// The device's side of its link to the arbiter ([`super::sharing`]).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 struct Shared {
     sharing: Sharing,
@@ -149,6 +163,14 @@ struct Shared {
     /// The last link's thread: one at a time, as a new link waits for the last one's thread
     /// first, and so does the device's release.
     reader: Option<JoinHandle<()>>,
+    /// Whether a Windows loopback TCP connect is currently in flight with `Inner` unlocked, so
+    /// concurrent callers never double-connect or leak sockets.
+    #[cfg(windows)]
+    connecting: bool,
+    /// Incremented on every `power_on()` so an in-flight unlocked connect discards its socket if
+    /// the guest reset the controller meanwhile.
+    #[cfg(windows)]
+    reset_generation: u64,
 }
 
 /// The device's end of a link.
@@ -163,8 +185,16 @@ struct Link {
     held: UnixStream,
 }
 
+/// The device's end of a link to the Windows Bluetooth bridge over loopback TCP.
+#[cfg(windows)]
+#[derive(Debug)]
+struct Link {
+    socket: TcpStream,
+    closed: Arc<AtomicBool>,
+}
+
 /// Whose a link that is up is.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Standing {
     /// The guest's: its commands and data go on it, and what comes on it goes to the guest.
@@ -180,7 +210,7 @@ enum Standing {
 }
 
 /// The device's own looks for the arbiter ([`super::sharing`]).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Default)]
 struct Look {
     /// When the next one is due: none while a link is up, and before the guest's first packet
@@ -201,7 +231,7 @@ fn now() -> Instant {
     Instant::now()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Shared {
     /// Whether the guest may be told now that its controller failed, noted where it may.
     fn may_fail(&mut self) -> bool {
@@ -251,7 +281,7 @@ impl Device {
                 inquiry_ends: None,
                 inquiries: None,
                 released: false,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 shared: None,
             })),
             inquiry: Arc::new(Condvar::new()),
@@ -260,12 +290,11 @@ impl Device {
 
     /// A device as the controller comes out of power-on that shares the host's adapter: it links
     /// to the arbiter, where it listens, at the guest's first packet after a power-on, and at its
-    /// HCI Reset while not linked, and it looks for one that comes later ([`super::sharing`]). Off
-    /// Unix, no arbiter runs, and the device answers alone.
+    /// HCI Reset while not linked, and it looks for one that comes later ([`super::sharing`]).
     pub fn sharing(config: Config, sharing: Sharing) -> Device {
         let device = Device::new(config);
         device.inner.lock().host = Some(Arc::clone(&sharing.host));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             device.inner.lock().shared = Some(Shared {
                 sharing,
@@ -286,9 +315,13 @@ impl Device {
                 used: false,
                 look: Look::default(),
                 reader: None,
+                #[cfg(windows)]
+                connecting: false,
+                #[cfg(windows)]
+                reset_generation: 0,
             });
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         drop(sharing);
         device
     }
@@ -298,7 +331,7 @@ impl Device {
     pub fn write(&self, bytes: &[u8]) {
         let mut inner = self.inner.lock();
         let splits = inner.splitter.feed(bytes);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if !splits.is_empty()
             && let Some(shared) = inner.shared.as_mut()
         {
@@ -398,7 +431,7 @@ impl Device {
     }
 
     /// Has the next look for the arbiter, which is awaited, made now.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(super) fn look_now(&self) {
         let mut inner = self.inner.lock();
         let look = inner.shared.as_mut().map(|s| &mut s.look);
@@ -411,12 +444,32 @@ impl Device {
     }
 
     /// How long from now the next look for the arbiter is due, where one is.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(super) fn next_look(&self) -> Option<Duration> {
         let inner = self.inner.lock();
         let at = inner.shared.as_ref().and_then(|s| s.look.at);
         at.map(|at| at.saturating_duration_since(now()))
     }
+}
+
+/// Connects to the Windows loopback Bluetooth bridge without holding the device mutex.
+#[cfg(windows)]
+fn connect_windows(
+    socket_path: &std::path::Path,
+    write_wait: Duration,
+) -> std::io::Result<(Link, TcpStream, Arc<AtomicBool>)> {
+    let addr = socket_path
+        .to_str()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "invalid bridge address"))?;
+    let stream = TcpStream::connect_timeout(&addr, WINDOWS_CONNECT_WAIT)?;
+    let _ = stream.set_nodelay(true);
+    stream.set_write_timeout(Some(write_wait))?;
+    let reading = stream.try_clone()?;
+    reading.set_read_timeout(Some(WINDOWS_READ_POLL))?;
+    let closed = Arc::new(AtomicBool::new(false));
+    let reader_closed = Arc::clone(&closed);
+    Ok((Link { socket: stream, closed }, reading, reader_closed))
 }
 
 /// Links `device`, whose lock `inner` is, to the arbiter where it shares the host's adapter and
@@ -429,7 +482,7 @@ impl Device {
 /// The last link was let go, which ends its thread's wait at once ([`Link`]): its
 /// thread is waited for with the device's lock let go, as it takes the lock once more to find its
 /// link gone.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn link(device: &Arc<Mutex<Inner>>, inner: &mut MutexGuard<'_, Inner>, look: bool) {
     loop {
         let released = inner.released;
@@ -441,6 +494,10 @@ fn link(device: &Arc<Mutex<Inner>>, inner: &mut MutexGuard<'_, Inner>, look: boo
             // was let go.
             return;
         }
+        #[cfg(windows)]
+        if shared.connecting {
+            return;
+        }
         let Some(last) = shared.reader.take() else {
             break;
         };
@@ -448,36 +505,98 @@ fn link(device: &Arc<Mutex<Inner>>, inner: &mut MutexGuard<'_, Inner>, look: boo
             let _ = last.join();
         });
     }
+    let wait = Duration::from_millis(sharing::WRITE_WAIT_MS);
+    #[cfg(unix)]
+    let made = {
+        let inner: &mut Inner = inner;
+        let Some(shared) = inner.shared.as_mut() else {
+            return;
+        };
+        if shared.look.thread.is_none() {
+            let looked = Arc::clone(device);
+            let wake = Arc::clone(&shared.look.wake);
+            #[expect(
+                clippy::disallowed_types,
+                reason = "no driver runs on it: it waits for the arbiter's return"
+            )]
+            let spawned = thread::Builder::new()
+                .name("reims-vgpu.bluetooth-look".into())
+                .spawn(move || look_for_arbiter(&looked, &wake));
+            // Without it the device links where the guest starts anew alone.
+            shared.look.thread = spawned.ok();
+        }
+        if !shared.pace.may_link(now()) {
+            shared.look_later();
+            let name = "not linked: the last links ended too soon";
+            return inner.counts.sharing.note(name, 0);
+        }
+        UnixStream::connect(&shared.sharing.socket).and_then(|stream| {
+            stream.set_write_timeout(Some(wait))?;
+            let reading = stream.try_clone()?;
+            let (held, gone) = UnixStream::pair()?;
+            let socket = stream;
+            Ok((Link { socket, held }, reading, gone))
+        })
+    };
+    #[cfg(windows)]
+    let made = {
+        let (socket_path, saved_reset_gen) = {
+            let inner: &mut Inner = inner;
+            let Some(shared) = inner.shared.as_mut() else {
+                return;
+            };
+            if shared.look.thread.is_none() {
+                let looked = Arc::clone(device);
+                let wake = Arc::clone(&shared.look.wake);
+                #[expect(
+                    clippy::disallowed_types,
+                    reason = "no driver runs on it: it waits for the arbiter's return"
+                )]
+                let spawned = thread::Builder::new()
+                    .name("reims-vgpu.bluetooth-look".into())
+                    .spawn(move || look_for_arbiter(&looked, &wake));
+                // Without it the device links where the guest starts anew alone.
+                shared.look.thread = spawned.ok();
+            }
+            if !shared.pace.may_link(now()) {
+                shared.look_later();
+                let name = "not linked: the last links ended too soon";
+                return inner.counts.sharing.note(name, 0);
+            }
+            shared.connecting = true;
+            (shared.sharing.socket.clone(), shared.reset_generation)
+        };
+        // Release the device mutex across loopback TCP connect so QEMU's main loop never stalls
+        // when the host Bluetooth bridge is offline.
+        let res = MutexGuard::unlocked(inner, || connect_windows(&socket_path, wait));
+        let stale = {
+            let released = inner.released;
+            let Some(shared) = inner.shared.as_mut() else {
+                if let Ok((link, reading, _)) = res {
+                    let _ = link.socket.shutdown(Shutdown::Both);
+                    drop(reading);
+                }
+                return;
+            };
+            shared.connecting = false;
+            released
+                || shared.link.is_some()
+                || shared.reset_generation != saved_reset_gen
+                || (look && shared.due)
+        };
+        if stale {
+            if let Ok((link, reading, _)) = res {
+                let _ = link.socket.shutdown(Shutdown::Both);
+                drop(reading);
+            }
+            return;
+        }
+        res
+    };
     let inner: &mut Inner = inner;
     let Some(shared) = inner.shared.as_mut() else {
         return;
     };
-    if shared.look.thread.is_none() {
-        let looked = Arc::clone(device);
-        let wake = Arc::clone(&shared.look.wake);
-        #[expect(
-            clippy::disallowed_types,
-            reason = "no driver runs on it: it waits for the arbiter's return"
-        )]
-        let spawned = thread::Builder::new()
-            .name("reims-vgpu.bluetooth-look".into())
-            .spawn(move || look_for_arbiter(&looked, &wake));
-        // Without it the device links where the guest starts anew alone.
-        shared.look.thread = spawned.ok();
-    }
-    if !shared.pace.may_link(now()) {
-        shared.look_later();
-        let name = "not linked: the last links ended too soon";
-        return inner.counts.sharing.note(name, 0);
-    }
-    let wait = Duration::from_millis(sharing::WRITE_WAIT_MS);
-    let made = UnixStream::connect(&shared.sharing.socket).and_then(|stream| {
-        stream.set_write_timeout(Some(wait))?;
-        let reading = stream.try_clone()?;
-        let (held, gone) = UnixStream::pair()?;
-        let socket = stream;
-        Ok((Link { socket, held }, reading, gone))
-    });
     let Ok((made, reading, gone)) = made else {
         shared.look_later();
         if !look {
@@ -495,7 +614,12 @@ fn link(device: &Arc<Mutex<Inner>>, inner: &mut MutexGuard<'_, Inner>, look: boo
     )]
     let spawned = thread::Builder::new()
         .name("reims-vgpu.bluetooth-arbiter".into())
-        .spawn(move || read_link(&read, reading, &gone, generation, &*host));
+        .spawn(move || {
+            #[cfg(unix)]
+            read_link(&read, reading, &gone, generation, &*host);
+            #[cfg(windows)]
+            read_link(&read, reading, gone, generation, &*host);
+        });
     let Ok(reader) = spawned else {
         let _ = made.socket.shutdown(Shutdown::Both);
         shared.look_later();
@@ -528,7 +652,7 @@ fn link(device: &Arc<Mutex<Inner>>, inner: &mut MutexGuard<'_, Inner>, look: boo
 /// The thread that looks for the arbiter while the device answers alone and the guest uses its
 /// controller ([`super::sharing`]). It waits, with the device's lock let go, for the next look's
 /// time, or for one to be due.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn look_for_arbiter(device: &Arc<Mutex<Inner>>, wake: &Condvar) {
     let mut inner = device.lock();
     while !inner.released {
@@ -565,7 +689,7 @@ impl Drop for Device {
         if let Some(inquiries) = inquiries {
             let _ = inquiries.join();
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let looks = {
                 let mut inner = self.inner.lock();
@@ -672,6 +796,44 @@ fn read_link(
     }
 }
 
+#[cfg(windows)]
+fn read_link(
+    device: &Mutex<Inner>,
+    mut stream: TcpStream,
+    closed: Arc<AtomicBool>,
+    generation: u64,
+    host: &dyn Host,
+) {
+    let mut splitter = Splitter::new(Limits::SPEC);
+    let mut buf = vec![0u8; LINK_READ];
+    while !closed.load(Ordering::Acquire) {
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        };
+        let splits = splitter.feed(buf.get(..n).unwrap_or(&[]));
+        let handed = device.lock().hand_on(generation, splits);
+        match handed {
+            Some(true) => host.bytes_waiting(),
+            Some(false) => {}
+            None => return,
+        }
+    }
+    let answered = device.lock().link_ended(generation);
+    if answered {
+        host.bytes_waiting();
+    }
+}
+
 impl Inner {
     /// One thing the guest's bytes gave. While linked, the commands
     /// [`super::sharing::forwards`] names and the ACL and SCO data go to the arbiter. The model
@@ -685,18 +847,18 @@ impl Inner {
             } => {
                 let opcode = u16::from_le_bytes([byte(&bytes, 0), byte(&bytes, 1)]);
                 let params = bytes.get(3..).unwrap_or(&[]);
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Some(shared) = self.shared.as_mut() {
                     shared.used = opcode != commands::RESET;
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if sharing::forwards(opcode) && self.forward(opcode, params, &bytes) {
                     return;
                 }
                 self.command(opcode, params);
             }
             Split::Packet { kind, bytes } => {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if self.forward_data(kind, &bytes) {
                     return;
                 }
@@ -773,18 +935,22 @@ impl Inner {
         self.splitter = Splitter::new(Limits::H4);
         self.pending.clear();
         self.counts.resets.note("power-on reset", 0);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.unlink(None);
             if let Some(shared) = self.shared.as_mut() {
                 shared.due = true;
+                #[cfg(windows)]
+                {
+                    shared.reset_generation = shared.reset_generation.wrapping_add(1);
+                }
             }
         }
     }
 }
 
 /// Whether `split` is the guest's HCI Reset.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_reset(split: &Split) -> bool {
     let [lo, hi] = commands::RESET.to_le_bytes();
     matches!(split, Split::Packet { kind: h4::COMMAND, bytes } if bytes.starts_with(&[lo, hi]))
@@ -816,7 +982,7 @@ pub(super) fn unknown_line(opcode: u16, params: &[u8]) -> String {
 }
 
 /// The device while it shares the host's adapter ([`super::sharing`]).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Inner {
     /// The guest's ACL or SCO data to the arbiter, `bytes` its header and payload, counted; data
     /// the link fails on is dropped, and counted so. Whether it was the link's to take: false for
@@ -916,6 +1082,8 @@ impl Inner {
         let Some(link) = shared.link.take() else {
             return;
         };
+        #[cfg(windows)]
+        link.closed.store(true, Ordering::Release);
         let _ = link.socket.shutdown(Shutdown::Both);
         drop(link);
         shared.generation = shared.generation.wrapping_add(1);
@@ -1129,4 +1297,152 @@ impl Inner {
 /// Byte `at` of `bytes`, 0 past them.
 fn byte(bytes: &[u8], at: usize) -> u8 {
     bytes.get(at).copied().unwrap_or(0)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct CountHost(AtomicUsize);
+    impl Host for CountHost {
+        fn bytes_waiting(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// When the host bridge is offline, `look_for_arbiter`'s loopback TCP connect must NOT hold
+    /// the device mutex (so QEMU's `pending()` / `read()` never stall) and connect/drop stay
+    /// tightly bounded.
+    #[test]
+    fn offline_windows_connect_does_not_hold_device_lock() {
+        let host = Arc::new(CountHost(AtomicUsize::new(0)));
+        let device = Arc::new(Device::sharing(
+            Config {
+                address: [2, 0, 0, 0, 0, 1],
+            },
+            Sharing {
+                identity: [0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0xcf],
+                sets: false,
+                socket: "127.0.0.1:1".into(),
+                host,
+            },
+        ));
+        // Trigger initial connect (offline -> bounded by WINDOWS_CONNECT_WAIT = 50ms) and send a
+        // non-reset command so `shared.used = true` keeps `look_for_arbiter` active.
+        let started = now();
+        device.write(&[0x01, 0x02, 0x20, 0x00]);
+        let initial_elapsed = started.elapsed();
+        assert!(
+            initial_elapsed < Duration::from_millis(250),
+            "offline initial connect should be bounded (~50ms), took {initial_elapsed:?}"
+        );
+        let mut buf = [0u8; 32];
+        assert!(device.read(&mut buf) > 0, "model answered locally");
+        assert!(device.next_look().is_some(), "offline look should be scheduled");
+
+        // Trigger background look_for_arbiter connect while measuring device lock latency on a
+        // foreground caller (`pending()`).
+        device.look_now();
+        let mut worst_lock_wait = Duration::ZERO;
+        let probe_end = now() + Duration::from_millis(90);
+        while now() < probe_end {
+            let t = now();
+            let _ = device.pending();
+            let dt = t.elapsed();
+            if dt > worst_lock_wait {
+                worst_lock_wait = dt;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            worst_lock_wait < Duration::from_millis(15),
+            "device.pending() stalled for {worst_lock_wait:?} during background connect"
+        );
+
+        let drop_start = now();
+        drop(device);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(200),
+            "drop took too long: {drop_elapsed:?}"
+        );
+    }
+
+    /// Real Windows loopback TCP server attach, HELLO + HCI Reset forwarding, response delivery,
+    /// and bounded clean teardown.
+    #[test]
+    fn windows_tcp_link_forwards_and_tears_down_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "test loopback TCP server")]
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut got = Vec::new();
+            let mut tmp = [0u8; 64];
+            // Expect HELLO (11 bytes) + READ_BD_ADDR (4 bytes) because config.address is an
+            // adapter address (Standing::Checked).
+            while got.len() < 15 {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(&got[..3], &[0x01, 0xFE, 0xFF], "HELLO first");
+            assert_eq!(&got[11..15], &[0x01, 0x09, 0x10, 0x00], "READ_BD_ADDR check");
+            // Reply matching BD_ADDR so the device promotes to Standing::Guests and forwards Reset.
+            stream
+                .write_all(&[
+                    0x04, 0x0E, 0x0A, 0x01, 0x09, 0x10, 0x00, 2, 0, 0, 0, 0, 1,
+                ])
+                .unwrap();
+            let _ = stream.flush();
+            while got.len() < 19 {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(&got[15..19], &[0x01, 0x03, 0x0C, 0x00], "HCI Reset forwarded");
+            // Reply Command Complete for HCI Reset.
+            stream
+                .write_all(&[0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00])
+                .unwrap();
+            let _ = stream.flush();
+            // Wait until client shuts down on drop.
+            let mut drain = [0u8; 16];
+            let _ = stream.read(&mut drain);
+        });
+
+        let host = Arc::new(CountHost(AtomicUsize::new(0)));
+        let device = Device::sharing(
+            Config {
+                address: [2, 0, 0, 0, 0, 1],
+            },
+            Sharing {
+                identity: [0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0xcf],
+                sets: true,
+                socket: addr.to_string().into(),
+                host: Arc::clone(&host) as Arc<dyn Host>,
+            },
+        );
+        device.write(&[0x01, 0x03, 0x0C, 0x00]);
+        let deadline = now() + Duration::from_secs(1);
+        while device.pending() < 7 && now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut buf = [0u8; 16];
+        let n = device.read(&mut buf);
+        assert_eq!(&buf[..n], &[0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]);
+        assert!(host.0.load(Ordering::SeqCst) >= 1);
+
+        let drop_start = now();
+        drop(device);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(200),
+            "teardown should finish promptly"
+        );
+        server.join().unwrap();
+    }
 }
