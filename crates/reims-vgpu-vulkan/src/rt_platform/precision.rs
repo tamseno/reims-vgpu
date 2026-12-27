@@ -32,6 +32,7 @@
 //! process is its first on the device.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use metal2vulkan_runtime as rt;
 
@@ -40,9 +41,7 @@ use crate::core::sync::Mutex;
 /// Counts each of `notes`, rt's precision notes of what `sel` made, under its code, and writes the
 /// line of the process's first of each code on stderr (the module's docs).
 pub fn noted(sel: &'static str, notes: impl IntoIterator<Item = rt::PrecisionNote>) {
-    for line in first_lines(sel, notes) {
-        super::unbuilt::say(&line);
-    }
+    for_each_first_line(sel, notes, |line| super::unbuilt::say(&line));
 }
 
 /// [`noted`] of those of `notes`, all rt's precision notes of an object now, that are not in
@@ -52,8 +51,13 @@ pub(super) fn noted_since(
     counted: &Mutex<Vec<rt::PrecisionNote>>,
     notes: Vec<rt::PrecisionNote>,
 ) {
+    if notes.is_empty() {
+        return;
+    }
     let new = brought(&mut counted.lock(), notes);
-    noted(sel, new);
+    if !new.is_empty() {
+        noted(sel, new);
+    }
 }
 
 /// Those of `notes` not in `counted`, each once, which `counted` then holds ([`noted_since`]).
@@ -70,26 +74,71 @@ fn brought(
     counted.get(held..).unwrap_or_default().to_vec()
 }
 
-/// The codes whose first line the process wrote ([`first_lines`]).
+/// Lock-free bitmask mirroring [`SAID`] for `PrecisionNote` variants whose discriminant fits in
+/// 128 bits, eliminating global mutex and `BTreeSet` lookups on the hot path after a note's first
+/// occurrence.
+static SAID_BITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The codes whose first line the process wrote ([`for_each_first_line`]).
 static SAID: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
-/// Whether the process wrote the first line of `code` ([`first_lines`]).
+/// Whether the process wrote the first line of `code` ([`for_each_first_line`]).
 #[cfg(test)]
 pub(super) fn said(code: &str) -> bool {
     SAID.lock().contains(code)
 }
 
-/// [`noted`]'s counts of `notes`, and the lines of the process's first of each of their codes,
-/// for it to write.
-fn first_lines(sel: &str, notes: impl IntoIterator<Item = rt::PrecisionNote>) -> Vec<String> {
-    let mut lines = Vec::new();
+/// Returns `true` if `note` was NOT previously recorded in [`SAID`], recording it on its first
+/// occurrence. Uses [`SAID_BITS`] for a lock-free fast path on all subsequent occurrences.
+#[inline]
+fn record_first(note: rt::PrecisionNote, code: &'static str) -> bool {
+    let idx = note as usize;
+    if idx < 128 {
+        let word = idx >> 6;
+        let bit = 1_u64 << (idx & 63);
+        if let Some(slot) = SAID_BITS.get(word)
+            && (slot.load(Ordering::Acquire) & bit) != 0
+        {
+            return false;
+        }
+        return record_first_slow(word, bit, code);
+    }
+    SAID.lock().insert(code)
+}
+
+/// Slow path of [`record_first`]: inserts `code` into [`SAID`] under its lock and sets its bit in
+/// [`SAID_BITS`] so all future calls take the lock-free fast path.
+#[cold]
+fn record_first_slow(word: usize, bit: u64, code: &'static str) -> bool {
+    let first = SAID.lock().insert(code);
+    if let Some(slot) = SAID_BITS.get(word) {
+        slot.fetch_or(bit, Ordering::Release);
+    }
+    first
+}
+
+/// Counts each of `notes` under its code and invokes `on_first` with the formatted line for each
+/// code seen for the first time in this process. Allocates nothing on the hot path.
+fn for_each_first_line(
+    sel: &str,
+    notes: impl IntoIterator<Item = rt::PrecisionNote>,
+    mut on_first: impl FnMut(String),
+) {
     for note in notes {
         let code = note.code();
         crate::answer::count_kind(code);
-        if SAID.lock().insert(code) {
-            lines.push(note_line(sel, code));
+        if record_first(note, code) {
+            on_first(note_line(sel, code));
         }
     }
+}
+
+/// [`noted`]'s counts of `notes`, and the lines of the process's first of each of their codes,
+/// for tests.
+#[cfg(test)]
+fn first_lines(sel: &str, notes: impl IntoIterator<Item = rt::PrecisionNote>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for_each_first_line(sel, notes, |line| lines.push(line));
     lines
 }
 

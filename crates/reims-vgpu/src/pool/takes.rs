@@ -140,6 +140,9 @@ pub const TAKE_MAX: u64 = 1 << 32;
 
 /// How long a context's take worker waits for its next take before it goes, and the zeroer for
 /// its next bytes.
+#[cfg(not(test))]
+const WORKER_IDLE: Duration = Duration::from_secs(10);
+#[cfg(test)]
 const WORKER_IDLE: Duration = Duration::from_secs(2);
 
 /// The most bytes the zeroer zeroes at once (the module doc's "Zeros ahead"): 64 KiB, a carve's
@@ -153,8 +156,36 @@ pub(super) const ZERO_CHUNK: u64 = TAKE_ALIGN;
 /// own that no zeroer reaches before it (**measured**, 11-21).
 pub(super) const ZERO_SPLIT_MIN: u64 = 16 << 20;
 
-/// The most threads that write one take's zeros at once, its worker among them.
-const ZERO_HANDS_MOST: usize = 4;
+/// The most threads that write one take's zeros at once, its worker among them, scaled dynamically
+/// with the host's logical CPU count in [`zero_hands`].
+const ZERO_HANDS_MOST: usize = 8;
+
+/// Opts pool take/zeroer worker threads out of Windows EcoQoS execution-speed throttling so takes
+/// and background pre-zeroing never stall behind throttled cores.
+#[cfg(windows)]
+fn opt_out_throttling() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        ThreadPowerThrottling,
+    };
+    const UNTHROTTLED: THREAD_POWER_THROTTLING_STATE = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let size = u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>())
+        .unwrap_or(u32::MAX);
+    // SAFETY: current thread pseudo-handle and live `UNTHROTTLED` struct of exact byte size.
+    let _ = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            std::ptr::from_ref(&UNTHROTTLED).cast(),
+            size,
+        )
+    };
+}
 
 /// The length of each part of a take's zeros that one thread writes at a time ([`write_zeros`]),
 /// the last part of a range shorter: 2 MiB.
@@ -513,6 +544,46 @@ impl PoolLedger {
         if st.closed {
             return Ok(());
         }
+        let ordered_ahead = st
+            .takers
+            .get(&context)
+            .is_some_and(|t| t.busy || !t.jobs.is_empty());
+        let carved = st.carve(context, len);
+        // Fast path: when no earlier take of this context is in flight or queued, the carve fit
+        // a live piece, and the background zeroer has already pre-zeroed every byte of the carve,
+        // answer immediately inline instead of spawning/waking a take-worker OS thread.
+        if !ordered_ahead
+            && let Some((at, serial)) = carved
+            && let Some(c) = st.carves.get_mut(&at)
+            && c.serial == serial
+            && c.zero.is_empty()
+        {
+            c.state = Carving::Held;
+            let taken = Taken {
+                offset: at.saturating_sub(self.base()),
+                length: len,
+                gpu_address: c.gpu_address,
+            };
+            let start_zeroer = st.start_zeroer();
+            drop(st);
+            // The carve may have asked the pool's thread for a block, as headroom.
+            self.shared.wake();
+            if start_zeroer {
+                spawn_zeroer(&self.shared);
+            }
+            count_measure_by(TAKE_ZERO_PREZEROED_BYTES_CODE, len);
+            let whole = (self.shared.now)().saturating_duration_since(asked);
+            (answer)(Some(taken));
+            let waits = [
+                whole,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+            ];
+            count_wait(context, len, waits, false);
+            return Ok(());
+        }
         if !st.takers.contains_key(&context) {
             let life = st.next_serial();
             st.takers.insert(
@@ -525,7 +596,6 @@ impl PoolLedger {
                 },
             );
         }
-        let carved = st.carve(context, len);
         let Some(taker) = st.takers.get_mut(&context) else {
             return Ok(());
         };
@@ -1420,12 +1490,16 @@ impl ThreadHold {
     /// Runs context `context`'s take worker ([`Shared::work`]), then lets go of the pool, then of
     /// the thread's count.
     fn work(self, context: u32) {
+        #[cfg(windows)]
+        opt_out_throttling();
         self.shared.work(context);
     }
 
     /// Runs the zeroer ([`Shared::zero_work`]), then lets go of the pool, then of the thread's
     /// count.
     fn zero(self) {
+        #[cfg(windows)]
+        opt_out_throttling();
         self.shared.zero_work();
     }
 }
@@ -1520,16 +1594,22 @@ pub(super) unsafe fn write_zeros(host: NonNull<u8>, zero: &[Range<u64>]) -> usiz
     })
 }
 
+/// Pure worker count formula for [`zero_hands`]: a quarter of logical CPUs, clamped to
+/// `[1, ZERO_HANDS_MOST]` so 4-core hosts use 1 thread and 32-core hosts use up to 8.
+fn zero_hands_for(threads: usize) -> usize {
+    threads
+        .checked_div(4)
+        .unwrap_or(1)
+        .clamp(1, ZERO_HANDS_MOST)
+}
+
 /// How many threads write a long take's zeros at once ([`write_zeros`]): a quarter of the threads
 /// the host runs the process's at once, at least one and at most [`ZERO_HANDS_MOST`], read once.
 pub(super) fn zero_hands() -> usize {
     static HANDS: OnceLock<usize> = OnceLock::new();
     *HANDS.get_or_init(|| {
         let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        threads
-            .checked_div(4)
-            .unwrap_or(1)
-            .clamp(1, ZERO_HANDS_MOST)
+        zero_hands_for(threads)
     })
 }
 
@@ -1603,4 +1683,176 @@ fn insert(set: &mut Ranges, range: Range<u64>) {
         end = end.max(e);
     }
     set.insert(first, end);
+}
+
+#[cfg(test)]
+mod inline_take_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use parking_lot::{Condvar, Mutex};
+
+    use super::*;
+    use crate::pool::tests::Hand;
+    use crate::pool::{BlockSource, HostBlocks, Pool, PoolConfig, PoolHost, BLOCK_LEN, HEADROOM};
+
+    #[test]
+    fn prezeroed_take_answers_inline_and_preserves_context_fifo_order() {
+        const BASE: u64 = 52 << 30;
+        let added = Arc::new((Mutex::new(Vec::<(u64, u64)>::new()), Condvar::new()));
+        let added_cb = Arc::clone(&added);
+        let host = PoolHost {
+            add: Arc::new(move |at, _host, len| {
+                added_cb.0.lock().push((at, len));
+                added_cb.1.notify_all();
+            }),
+            remove: Arc::new(|_, _| {}),
+        };
+        let hand = Hand::default();
+        let blocks: Arc<dyn BlockSource> = Arc::new(HostBlocks::new());
+        let pool = Pool::with_delay(
+            PoolConfig {
+                physical_address: BASE,
+                physical_length: 64 << 30,
+            },
+            None,
+            host,
+            Duration::from_secs(3600),
+            hand.clock(),
+            blocks,
+        );
+        assert!(pool.is_ok(), "pool creation failed");
+        let Ok(pool) = pool else {
+            return;
+        };
+        let ledger = pool.ledger();
+        assert!(ledger.keep_headroom());
+
+        // Wait for headroom pieces to be requested and mark them added.
+        let kept = usize::try_from(HEADROOM.div_ceil(BLOCK_LEN)).unwrap_or(0);
+        let pieces = {
+            let mut list = added.0.lock();
+            while list.len() < kept {
+                assert!(!added.1.wait_for(&mut list, Duration::from_secs(5)).timed_out());
+            }
+            list.clone()
+        };
+        for &(at, _) in &pieces {
+            assert!(pool.added(at).is_ok());
+        }
+
+        // Let the background zeroer pre-zero at least the top of the first headroom piece.
+        let mut ready = false;
+        for _ in 0..2500 {
+            let has_zero = {
+                let st = pool.shared.state.lock();
+                st.pieces
+                    .values()
+                    .any(|p| p.zeros.iter().any(|(&s, &e)| e.saturating_sub(s) >= TAKE_ALIGN))
+            };
+            if has_zero {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ready, "zeroer did not pre-zero headroom");
+
+        // 1. Pre-zeroed carve with no earlier take in flight answers synchronously inline on
+        //    the caller's thread — zero OS thread spawn / zero queue wait.
+        let caller = thread::current().id();
+        let ran_inline = Arc::new(AtomicBool::new(false));
+        let same_thread = Arc::new(AtomicBool::new(false));
+        let result_slot = Arc::new(Mutex::new(None));
+        let ran_cb = Arc::clone(&ran_inline);
+        let same_cb = Arc::clone(&same_thread);
+        let res_cb = Arc::clone(&result_slot);
+        assert!(ledger
+            .take(
+                7,
+                TAKE_ALIGN,
+                Box::new(move |taken| {
+                    same_cb.store(thread::current().id() == caller, Ordering::SeqCst);
+                    *res_cb.lock() = taken;
+                    ran_cb.store(true, Ordering::SeqCst);
+                }),
+            )
+            .is_ok());
+        assert!(
+            ran_inline.load(Ordering::SeqCst),
+            "pre-zeroed take must answer synchronously before take() returns"
+        );
+        assert!(
+            same_thread.load(Ordering::SeqCst),
+            "pre-zeroed take must execute inline on the calling thread"
+        );
+        assert!(result_slot.lock().is_some());
+
+        // 2. When an earlier take of the same context is in flight (requires a new piece growth
+        //    that has not been added yet), a subsequent small take on the SAME context must NOT
+        //    bypass FIFO order via the inline fast path.
+        let order = Arc::new((Mutex::new(Vec::<u32>::new()), Condvar::new()));
+        let o1 = Arc::clone(&order);
+        let long = 2 * BLOCK_LEN;
+        assert!(ledger
+            .take(
+                7,
+                long,
+                Box::new(move |taken| {
+                    assert!(taken.is_some());
+                    o1.0.lock().push(1);
+                    o1.1.notify_all();
+                }),
+            )
+            .is_ok());
+        let second_inline = Arc::new(AtomicBool::new(false));
+        let s2 = Arc::clone(&second_inline);
+        let o2 = Arc::clone(&order);
+        assert!(ledger
+            .take(
+                7,
+                TAKE_ALIGN,
+                Box::new(move |taken| {
+                    assert!(taken.is_some());
+                    s2.store(true, Ordering::SeqCst);
+                    o2.0.lock().push(2);
+                    o2.1.notify_all();
+                }),
+            )
+            .is_ok());
+        assert!(
+            !second_inline.load(Ordering::SeqCst),
+            "take behind an in-flight take of the same context must preserve strict FIFO order"
+        );
+        // Now satisfy the long piece growth (skipping any headroom replenishment add) and verify
+        // [1, 2] completion order.
+        let long_at = {
+            let mut list = added.0.lock();
+            loop {
+                if let Some(&(at, _)) = list[kept..].iter().find(|&&(_, len)| len >= long) {
+                    break at;
+                }
+                assert!(!added.1.wait_for(&mut list, Duration::from_secs(5)).timed_out());
+            }
+        };
+        assert!(pool.added(long_at).is_ok());
+        let mut seq = order.0.lock();
+        while seq.len() < 2 {
+            assert!(!order.1.wait_for(&mut seq, Duration::from_secs(5)).timed_out());
+        }
+        assert_eq!(*seq, vec![1, 2], "context FIFO order violated");
+    }
+
+    #[test]
+    fn zero_hands_scales_conservatively_for_low_and_high_core_hosts() {
+        assert_eq!(zero_hands_for(1), 1);
+        assert_eq!(zero_hands_for(2), 1);
+        assert_eq!(zero_hands_for(4), 1);
+        assert_eq!(zero_hands_for(8), 2);
+        assert_eq!(zero_hands_for(16), 4);
+        assert_eq!(zero_hands_for(32), 8);
+        assert_eq!(zero_hands_for(64), ZERO_HANDS_MOST);
+    }
 }

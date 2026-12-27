@@ -241,7 +241,7 @@ use crate::graphics::decode::PipelineKey;
 /// The fewest and most driver threads of a device's pool, which has one thread more
 /// ([`driver_threads`]).
 const MIN_THREADS: usize = 2;
-const MAX_THREADS: usize = 8;
+const MAX_THREADS: usize = 12;
 
 /// Picks the pool's driver threads from host core count while keeping cores free for render,
 /// display, audio, and guest threads: unchanged on 1-4 cores, reserves at least 3 cores above 4,
@@ -252,6 +252,20 @@ fn compile_pool_threads(cores: usize) -> usize {
     } else {
         cores.saturating_sub(3).clamp(4, MAX_THREADS)
     }
+}
+
+/// Caps [`compile_pool_threads`] further when host memory available beside guest RAM is tight so
+/// 4-core / 8 GB and 16 GB laptops never burst too many concurrent driver compiles at once.
+fn compile_pool_threads_for(cores: usize, available_ram: Option<u64>) -> usize {
+    const GIB: u64 = 1 << 30;
+    let by_cores = compile_pool_threads(cores);
+    let mem_cap = match available_ram {
+        Some(ram) if ram < 3 * GIB => 2,
+        Some(ram) if ram < 6 * GIB => 4,
+        Some(ram) if ram < 12 * GIB => 8,
+        _ => MAX_THREADS,
+    };
+    by_cores.min(mem_cap).max(MIN_THREADS)
 }
 
 /// The most finishes and pre-passes a pool of `started` threads runs at once, whichever contexts'
@@ -277,8 +291,8 @@ const COMPUTE_MOST: u64 = 768 << 20;
 /// beside it: a little over the most measured, 316 MiB (the module docs).
 const RENDER_MOST: u64 = 320 << 20;
 
-/// How long a read of the host's free memory answers for: a read walks the guest's RAM's pages.
-const ROOM_FOR: Duration = Duration::from_secs(1);
+/// How long a read of the host's free memory answers for.
+const ROOM_FOR: Duration = Duration::from_secs(2);
 
 /// How often a bounded wait for the pool to empty ([`CompilePool::wait_idle_within`]) reads the
 /// clock, which is the platform's and not the one its condition waits on.
@@ -843,7 +857,8 @@ impl CompilePool {
     pub(crate) fn new(now: Now) -> CompilePool {
         let cores = std::thread::available_parallelism().map_or(MIN_THREADS, |n| n.get());
         let room = reims_vgpu_vulkan::os::free_memory_beside_guest;
-        CompilePool::with_threads(compile_pool_threads(cores).saturating_add(1), now, room)
+        let drivers = compile_pool_threads_for(cores, room());
+        CompilePool::with_threads(drivers.saturating_add(1), now, room)
     }
 
     /// The platform's monotonic clock, as the pool reads it.
@@ -3034,7 +3049,8 @@ mod tests {
         assert_eq!(compile_pool_threads(6), 4);
         assert_eq!(compile_pool_threads(8), 5);
         assert_eq!(compile_pool_threads(10), 7);
-        assert_eq!(compile_pool_threads(16), 8);
+        assert_eq!(compile_pool_threads(16), 12);
+        assert_eq!(compile_pool_threads(32), 12);
         assert_eq!(driver_threads(0), 1);
         assert_eq!(driver_threads(1), 1);
         assert_eq!(driver_threads(3), 2);
@@ -3042,12 +3058,22 @@ mod tests {
         assert_eq!(pool(9).driver_threads(), 8);
         // The host's own pool runs its cores' driver threads, and the one thread more beside them.
         let cores = std::thread::available_parallelism().map_or(MIN_THREADS, |n| n.get());
+        let avail = reims_vgpu_vulkan::os::free_memory_beside_guest();
         let host = CompilePool::new(Box::new(|| MonoTime::from_nanos(since_start())));
-        assert_eq!(host.driver_threads(), compile_pool_threads(cores));
+        assert_eq!(host.driver_threads(), compile_pool_threads_for(cores, avail));
+        // Constrained RAM caps driver threads cleanly on 8 GB / 16 GB laptops.
+        const GIB: u64 = 1 << 30;
+        assert_eq!(compile_pool_threads_for(4, Some(2 * GIB)), 2);
+        assert_eq!(compile_pool_threads_for(8, Some(2 * GIB)), 2);
+        assert_eq!(compile_pool_threads_for(8, Some(4 * GIB)), 4);
+        assert_eq!(compile_pool_threads_for(16, Some(8 * GIB)), 8);
+        assert_eq!(compile_pool_threads_for(32, Some(32 * GIB)), 12);
+        assert_eq!(compile_pool_threads_for(16, None), 12);
         assert_eq!(prepass_limit(1), 1);
         assert_eq!(prepass_limit(2), 1);
         assert_eq!(prepass_limit(4), 3);
         assert_eq!(prepass_limit(5), 3);
         assert_eq!(prepass_limit(8), 6);
+        assert_eq!(prepass_limit(12), 10);
     }
 }

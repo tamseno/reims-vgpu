@@ -341,8 +341,9 @@ pub fn of_value(
     desc: &RenderPipelineDesc<'_, RtPlatform>,
 ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
     let (vertex, fragment) = (desc.vertex.stage(), desc.fragment.stage());
-    specialized(WITH_DESCRIPTOR, &vertex)?;
-    specialized(WITH_DESCRIPTOR, &fragment)?;
+    let entries = device.rt().stage_entries();
+    specialized(entries, WITH_DESCRIPTOR, &vertex)?;
+    specialized(entries, WITH_DESCRIPTOR, &fragment)?;
     let mut d = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(vertex));
     d.fragment = Some(rt::StageSource::Function(fragment));
     let color0 = ColorAttachmentDesc {
@@ -359,13 +360,14 @@ pub fn of_descriptor(
     device: &RtObj<RtDevice>,
     desc: &FullRenderPipelineDesc<'_, RtPlatform>,
 ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
+    let entries = device.rt().stage_entries();
     let mut vertex = desc.vertex.stage();
-    specialized(WITH_DESCRIPTOR, &vertex)?;
+    specialized(entries, WITH_DESCRIPTOR, &vertex)?;
     vertex.linked = linked_functions(&desc.vertex_linked);
     let fragment = match desc.fragment {
         Some(function) => {
             let mut fragment = function.stage();
-            specialized(WITH_DESCRIPTOR, &fragment)?;
+            specialized(entries, WITH_DESCRIPTOR, &fragment)?;
             fragment.linked = linked_functions(&desc.fragment_linked);
             Some(rt::StageSource::Function(fragment))
         }
@@ -382,12 +384,13 @@ pub fn of_mesh_descriptor(
     device: &RtObj<RtDevice>,
     desc: &FullMeshRenderPipelineDesc<'_, RtPlatform>,
 ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
-    let mut d = rt::MeshPipelineDescriptor::new(mesh_stage(desc.mesh, &desc.mesh_linked)?);
+    let entries = device.rt().stage_entries();
+    let mut d = rt::MeshPipelineDescriptor::new(mesh_stage(entries, desc.mesh, &desc.mesh_linked)?);
     if let Some(object) = desc.object {
-        d.object = Some(mesh_stage(object, &desc.object_linked)?);
+        d.object = Some(mesh_stage(entries, object, &desc.object_linked)?);
     }
     if let Some(fragment) = desc.fragment {
-        d.fragment = Some(mesh_stage(fragment, &desc.fragment_linked)?);
+        d.fragment = Some(mesh_stage(entries, fragment, &desc.fragment_linked)?);
     }
     mesh_fields(&mut d, &desc.fields).map_err(|why| refused(WITH_MESH_DESCRIPTOR, &why))?;
     make_mesh(device, &d)
@@ -395,11 +398,12 @@ pub fn of_mesh_descriptor(
 
 /// `function` as a stage of a mesh descriptor, with the functions the stage links.
 fn mesh_stage(
+    entries: &metal2vulkan::pipeline::StageEntries,
     function: &RtObj<RtFunction>,
     linked: &LinkedFunctionsDesc<RtPlatform>,
 ) -> Result<rt::StageSource, NsErrorText> {
     let mut stage = function.stage();
-    specialized(WITH_MESH_DESCRIPTOR, &stage)?;
+    specialized(entries, WITH_MESH_DESCRIPTOR, &stage)?;
     stage.linked = linked_functions(linked);
     Ok(rt::StageSource::Function(stage))
 }

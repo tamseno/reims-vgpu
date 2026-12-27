@@ -74,8 +74,25 @@ const WHOLE_KEY_MOST: usize = 4 << 20;
 /// make of it ([`make_library`]): below them, the hash takes less time than starting the thread.
 pub(crate) const KEY_BESIDE_MIN: usize = 64 << 10;
 
-/// The most bytes of keyed libraries the cache keeps once no id names them.
-pub(crate) const RELEASED_BUDGET: u64 = 64 << 20;
+/// The most bytes of keyed libraries the cache keeps once no id names them on high-RAM hosts.
+pub(crate) const RELEASED_BUDGET: u64 = 128 << 20;
+
+/// Scales the released-library cache budget from host memory available beside guest RAM so 8 GB
+/// laptops keep at most 32 MiB of released libraries, 16 GB or unknown hosts keep upstream's
+/// 64 MiB, and high-RAM hosts keep up to [`RELEASED_BUDGET`] (128 MiB).
+pub(crate) fn released_budget_for_memory(available_ram: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    match available_ram {
+        Some(ram) if ram < 4 * GIB => 32 << 20,
+        Some(ram) if ram < 8 * GIB => 64 << 20,
+        None => 64 << 20,
+        Some(_) => RELEASED_BUDGET,
+    }
+}
+
+/// Minimum bitcode section size at which [`verified_key`] hashes function bitcode across worker
+/// threads in parallel instead of serially on one core.
+const PARALLEL_VERIFY_MIN: usize = 512 << 10;
 
 /// The most host memory the libraries whose chunks are still coming hold together
 /// ([`Unfinished`]): 4 GiB, room for 25 processes each streaming a library as large as
@@ -98,20 +115,71 @@ pub(crate) fn verified_key(bytes: &[u8]) -> Option<LibraryKey> {
     ranges.sort_unstable();
     ranges.dedup();
     // Covered whole, in order, with no gap and no overlap; a range two functions share is one
-    // range once deduplicated (with two hashes it is two, which overlap).
+    // range once deduplicated (with two hashes it is two, which overlap). Validate full coverage
+    // before hashing any bytes so malformed/unvouchable containers fail in O(N) without SHA-256.
     let mut at = 0usize;
-    for &(start, len, hash) in &ranges {
+    for &(start, len, _) in &ranges {
         if start != at {
             return None;
         }
-        let end = start.checked_add(len)?;
-        let digest: [u8; 32] = Sha256::digest(section.get(start..end)?).into();
-        if digest != hash {
-            return None;
-        }
-        at = end;
+        at = start.checked_add(len)?;
     }
-    (at == section.len()).then(|| content_key(bytes, bitcode_at, bitcode_len))
+    if at != section.len() {
+        return None;
+    }
+    let valid = if section.len() >= PARALLEL_VERIFY_MIN && ranges.len() >= 4 {
+        verify_ranges_parallel(section, &ranges)
+    } else {
+        ranges.iter().all(|&(start, len, hash)| {
+            section
+                .get(start..start + len)
+                .is_some_and(|slice| <[u8; 32]>::from(Sha256::digest(slice)) == hash)
+        })
+    };
+    valid.then(|| content_key(bytes, bitcode_at, bitcode_len))
+}
+
+/// Verifies every `(start, len, expected_hash)` slice of `section` in parallel across up to 8
+/// scoped worker threads, stopping early on the first mismatch.
+fn verify_ranges_parallel(section: &[u8], ranges: &[(usize, usize, [u8; 32])]) -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(2, 8))
+        .min(ranges.len());
+    let next = AtomicUsize::new(0);
+    let ok = AtomicBool::new(true);
+    let run = || {
+        while ok.load(Ordering::Relaxed) {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(start, len, hash)) = ranges.get(idx) else {
+                break;
+            };
+            let matches = section
+                .get(start..start + len)
+                .is_some_and(|slice| <[u8; 32]>::from(Sha256::digest(slice)) == hash);
+            if !matches {
+                ok.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            #[expect(
+                clippy::disallowed_types,
+                reason = "no driver runs on it: it hashes the library's bytes"
+            )]
+            let _ = std::thread::Builder::new()
+                .name("reims-vgpu.graphics-key-verify".into())
+                .spawn_scoped(scope, || {
+                    reims_vgpu_vulkan::pacing::name_this_thread();
+                    run();
+                });
+        }
+        run();
+    });
+    ok.load(Ordering::Acquire)
 }
 
 /// The key of a library's whole bytes, the bitcode included: SHA-256 of [`WHOLE_KEY_PREFIX`] and
@@ -629,10 +697,12 @@ pub(crate) struct Libraries<P: Platform> {
 impl<P: Platform> Libraries<P> {
     /// None yet.
     pub(crate) fn new() -> Self {
+        let budget =
+            released_budget_for_memory(reims_vgpu_vulkan::os::free_memory_beside_guest());
         Libraries {
             chunks: Unfinished::new(UNFINISHED_MOST),
             making: HashMap::new(),
-            cache: LibraryCache::new(RELEASED_BUDGET),
+            cache: LibraryCache::new(budget),
             cached: HashMap::new(),
             resets: 0,
         }
@@ -666,7 +736,9 @@ impl<P: Platform> Libraries<P> {
     pub(crate) fn take_cache(&mut self) -> LibraryCache<P> {
         debug_assert!(self.cached.is_empty());
         self.resets += 1;
-        std::mem::replace(&mut self.cache, LibraryCache::new(RELEASED_BUDGET))
+        let budget =
+            released_budget_for_memory(reims_vgpu_vulkan::os::free_memory_beside_guest());
+        std::mem::replace(&mut self.cache, LibraryCache::new(budget))
     }
 
     /// The content key of the cache entry library `obj_id` names: `None` for a library the device
@@ -1294,5 +1366,23 @@ pub(crate) mod tests {
         assert_eq!(held(), 3);
         dec.shared.libraries.lock().forget(3);
         assert_eq!(held(), 2);
+    }
+
+    #[test]
+    fn released_budget_scales_conservatively_with_available_host_memory() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(released_budget_for_memory(Some(2 * GIB)), 32 << 20);
+        assert_eq!(released_budget_for_memory(Some(3 * GIB)), 32 << 20);
+        assert_eq!(released_budget_for_memory(Some(4 * GIB)), 64 << 20);
+        assert_eq!(released_budget_for_memory(Some(7 * GIB)), 64 << 20);
+        assert_eq!(released_budget_for_memory(None), 64 << 20);
+        assert_eq!(
+            released_budget_for_memory(Some(8 * GIB)),
+            RELEASED_BUDGET
+        );
+        assert_eq!(
+            released_budget_for_memory(Some(32 * GIB)),
+            RELEASED_BUDGET
+        );
     }
 }

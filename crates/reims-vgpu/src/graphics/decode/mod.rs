@@ -2861,6 +2861,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// The pages the `SURFACE_PAGES` `pages`, of `runs` and with `flags`, would have the platform
     /// import anew by their pointer ([`surface_pages::SurfaceViews::imports_anew`]): `None` where
     /// it would import none, a read-only block's among them, whose import is a copy.
+    #[cfg(test)]
     pub(crate) fn imports_anew(
         &self,
         pages: &RgfxSurfacePages,
@@ -2875,10 +2876,20 @@ impl<P: Platform> GraphicsDecoder<P> {
         views.imports_anew(&self.platform, pages, runs)
     }
 
-    /// The contexts whose GPU work may write `pages` through a pages block's import
-    /// ([`surface_pages::SurfaceViews::importers`]).
-    pub(crate) fn importers(&self, pages: &surface_pages::PagesOf) -> Vec<u32> {
-        self.shared.surface_views.lock().importers(Some(pages))
+    /// Combined single-lock check of [`surface_pages::SurfaceViews::imports_anew`] and
+    /// [`surface_pages::SurfaceViews::importers`].
+    pub(crate) fn imports_anew_and_importers(
+        &self,
+        pages: &RgfxSurfacePages,
+        runs: &[RgfxPageRun],
+        flags: u32,
+    ) -> Option<(surface_pages::PagesOf, Vec<u32>)> {
+        let kind = flags & (RGFX_SURFACE_PAGES_PRIVATE | RGFX_SURFACE_PAGES_READ_ONLY);
+        if kind != RGFX_SURFACE_PAGES_PRIVATE {
+            return None;
+        }
+        let views = self.shared.surface_views.lock();
+        views.imports_anew_and_importers(&self.platform, pages, runs)
     }
 
     /// Waits for the GPU work that may write `pages` through a surface's image in place, and holds

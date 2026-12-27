@@ -2456,6 +2456,19 @@ impl<P: Platform> SurfaceViews<P> {
         kept.is_none().then(|| PagesOf::runs(&runs))
     }
 
+    /// Combined single-lock check of [`Self::imports_anew`] and [`Self::importers`]: avoids a
+    /// second lock acquisition on `imports_write_pages()` platforms.
+    pub(crate) fn imports_anew_and_importers(
+        &self,
+        platform: &P,
+        pages: &RgfxSurfacePages,
+        runs: &[RgfxPageRun],
+    ) -> Option<(PagesOf, Vec<u32>)> {
+        let over = self.imports_anew(platform, pages, runs)?;
+        let contexts = self.importers(Some(&over));
+        Some((over, contexts))
+    }
+
     /// The contexts whose GPU work may write the guest's pages through a pages block's import, each
     /// once: those of the live blocks that hold one, but the read-only blocks', whose buffers drop
     /// the GPU's writes; where `over` is given, only of the blocks with a page in it.

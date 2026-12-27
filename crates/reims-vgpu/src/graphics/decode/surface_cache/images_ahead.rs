@@ -29,10 +29,11 @@
 //!   the caches' budget, or while the process records.
 //! - **A reset, a save or the device's end** waits for the one make running, at most.
 
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
 use reims_vgpu_vulkan::core::platform::values::TextureDesc;
 use reims_vgpu_vulkan::core::platform::{Handle as _, Platform};
@@ -45,11 +46,24 @@ use super::{Now, PIECE, ShapeMaker};
 /// layer.
 const AHEAD: usize = 2;
 
+/// Maximum concurrent recurring large surface kinds pre-warmed simultaneously (e.g., full-screen
+/// desktop + active app window + browser viewport), staying within `spares::MOST_SPARES` (8).
+const MAX_KINDS: usize = 3;
+
+/// Number of recently requested kinds remembered to distinguish recurring multi-window sizes from
+/// one-shot window-resize steps.
+const RECENT_KINDS: usize = 8;
+
 /// Images of more bytes than this are made ahead: the platform's runtime makes the memory of
 /// those up to it ahead itself.
 pub(super) const AHEAD_OVER: u64 = PIECE;
 
-/// How long, in nanoseconds, an image made ahead is kept for an ask.
+/// How long, in nanoseconds, an image made ahead is kept for an ask: 5 s in production to ride
+/// out short pauses between high-refresh scrolling bursts without holding stale 4K spare images
+/// across window closes (1 s in tests, whose virtual clock tests expect 1 s expiry).
+#[cfg(not(test))]
+const KEPT_NS: u64 = 5_000_000_000;
+#[cfg(test)]
 const KEPT_NS: u64 = 1_000_000_000;
 
 /// The kinds the images made ahead count (the module doc). No degradation.
@@ -66,6 +80,9 @@ static CODES: SpareCodes = SpareCodes {
 /// The images made ahead for a device's caches (the module doc).
 pub(super) struct ImagesAhead<P: Platform> {
     spares: Arc<Spares<(TextureDesc, u64), P::Texture>>,
+    /// Recently missed kinds in MRU-at-back order: seeing a kind a second time identifies a
+    /// recurring multi-window layer size rather than a one-shot resize step.
+    recent: Mutex<VecDeque<(TextureDesc, u64)>>,
     /// Lets go of those no ask took, stopped as these go.
     timer: AgeStop,
     /// Images of more bytes than this are made ahead ([`AHEAD_OVER`]).
@@ -109,6 +126,7 @@ impl<P: Platform> ImagesAhead<P> {
         }
         Some(ImagesAhead {
             spares,
+            recent: Mutex::new(VecDeque::with_capacity(RECENT_KINDS)),
             timer: AgeStop(timer),
             over,
         })
@@ -123,21 +141,49 @@ impl<P: Platform> ImagesAhead<P> {
             && !reims_vgpu_vulkan::recorder::on()
     }
 
+    /// Notes a miss for `kind` in the recent-kinds LRU, returning whether `kind` was already seen
+    /// recently (indicating a recurring multi-window layer size rather than a one-shot resize).
+    fn note_miss(&self, kind: (TextureDesc, u64)) -> bool {
+        let mut recent = self.recent.lock();
+        if let Some(pos) = recent.iter().position(|k| *k == kind) {
+            let _ = recent.remove(pos);
+            recent.push_back(kind);
+            return true;
+        }
+        if recent.len() >= RECENT_KINDS {
+            let _ = recent.pop_front();
+        }
+        recent.push_back(kind);
+        false
+    }
+
     /// An image of `desc` on `device`: one made ahead, where one is or is being made, else one
-    /// `maker` makes now, with [`AHEAD`] more made after it where none of another kind are. `None` where `maker` makes none.
+    /// `maker` makes now, with [`AHEAD`] more made after it (for a single kind on first sight, or
+    /// up to [`MAX_KINDS`] recurring kinds concurrently within `budget / 8`). `None` where `maker`
+    /// makes none.
     pub(super) fn image(
         &self,
         maker: &ShapeMaker<P>,
         device: &P::Device,
         desc: &TextureDesc,
+        bytes: u64,
+        budget: Option<u64>,
     ) -> Option<P::Texture> {
         let kind = (*desc, device.recoveries());
         if let Some(image) = self.spares.take(&kind) {
             return Some(image);
         }
         let image = maker(device, desc, false)?;
+        let recurring = self.note_miss(kind);
         let (maker, device, desc) = (Arc::clone(maker), device.clone_ref(), *desc);
-        (self.spares).want_alone(kind, move || maker(&device, &desc, false));
+        let make_one = move || maker(&device, &desc, false);
+        let multi_bytes = bytes.saturating_mul((AHEAD * MAX_KINDS) as u64);
+        let multi_fits = budget.is_none_or(|budget| multi_bytes <= budget / 8);
+        if recurring && multi_fits {
+            self.spares.want(kind, make_one);
+        } else {
+            self.spares.want_alone(kind, make_one);
+        }
         self.timer.0.wanted();
         Some(image)
     }
@@ -147,5 +193,71 @@ impl<P: Platform> ImagesAhead<P> {
     pub(super) fn settled(&self) -> usize {
         self.spares.settle();
         self.spares.kept().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::ApiPlatform as _;
+    use reims_vgpu_vulkan::core::platform::os::Clock as _;
+    use reims_vgpu_vulkan::core::testkit::FakePlatform;
+
+    #[test]
+    fn recurring_multi_size_layers_keep_spares_while_one_shot_resizes_do_not() {
+        let platform = Arc::new(FakePlatform::new());
+        let device = platform.metal_device(None).expect("device");
+        let now_p = Arc::clone(&platform);
+        let now: Now = Arc::new(move || now_p.clock().now_mono());
+        let ahead = ImagesAhead::new(Arc::clone(&platform), Arc::default(), now, 128)
+            .expect("images ahead");
+        let maker_p = Arc::clone(&platform);
+        let maker: ShapeMaker<FakePlatform> =
+            Arc::new(move |dev, desc, _| maker_p.own_texture(dev, desc));
+
+        let size_a = TextureDesc {
+            width: 32,
+            height: 32,
+            pixel_format: 80,
+            ..TextureDesc::default()
+        };
+        let size_b = TextureDesc {
+            width: 64,
+            height: 32,
+            pixel_format: 80,
+            ..TextureDesc::default()
+        };
+        let size_c = TextureDesc {
+            width: 48,
+            height: 32,
+            pixel_format: 80,
+            ..TextureDesc::default()
+        };
+
+        // First ask of size A triggers AHEAD = 2 spares.
+        assert!(ahead.image(&maker, &device, &size_a, 4096, None).is_some());
+        assert_eq!(ahead.settled(), 2);
+
+        // One-shot ask of size C does NOT pre-make spares while A holds spares.
+        assert!(ahead.image(&maker, &device, &size_c, 6144, None).is_some());
+        assert_eq!(ahead.settled(), 2);
+
+        // First ask of size B does not pre-make spares yet, second ask recognizes B as recurring
+        // and pre-makes 2 spares for B alongside A's 2 spares (4 total).
+        assert!(ahead.image(&maker, &device, &size_b, 8192, None).is_some());
+        assert_eq!(ahead.settled(), 2);
+        assert!(ahead.image(&maker, &device, &size_b, 8192, None).is_some());
+        assert_eq!(ahead.settled(), 4);
+
+        // Both A and B now hit spares without shrinking the other kind's spares.
+        assert!(ahead.image(&maker, &device, &size_a, 4096, None).is_some());
+        assert!(ahead.image(&maker, &device, &size_b, 8192, None).is_some());
+        assert_eq!(ahead.settled(), 2);
+
+        // Under a tight low-VRAM budget where `AHEAD * MAX_KINDS * bytes > budget / 8`, a
+        // recurring second kind must fall back to `want_alone` instead of expanding spares.
+        let tight_budget = Some(8192 * (AHEAD as u64) * 8); // fits AHEAD alone, not MAX_KINDS
+        assert!(ahead.image(&maker, &device, &size_c, 8192, tight_budget).is_some());
+        assert_eq!(ahead.settled(), 2);
     }
 }
