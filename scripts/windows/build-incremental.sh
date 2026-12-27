@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Portable incremental release build + staging/hot-swap pipeline for Windows (MSYS2 CLANG64).
-# Preserves full -O3 + ThinLTO runtime performance with bounded parallelism (CARGO_BUILD_JOBS=6,
-# -Zthreads=4, nice -n 10 by default so host desktop & VMs stay responsive) while skipping
-# unchanged crates/binaries, unused QEMU tools, and redundant DLL churn.
+# Portable incremental build + staging/hot-swap pipeline for Windows (MSYS2 CLANG64).
+# Defaults to --fast mode (no-LTO, opt-level=2, debug=0, codegen-units=256, CARGO_INCREMENTAL=1,
+# CARGO_BUILD_JOBS=6, -Zthreads=4, nice -n 10, auto sccache) for ~15-25s incremental dev rebuilds
+# while keeping host desktop & VMs smooth. Pass --release-lto for final -O3 + ThinLTO release builds.
 #
 # Usage:
-#   bash scripts/windows/build-incremental.sh [--dry-run] [--deploy] [--full-stage]
-#                                             [--portable DIR] [--no-debug] [--force]
+#   bash scripts/windows/build-incremental.sh [--fast | --release-lto] [--dry-run] [--deploy]
+#                                             [--full-stage] [--portable DIR] [--no-debug] [--force]
 set -euo pipefail
 
+FAST_MODE=1
 DRY_RUN=0
 DEPLOY=0
 FULL_STAGE=0
@@ -18,11 +19,13 @@ PORTABLE="${REIMS_PORTABLE_DIR:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run)    DRY_RUN=1; shift ;;
-    --deploy)     DEPLOY=1; shift ;;
-    --full-stage) FULL_STAGE=1; shift ;;
-    --no-debug)   NO_DEBUG=1; shift ;;
-    --force)      FORCE=1; shift ;;
+    --fast)        FAST_MODE=1; shift ;;
+    --release-lto) FAST_MODE=0; shift ;;
+    --dry-run)     DRY_RUN=1; shift ;;
+    --deploy)      DEPLOY=1; shift ;;
+    --full-stage)  FULL_STAGE=1; shift ;;
+    --no-debug)    NO_DEBUG=1; shift ;;
+    --force)       FORCE=1; shift ;;
     --portable)
       if [[ $# -lt 2 ]]; then
         echo "ERROR: --portable requires a directory path" >&2
@@ -32,7 +35,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,9p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
     *)
@@ -41,6 +44,9 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Ensure MSYS2 coreutils & CLANG64 tools are on PATH even when invoked without a login shell (`bash -l`).
+export PATH="/clang64/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
 # Auto-detect repo root from this script's location (scripts/windows/build-incremental.sh).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -72,18 +78,39 @@ export AR_x86_64_pc_windows_gnullvm=llvm-ar
 export CMAKE_GENERATOR_x86_64_pc_windows_gnullvm="MSYS Makefiles"
 export PYTHONUTF8=1
 
-# Enable incremental compilation for workspace crates while preserving release -O3 + lto=thin.
-# Cap parallelism & CPU priority by default (overriding .cargo/config.toml's `-Zthreads=0`)
-# so host desktop and running VMs stay smooth during builds.
-export CARGO_INCREMENTAL=1
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+# Cap parallelism & CPU priority by default (overriding .cargo/config.toml's `-Zthreads=0` and
+# any high host-wide `CARGO_BUILD_JOBS`) so host desktop and running VMs stay smooth during builds.
+# Override explicitly with `REIMS_BUILD_JOBS=N` / `REIMS_RUSTC_THREADS=N` if desired.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+export CARGO_BUILD_JOBS="${REIMS_BUILD_JOBS:-6}"
 RUSTC_THREADS="${REIMS_RUSTC_THREADS:-4}"
 export CARGO_PROFILE_DEV_RUSTFLAGS="${CARGO_PROFILE_DEV_RUSTFLAGS:--Zthreads=${RUSTC_THREADS}}"
 export CARGO_PROFILE_RELEASE_RUSTFLAGS="${CARGO_PROFILE_RELEASE_RUSTFLAGS:--Zthreads=${RUSTC_THREADS}}"
 NINJA_JOBS="${REIMS_NINJA_JOBS:-$CARGO_BUILD_JOBS}"
-if [[ "$NO_DEBUG" -eq 1 ]]; then
-  # Opt-in: 1-time dep rebuild, then ~5x smaller libreims_vgpu.a / qemu.exe & faster objcopy/lld.
+
+# Auto-enable sccache when available on PATH and not explicitly overridden.
+# Convert POSIX path via `cygpath -m` so native Windows cargo.exe can exec it cleanly.
+if [[ -z "${RUSTC_WRAPPER:-}" ]] && [[ "${REIMS_NO_SCCACHE:-0}" != "1" ]] && command -v sccache >/dev/null 2>&1; then
+  SCCACHE_BIN="$(command -v sccache)"
+  if command -v cygpath >/dev/null 2>&1; then
+    SCCACHE_BIN="$(cygpath -m "$SCCACHE_BIN")"
+  fi
+  export RUSTC_WRAPPER="$SCCACHE_BIN"
+  export SCCACHE_ALLOW_INCREMENTAL="${SCCACHE_ALLOW_INCREMENTAL:-1}"
+fi
+
+if [[ "$FAST_MODE" -eq 1 ]]; then
+  BUILD_MODE="fast"
+  export CARGO_PROFILE_RELEASE_LTO=false
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
   export CARGO_PROFILE_RELEASE_DEBUG=0
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
+else
+  BUILD_MODE="release-lto"
+  if [[ "$NO_DEBUG" -eq 1 ]]; then
+    # Opt-in: 1-time dep rebuild, then ~5x smaller libreims_vgpu.a / qemu.exe & faster objcopy/lld.
+    export CARGO_PROFILE_RELEASE_DEBUG=0
+  fi
 fi
 
 # Auto-detect sibling metal2vulkan checkout if present (optional; Cargo may also fetch via git).
@@ -102,18 +129,29 @@ TARGET="$ROOT/target"
 DIST="$TARGET/dist-vulkan"
 BUILD="$TARGET/qemu-build-windows-x86_64"
 STAGE="$TARGET/qemu-stage"
+MODE_STAMP="$TARGET/.last-build-mode"
 
 if [[ -n "$PORTABLE" ]]; then
   PORTABLE="$(cygpath -u "$PORTABLE" 2>/dev/null || echo "$PORTABLE")"
 fi
 
+# If switching between --fast and --release-lto, force Rust targets to rebuild under the new profile.
+MODE_CHANGED=0
+PREV_MODE="$(cat "$MODE_STAMP" 2>/dev/null || true)"
+if [[ -n "$PREV_MODE" ]] && [[ "$PREV_MODE" != "$BUILD_MODE" ]]; then
+  MODE_CHANGED=1
+  echo "=== Build profile changed ($PREV_MODE -> $BUILD_MODE); rebuilding Rust targets ==="
+fi
+
+echo "=== Build mode: $BUILD_MODE (jobs=$CARGO_BUILD_JOBS, -Zthreads=$RUSTC_THREADS, wrapper=${RUSTC_WRAPPER:-none}) ==="
+
 T_START=$SECONDS
 
-# Return 0 (true) if $ref does not exist or any file under remaining paths is newer than $ref.
+# Return 0 (true) if $ref does not exist, mode switched, or any file under remaining paths is newer.
 needs_rebuild() {
   local ref="$1"
   shift
-  if [[ "$FORCE" -eq 1 ]] || [[ ! -f "$ref" ]]; then
+  if [[ "$FORCE" -eq 1 ]] || [[ "$MODE_CHANGED" -eq 1 ]] || [[ ! -f "$ref" ]]; then
     return 0
   fi
   local existing=()
@@ -160,12 +198,12 @@ BT_OUT="$BT_ROOT/target/release/reims-win-bt-bridge.exe"
 T1=$SECONDS
 if [[ -f "$BT_ROOT/Cargo.toml" ]]; then
   if needs_rebuild "$BT_OUT" "$BT_ROOT/src" "$BT_ROOT/Cargo.toml" "$BT_ROOT/Cargo.lock"; then
-    echo "=== [1/5] Building reims-win-bt-bridge.exe (incremental release) ==="
+    echo "=== [1/5] Building reims-win-bt-bridge.exe ($BUILD_MODE) ==="
     if [[ "$DRY_RUN" -eq 0 ]]; then
       (cd "$BT_ROOT" && nice -n 10 cargo build --release)
       test -x "$BT_OUT"
     else
-      echo "  [dry-run] would run: cargo build --release in $BT_ROOT"
+      echo "  [dry-run] would run: cargo build --release ($BUILD_MODE) in $BT_ROOT"
     fi
   else
     echo "=== [1/5] SKIP reims-win-bt-bridge.exe (up to date) ==="
@@ -202,13 +240,13 @@ if [[ -n "$M2V_ROOT" ]]; then
   )
 fi
 if needs_rebuild "$DIST_LIB" "${DIST_WATCH[@]}" || [[ ! -x "$DIST_HELPER" ]]; then
-  echo "=== [2/5] Building reims-vgpu static library (CARGO_INCREMENTAL=1 cargo xtask dist) ==="
+  echo "=== [2/5] Building reims-vgpu static library ($BUILD_MODE, CARGO_INCREMENTAL=1 cargo xtask dist) ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
     (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET" nice -n 10 cargo xtask dist)
     test -f "$DIST/lib/pkgconfig/reims-vgpu.pc"
     test -x "$DIST_HELPER"
   else
-    echo "  [dry-run] would run: CARGO_INCREMENTAL=1 cargo xtask dist"
+    echo "  [dry-run] would run: CARGO_INCREMENTAL=1 cargo xtask dist ($BUILD_MODE)"
   fi
 else
   echo "=== [2/5] SKIP cargo xtask dist (libreims_vgpu.a & helper up to date) ==="
@@ -274,7 +312,7 @@ else
     nice -n 10 ninja -C "$BUILD" -j "$NINJA_JOBS" qemu-system-x86_64.exe
     test -x "$BUILD/qemu-system-x86_64.exe"
   else
-    echo "  [dry-run] would run: ninja -C $BUILD qemu-system-x86_64.exe"
+    echo "  [dry-run] would run: ninja -C $BUILD -j $NINJA_JOBS qemu-system-x86_64.exe"
     echo "$NINJA_DRY" | head -n 10
   fi
 fi
@@ -290,18 +328,23 @@ if needs_rebuild "$CTL_OUT" \
     "$ROOT/crates/reims-restore" \
     "$ROOT/guest/prebuilt" \
     "$ROOT/firmware/prebuilt"; then
-  echo "=== [4/5] Building reims-ctl.exe (incremental release --locked) ==="
+  echo "=== [4/5] Building reims-ctl.exe ($BUILD_MODE, --locked) ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
     (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET/ctl-target" \
       nice -n 10 cargo build --release --locked --manifest-path crates/reims-ctl/Cargo.toml)
     test -x "$CTL_OUT"
   else
-    echo "  [dry-run] would run: cargo build --release --locked --manifest-path crates/reims-ctl/Cargo.toml"
+    echo "  [dry-run] would run: cargo build --release --locked --manifest-path crates/reims-ctl/Cargo.toml ($BUILD_MODE)"
   fi
 else
   echo "=== [4/5] SKIP reims-ctl.exe (up to date) ==="
 fi
 echo "    [4/5 elapsed: $((SECONDS - T4))s]"
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  mkdir -p "$TARGET"
+  printf '%s\n' "$BUILD_MODE" >"$MODE_STAMP"
+fi
 
 # =============================================================================
 # [5/5] Staging / Hot-Swap Deployment / DLL Verification
@@ -409,4 +452,4 @@ else
   echo "=== [5/5] Build artifacts ready (pass --full-stage or --portable DIR --deploy to stage) ==="
 fi
 echo "    [5/5 elapsed: $((SECONDS - T5))s]"
-echo "=== INCREMENTAL BUILD COMPLETE in $((SECONDS - T_START))s ==="
+echo "=== INCREMENTAL BUILD COMPLETE ($BUILD_MODE) in $((SECONDS - T_START))s ==="

@@ -16,15 +16,15 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_TEST_OPT_LEVEL: 1
+  CARGO_PROFILE_TEST_OPT_LEVEL: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   LIBRARY_APT: >-
-    cmake clang libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev
+    cmake clang mold libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev
     libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev libegl-dev
     libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev xvfb
 
 jobs:
-  linux-clippy:
+  linux-clippy-and-patch:
     name: Linux clippy & patch check
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -40,7 +40,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-clippy
+          key: linux-clippy-v2
           workspaces: |
             . -> target
             crates/reims-ctl -> target
@@ -53,10 +53,46 @@ jobs:
       - name: Clippy reims-ctl (warnings denied)
         run: cargo clippy --manifest-path crates/reims-ctl/Cargo.toml --all-targets -- -D warnings
 
-  linux-tests:
-    name: Linux tests (shard ${{ matrix.shard }}/2)
+  windows-cross-check:
+    name: Windows cross-clippy (x86_64-pc-windows-gnullvm)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Windows target
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-gnullvm
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-cross-clippy-v2
+          workspaces: |
+            . -> target
+            tools/reims-win-bt-bridge -> target
+
+      - name: Clippy workspace for Windows (warnings denied, sdl-no-link)
+        run: >-
+          cargo clippy --target x86_64-pc-windows-gnullvm
+          -p reims-vgpu-graphics -p reims-vgpu-wireless -p reims-vgpu-vulkan
+          -p reims-vgpu-window -p reims-vgpu -p reims-vgpu-video -p reims-vgpu-c
+          --features reims-vgpu-window/sdl-no-link --lib --tests -- -D warnings
+
+      - name: Clippy tools/reims-win-bt-bridge for Windows (warnings denied)
+        run: >-
+          cargo clippy --manifest-path tools/reims-win-bt-bridge/Cargo.toml
+          --target x86_64-pc-windows-gnullvm --all-targets -- -D warnings
+
+  linux-fast-tests:
+    name: Linux fast tests (shard ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -Clink-arg=-fuse-ld=mold
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build dependencies & mold
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -82,7 +118,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-tests
+          shared-key: linux-fast-tests-v2
 
       - name: Test workspace shard ${{ matrix.shard }}/2 (ci profile, GPU-free)
         run: |
@@ -96,14 +132,17 @@ jobs:
     name: Linux reims-ctl tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -Clink-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install qemu-img
+      - name: Install clang, mold & qemu-img
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang qemu-utils
+          sudo apt-get install -y clang mold qemu-utils
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -116,105 +155,9 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-ctl-tests
+          key: linux-ctl-tests-v2
           workspaces: |
             crates/reims-ctl -> target
 
       - name: Test reims-ctl
         run: cargo nextest run --manifest-path crates/reims-ctl/Cargo.toml --no-fail-fast
-
-  windows-clippy-tests:
-    name: Windows clippy & tests (CLANG64)
-    runs-on: windows-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: msys2 {0}
-    env:
-      CC: clang
-      CXX: clang++
-      AR: llvm-ar
-      CC_x86_64_pc_windows_gnullvm: clang
-      CXX_x86_64_pc_windows_gnullvm: clang++
-      AR_x86_64_pc_windows_gnullvm: llvm-ar
-      CMAKE_GENERATOR: Ninja
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANG64
-          path-type: inherit
-          install: >-
-            make diffutils mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld
-            mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja
-
-      - name: Install Rust toolchain (x86_64-pc-windows-gnullvm)
-        run: |
-          set -euo pipefail
-          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          echo "RUSTUP_TOOLCHAIN=$channel-x86_64-pc-windows-gnullvm" >> "$GITHUB_ENV"
-          rustup toolchain install --profile minimal --component clippy,rustfmt "$channel-x86_64-pc-windows-gnullvm"
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-workspace
-
-      - name: Clippy workspace (warnings denied)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test workspace (ci profile, GPU-free)
-        run: |
-          cargo nextest run --profile ci --target x86_64-pc-windows-gnullvm --no-fail-fast \
-            -p reims-vgpu-graphics -p reims-vgpu-wireless -p reims-vgpu-vulkan \
-            -p reims-vgpu-window -p reims-vgpu -p reims-vgpu-video
-          cargo test --target x86_64-pc-windows-gnullvm -p reims-vgpu-c -- bluetooth
-
-  windows-bt-bridge:
-    name: Windows bt-bridge clippy & tests
-    runs-on: windows-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: msys2 {0}
-    env:
-      CC: clang
-      CXX: clang++
-      AR: llvm-ar
-      CC_x86_64_pc_windows_gnullvm: clang
-      CXX_x86_64_pc_windows_gnullvm: clang++
-      AR_x86_64_pc_windows_gnullvm: llvm-ar
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANG64
-          path-type: inherit
-          install: >-
-            mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld
-
-      - name: Install Rust toolchain (x86_64-pc-windows-gnullvm)
-        run: |
-          set -euo pipefail
-          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          echo "RUSTUP_TOOLCHAIN=$channel-x86_64-pc-windows-gnullvm" >> "$GITHUB_ENV"
-          rustup toolchain install --profile minimal --component clippy,rustfmt "$channel-x86_64-pc-windows-gnullvm"
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-bt-bridge
-          workspaces: |
-            tools/reims-win-bt-bridge -> target
-
-      - name: Clippy and test tools/reims-win-bt-bridge
-        run: |
-          cargo clippy --manifest-path tools/reims-win-bt-bridge/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path tools/reims-win-bt-bridge/Cargo.toml

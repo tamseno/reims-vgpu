@@ -18,22 +18,27 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_OPT_LEVEL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   LIBRARY_APT: >-
-    cmake clang qemu-utils libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev
-    libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev libegl-dev
-    libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev xvfb
+    cmake clang mold qemu-utils libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
+    libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin
+    libdecor-0-dev libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev xvfb
 
 jobs:
   linux-full:
     name: Linux full sweep (clippy, rustdoc, tests, qemu.patch)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -Clink-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build dependencies & mold
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -51,7 +56,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-full
+          key: linux-full-v2
           workspaces: |
             . -> target
             crates/reims-ctl -> target
@@ -64,6 +69,7 @@ jobs:
 
       - name: Rustdoc workspace (Linux & Windows cross-doc)
         env:
+          RUSTFLAGS: ""
           RUSTDOCFLAGS: -D warnings
           DOC_FEATURES: reims-vgpu-vulkan/testkit,reims-vgpu/testkit,reims-vgpu-window/sdl-no-link
         run: |
@@ -127,7 +133,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-full
+          key: windows-full-v2
           workspaces: |
             . -> target
             tools/reims-win-bt-bridge -> target
