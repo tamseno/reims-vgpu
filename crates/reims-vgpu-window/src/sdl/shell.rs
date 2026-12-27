@@ -106,6 +106,9 @@ pub(crate) struct Shell {
     /// Whether the events of the batch SDL is handing over show the window or hide it, the last
     /// of them, applied once the batch is over ([`batch_over`]); `None` where none said.
     shown: Option<bool>,
+    /// Pure pointer motion events are queued in `input` waiting for [`batch_over`] (or the next
+    /// non-motion event) so burst `WM_MOUSEMOVE` messages coalesce into one host callback.
+    motion_dirty: bool,
     /// Its render thread has let its surface go.
     released: bool,
 }
@@ -249,6 +252,7 @@ pub(crate) fn keep(window: &Arc<Window>, borderless: bool, opened: Opened) {
             over_image: false,
             closed: false,
             shown: None,
+            motion_dirty: false,
             released: false,
         });
     });
@@ -374,6 +378,9 @@ pub(crate) fn batch_over() {
     let mut told = false;
     OPEN.with(|open| {
         for shell in open.borrow_mut().iter_mut() {
+            if !shell.closed && shell.motion_dirty {
+                shell.flush();
+            }
             if let Some(shown) = shell.shown.take()
                 && !shell.closed
             {
@@ -492,11 +499,15 @@ impl Shell {
                 held_changed
             }
             k if k == SDL_EVENT_WINDOW_FOCUS_LOST.0 => {
+                #[cfg(target_os = "windows")]
+                crate::native::sdl_thread::render::clear_interaction();
                 CAPS_LOCK.left(os::caps_lock());
                 self.input.focus_lost().held_changed
             }
             k if k == SDL_EVENT_WINDOW_MOUSE_ENTER.0 || k == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 => {
                 if kind == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 {
+                    #[cfg(target_os = "windows")]
+                    crate::native::sdl_thread::render::clear_interaction();
                     self.input.pointer_left();
                 }
                 // SDL's cursor is the process's: another window may have hidden it.
@@ -506,7 +517,11 @@ impl Shell {
             }
             _ => os::input_event(self, kind, event),
         };
-        self.flush();
+        if kind == SDL_EVENT_MOUSE_MOTION.0 {
+            self.motion_dirty = true;
+        } else {
+            self.flush();
+        }
         if held_changed {
             self.held_changed();
         }
@@ -540,17 +555,18 @@ impl Shell {
     }
 
     /// Sends what the input queued to the host's callbacks, while the window has them
-    /// ([`Window::send_each`]), each pointer event telling the window first
-    /// ([`Window::pointer_sent`]), and has the OS hold the host's pointer as the input asks
-    /// (`os::apply_hold`).
+    /// ([`Window::send_each`]), coalescing adjacent same-button pointer moves, each pointer event
+    /// telling the window first ([`Window::pointer_sent`]), and has the OS hold the host's pointer
+    /// as the input asks (`os::apply_hold`).
     pub(crate) fn flush(&mut self) {
-        self.window
-            .send_each(self.input.take(), |callbacks, event| {
-                if matches!(event, ToHost::Pointer(_)) {
-                    self.window.pointer_sent();
-                }
-                crate::input::send(callbacks, event);
-            });
+        self.motion_dirty = false;
+        let events = coalesce_pointers(self.input.take());
+        self.window.send_each(events, |callbacks, event| {
+            if matches!(event, ToHost::Pointer(_)) {
+                self.window.pointer_sent();
+            }
+            crate::input::send(callbacks, event);
+        });
         os::apply_hold(self);
     }
 
@@ -658,34 +674,141 @@ impl Shell {
     /// guest has set one, and while a question is open in the window ([`os::asks`]). SDL's cursor
     /// is the process's, so only the window the pointer is in (SDL's mouse focus) sets it
     /// ([`cursor_step`]).
+    ///
+    /// On Windows, guest cursors are built as static Win32 `HCURSOR` handles (`CreateIconIndirect`,
+    /// 64×64 hardware plane) and served directly by `WM_SETCURSOR` in `native/windows.rs`,
+    /// bypassing SDL3's `ACON` animated cursor wrapper.
     pub(crate) fn refresh_cursor(&mut self) {
         let guest = self.window.guest();
         // SAFETY: SDL's video runs on this thread.
         let has_pointer = unsafe { SDL_GetMouseFocus() } == self.sdl;
         let hidden = !guest.host_cursor_visible() && guest.cursor.is_some();
         let over_image = self.over_image && !os::asks(self);
-        let ours = match cursor_step(has_pointer, over_image, hidden) {
-            CursorStep::Leave => return,
-            CursorStep::Hide => {
-                // SAFETY: SDL's video runs on this thread.
-                unsafe { SDL_HideCursor() };
+        #[cfg(target_os = "windows")]
+        {
+            if super::cursor::native_cursor_enabled() {
+                if self.input.is_locked() {
+                    os::set_native_cursor(self, None, true, has_pointer);
+                    self.cursor.drop_retired();
+                    return;
+                }
+                match cursor_step(has_pointer, over_image, hidden) {
+                    CursorStep::Leave => {
+                        // Clear any cached guest/hidden override when the pointer is not over this
+                        // window so a subsequent `WM_SETCURSOR` before `MOUSE_ENTER` never flashes
+                        // a stale or hidden cursor (`apply_now = false` leaves other windows alone).
+                        os::set_native_cursor(self, None, false, false);
+                        self.cursor.drop_retired();
+                    }
+                    CursorStep::Hide => {
+                        os::set_native_cursor(self, None, true, true);
+                        self.cursor.drop_retired();
+                    }
+                    CursorStep::Guest => {
+                        let mode = guest.mode.unwrap_or((0, 0));
+                        let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
+                        let built =
+                            self.cursor
+                                .cursor(guest.cursor.as_deref(), per_pixel, self.density);
+                        if let Some(handle) = built.and_then(|c| c.native_handle()) {
+                            // Install the new handle BEFORE dropping any retired HCURSOR.
+                            os::set_native_cursor(self, Some(handle), false, true);
+                        } else if let Some(raw) = built.and_then(|c| c.sdl_raw()) {
+                            // `CreateIconIndirect` failed: hand `WM_SETCURSOR` back to SDL and
+                            // activate the fallback SDL cursor cleanly.
+                            os::set_native_cursor(self, None, false, false);
+                            // SAFETY: SDL's video runs on this UI thread; `raw` is live.
+                            unsafe {
+                                SDL_SetCursor(raw);
+                                SDL_ShowCursor();
+                            }
+                        } else {
+                            os::set_native_cursor(self, None, false, true);
+                        }
+                        self.cursor.drop_retired();
+                    }
+                    CursorStep::Arrow => {
+                        os::set_native_cursor(self, None, false, true);
+                        self.cursor.drop_retired();
+                    }
+                }
                 return;
             }
-            CursorStep::Guest => {
-                let mode = guest.mode.unwrap_or((0, 0));
-                let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
-                self.cursor
-                    .cursor(guest.cursor.as_deref(), per_pixel, self.density)
-                    .map(|c| c.raw())
+            // `REIMS_VGPU_NATIVE_CURSOR=0`: keep `WM_SETCURSOR` on pass-through and use SDL.
+            os::set_native_cursor(self, None, false, false);
+            let ours = match cursor_step(has_pointer, over_image, hidden) {
+                CursorStep::Leave => {
+                    self.cursor.drop_retired();
+                    return;
+                }
+                CursorStep::Hide => {
+                    // SAFETY: SDL's video runs on this thread.
+                    unsafe { SDL_HideCursor() };
+                    self.cursor.drop_retired();
+                    return;
+                }
+                CursorStep::Guest => {
+                    let mode = guest.mode.unwrap_or((0, 0));
+                    let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
+                    self.cursor
+                        .cursor(guest.cursor.as_deref(), per_pixel, self.density)
+                        .and_then(|c| c.sdl_raw())
+                }
+                CursorStep::Arrow => None,
+            };
+            // SAFETY: SDL's video runs on this thread; the cursor is one it made, or its default.
+            unsafe {
+                SDL_SetCursor(ours.unwrap_or_else(|| SDL_GetDefaultCursor()));
+                SDL_ShowCursor();
             }
-            CursorStep::Arrow => None,
-        };
-        // SAFETY: SDL's video runs on this thread; the cursor is one it made, or its default.
-        unsafe {
-            SDL_SetCursor(ours.unwrap_or_else(|| SDL_GetDefaultCursor()));
-            SDL_ShowCursor();
+            self.cursor.drop_retired();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let ours = match cursor_step(has_pointer, over_image, hidden) {
+                CursorStep::Leave => return,
+                CursorStep::Hide => {
+                    // SAFETY: SDL's video runs on this thread.
+                    unsafe { SDL_HideCursor() };
+                    self.cursor.drop_retired();
+                    return;
+                }
+                CursorStep::Guest => {
+                    let mode = guest.mode.unwrap_or((0, 0));
+                    let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
+                    self.cursor
+                        .cursor(guest.cursor.as_deref(), per_pixel, self.density)
+                        .map(|c| c.raw())
+                }
+                CursorStep::Arrow => None,
+            };
+            // SAFETY: SDL's video runs on this thread; the cursor is one it made, or its default.
+            unsafe {
+                SDL_SetCursor(ours.unwrap_or_else(|| SDL_GetDefaultCursor()));
+                SDL_ShowCursor();
+            }
+            self.cursor.drop_retired();
         }
     }
+}
+
+/// Collapses adjacent hover (`buttons == 0`) `ToHost::Pointer` events that share the same guest
+/// `mode` to the latest coordinate while preserving every button transition, every intermediate
+/// drag point (`buttons != 0`), key, and scroll in exact order.
+fn coalesce_pointers(events: Vec<ToHost>) -> Vec<ToHost> {
+    let mut out: Vec<ToHost> = Vec::with_capacity(events.len());
+    for event in events {
+        if let (ToHost::Pointer(next), Some(ToHost::Pointer(prev))) = (event, out.last_mut())
+            && prev.mode == next.mode
+            && prev.buttons == 0
+            && next.buttons == 0
+        {
+            prev.at = next.at;
+            continue;
+        }
+        out.push(event);
+    }
+    out
 }
 
 /// What a window's refresh does to SDL's cursor.
@@ -955,6 +1078,22 @@ pub(crate) fn keyboard_taken() {
     }
 }
 
+/// Advances host-side 160 Hz sub-pixel smooth scrolling for every open window on Windows,
+/// disarming the high-resolution waitable timer pacer once all windows settle.
+#[cfg(target_os = "windows")]
+pub(crate) fn smooth_scroll_tick(now_ns: u64) {
+    let ids = each_open(|s| (!s.closed).then(|| s.window.id()));
+    let mut any_active = false;
+    for id in ids {
+        if let Some(active) = with_shell(id, |shell| shell.input.tick_smooth_scroll(now_ns)) {
+            any_active |= active;
+        }
+    }
+    if !any_active {
+        crate::native::sdl_thread::smooth_scroll::disarm_pacer();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,5 +1248,45 @@ mod tests {
             Some(true)
         );
         assert_eq!(batch(&[resized, SDL_EVENT_WINDOW_FOCUS_LOST]), None);
+    }
+
+    /// Adjacent hover pointer moves (`buttons == 0`) collapse to the latest coordinate while
+    /// preserving every button transition, every intermediate drag point (`buttons != 0`), and
+    /// interleaved keys in exact order.
+    #[test]
+    fn coalesce_pointers_merges_hover_motion_and_preserves_drags_and_buttons() {
+        use crate::config::BUTTON_LEFT;
+        use crate::input::PointerAt;
+        use crate::keys::KeyEvent;
+        let mv = |x: u16, y: u16, buttons: u32| {
+            ToHost::Pointer(PointerAt {
+                at: (x, y),
+                mode: (3840, 2160),
+                buttons,
+            })
+        };
+        let events = vec![
+            mv(10, 10, 0),
+            mv(20, 20, 0),
+            mv(30, 30, 0),
+            mv(30, 30, BUTTON_LEFT),
+            mv(40, 40, BUTTON_LEFT),
+            mv(50, 50, BUTTON_LEFT),
+            ToHost::Key(KeyEvent::down(0x04)),
+            mv(60, 60, BUTTON_LEFT),
+            mv(60, 60, 0),
+        ];
+        assert_eq!(
+            coalesce_pointers(events),
+            vec![
+                mv(30, 30, 0),
+                mv(30, 30, BUTTON_LEFT),
+                mv(40, 40, BUTTON_LEFT),
+                mv(50, 50, BUTTON_LEFT),
+                ToHost::Key(KeyEvent::down(0x04)),
+                mv(60, 60, BUTTON_LEFT),
+                mv(60, 60, 0),
+            ]
+        );
     }
 }

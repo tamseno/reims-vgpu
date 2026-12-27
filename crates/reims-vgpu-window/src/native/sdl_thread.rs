@@ -15,8 +15,10 @@ mod input;
 mod keymap;
 #[cfg(target_os = "linux")]
 mod question;
-mod render;
+pub(crate) mod render;
 pub(crate) mod sdl;
+#[cfg(target_os = "windows")]
+pub(crate) mod smooth_scroll;
 mod ui;
 
 use std::sync::Arc;

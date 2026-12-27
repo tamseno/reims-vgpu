@@ -219,6 +219,9 @@ pub(crate) struct Input {
     precise_at: Option<u64>,
     /// The touchpad's gesture under way in the guest.
     swipe: Option<Swipe>,
+    /// Host-side high-refresh sub-pixel smooth scroll state on Windows.
+    #[cfg(target_os = "windows")]
+    smooth_scroll: super::smooth_scroll::SmoothScroll,
     /// A close's question is open over the window: nothing reaches the guest (the module doc).
     question: bool,
 }
@@ -375,10 +378,54 @@ impl Input {
         }
     }
 
+    /// Advances host-side finite-time DWM-phase-locked smooth scroll on Windows on a scheduled
+    /// pacer tick, emitting the active `Changed` step or closing the gesture cleanly with `Ended`
+    /// once settled. Returns whether the host pacer should remain armed.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn tick_smooth_scroll(&mut self, now_ns: u64) -> bool {
+        if self.question {
+            self.cancel_smooth_scroll();
+            return false;
+        }
+        if let Some(emit) = self.smooth_scroll.tick(now_ns) {
+            self.emit_smooth_scroll(emit);
+        }
+        self.smooth_scroll.is_active()
+    }
+
+    /// Sends one smooth-scroll gesture step (`Began`/`Changed`/`Ended`/`Cancelled`) to the guest.
+    #[cfg(target_os = "windows")]
+    fn emit_smooth_scroll(&self, emit: super::smooth_scroll::SmoothEmit) -> bool {
+        let Some(motion) = &self.guest.motion else {
+            return false;
+        };
+        if emit.end_prior_coast {
+            motion.end_glide();
+        }
+        motion.scrolled(GuestScroll {
+            delta: emit.delta,
+            precise: true,
+            phase: emit.phase,
+            coast: emit.coast,
+            ..GuestScroll::default()
+        })
+    }
+
+    /// Cancels any active host-side smooth-scroll gesture on Windows, closing an open gesture
+    /// cleanly in the guest when needed.
+    fn cancel_smooth_scroll(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(emit) = self.smooth_scroll.cancel() {
+            let _ = self.emit_smooth_scroll(emit);
+            super::smooth_scroll::disarm_pacer();
+        }
+    }
+
     /// A key or a button went down: what the guest glides of the wheel's notches ends, and so does
     /// a gesture under way, cancelled, as its fingers may have lifted already, unseen: it would
     /// coast on past the press. Fingers that scroll on begin another.
     fn end_glide(&mut self) {
+        self.cancel_smooth_scroll();
         let swiped = self.swipe.take().is_some();
         if let Some(motion) = &self.guest.motion {
             if swiped {
@@ -442,6 +489,60 @@ impl Input {
                 .is_some_and(|then| wheel.at.saturating_sub(then) < PRECISE_NS);
         if precise {
             self.precise_at = Some(wheel.at);
+            self.cancel_smooth_scroll();
+        }
+        // On Windows, convert discrete mouse wheel notches (with no modifiers held) into a
+        // DWM-phase-locked finite-time smooth gesture (`Began` -> `Changed` -> `Ended`).
+        #[cfg(all(target_os = "windows", not(test)))]
+        if !precise
+            && self.guest.keys.held_modifiers() == Modifiers::default()
+            && super::smooth_scroll::enabled()
+            && self.guest.motion.is_some()
+        {
+            static LOGGED_ACTIVE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            LOGGED_ACTIVE.get_or_init(|| {
+                log::info!(
+                    "smooth_scroll: active on discrete wheel (first event lines=({:.2},{:.2}), \
+                     notches={notches:?})",
+                    lines.0,
+                    lines.1
+                );
+            });
+            self.end_swipe(None);
+            // Always use SDL_GetTicksNS() (never wheel.at, which uses Win32 GetMessageTime ms)
+            // so push() and tick() share one monotonic QPC nanosecond clock.
+            // SAFETY: SDL's monotonic clock.
+            let now_ns = unsafe { sdl3_sys::everything::SDL_GetTicksNS() };
+            let emitted = match self
+                .smooth_scroll
+                .push((sign * lines.0, -sign * lines.1), now_ns)
+            {
+                Some(emit) => self.emit_smooth_scroll(emit),
+                // Accumulated into an already-open DWM-paced gesture; next 160 Hz tick emits it.
+                None => true,
+            };
+            if emitted {
+                if self.smooth_scroll.is_active() {
+                    super::smooth_scroll::arm_pacer();
+                } else {
+                    super::smooth_scroll::disarm_pacer();
+                }
+                return;
+            }
+            let _ = self.smooth_scroll.cancel();
+            super::smooth_scroll::disarm_pacer();
+        } else {
+            static LOGGED_BYPASS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            LOGGED_BYPASS.get_or_init(|| {
+                log::info!(
+                    "smooth_scroll: bypassed (precise={precise}, modifiers={:?}, enabled={}, \
+                     lines=({:.2},{:.2}), notches={notches:?})",
+                    self.guest.keys.held_modifiers(),
+                    super::smooth_scroll::enabled(),
+                    lines.0,
+                    lines.1
+                );
+            });
         }
         // With a modifier held a notch may mean something else than scrolling (a zoom), so it
         // stays whole.
@@ -487,6 +588,7 @@ impl Input {
     /// The pointer left the window (another window opened under it, or a shortcut switched the
     /// workspace): the fingers' lift goes to no one here, so the guest's gesture ends where it is.
     pub(crate) fn pointer_left(&mut self) {
+        self.cancel_smooth_scroll();
         self.end_swipe(None);
     }
 
@@ -582,6 +684,12 @@ impl Input {
         std::mem::take(&mut self.chord)
     }
 
+    /// Whether the window currently holds keyboard focus.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     /// The window gained the keyboard: it holds the keyboard grab again after a release
     /// ([`Grab::focus_gained`]), and the title names the chord where it does.
     pub(crate) fn focus_gained(&mut self) -> Reaction {
@@ -598,6 +706,7 @@ impl Input {
     /// grab go with the keyboard.
     pub(crate) fn focus_lost(&mut self) -> Reaction {
         self.focused = false;
+        self.cancel_smooth_scroll();
         self.guest.let_go();
         Reaction {
             held_changed: self.holds_keyboard(),
@@ -647,6 +756,7 @@ impl Input {
 
     /// The window is closing: every key and button held is lifted.
     pub(crate) fn closing(&mut self) {
+        self.cancel_smooth_scroll();
         self.end_swipe(None);
         self.guest.let_go();
     }

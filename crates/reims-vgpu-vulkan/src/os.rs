@@ -122,10 +122,10 @@ pub use host_os::{WAKE_SLICE_NS, ask_wake_slice};
 /// the threads that ask for the wake slice, on Linux (`os/linux/hints.rs`).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use host_os::{own_slice, slices_of};
-/// The calling thread, one on the guest's wake path, keeps its scheduling: Windows takes no
-/// request for a thread's CPU slice.
+/// The calling thread, one on the guest's wake path, opts out of Windows EcoQoS execution-speed
+/// throttling without modifying scheduling priority or CPU affinity (`os/windows/hints.rs`).
 #[cfg(windows)]
-pub fn ask_wake_slice() {}
+pub use host_os::ask_wake_slice;
 /// The CPU time of the calling thread, in nanoseconds, by which `rt_platform::overlap` tells a
 /// slow make that waited from one that worked: `CLOCK_THREAD_CPUTIME_ID` on Linux and macOS
 /// (`os/<os>/clock.rs`), `GetThreadTimes` on Windows (`os/windows/thread_times.rs`).

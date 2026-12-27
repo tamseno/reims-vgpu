@@ -47,6 +47,10 @@ struct SurfaceState<T> {
     visible: bool,
     /// Something new to show: a frame, a layout, the window showing again, the overlay.
     dirty: bool,
+    /// An opt-in Windows interactive VRR keep-alive redraw request (distinct from `dirty` so a
+    /// concurrent real guest draw is never misclassified as keep-alive).
+    #[cfg(target_os = "windows")]
+    keepalive_dirty: bool,
     /// A change of the guest's cursor where the window draws it, drawn at most once a
     /// [`SurfaceState::refresh`] (`crate::pace`).
     cursor: CursorPace,
@@ -72,6 +76,8 @@ impl<T> Default for SurfaceState<T> {
             layout: None,
             visible: false,
             dirty: false,
+            #[cfg(target_os = "windows")]
+            keepalive_dirty: false,
             cursor: CursorPace::default(),
             refresh: DEFAULT_REFRESH,
             closed: false,
@@ -88,6 +94,10 @@ impl<T> Default for SurfaceState<T> {
 pub(crate) struct Work<T> {
     pub(crate) target: Option<T>,
     pub(crate) layout: Layout,
+    /// `true` only when woken solely by an opt-in Windows VRR keep-alive request with no real
+    /// guest or cursor update pending.
+    #[cfg(target_os = "windows")]
+    pub(crate) keepalive: bool,
 }
 
 /// What the render thread does next ([`Surface::next`]).
@@ -106,17 +116,30 @@ impl<T: Target> SurfaceState<T> {
     /// the target, which the render thread keeps from its first draw on.
     fn take(&mut self, want_target: bool) -> Option<Work<T>> {
         let now = now();
-        if !((self.dirty || self.cursor.is_due(now, self.refresh)) && self.visible) {
+        let real = self.dirty || self.cursor.is_due(now, self.refresh);
+        #[cfg(target_os = "windows")]
+        let keepalive_pending = self.keepalive_dirty;
+        #[cfg(not(target_os = "windows"))]
+        let keepalive_pending = false;
+        if !((real || keepalive_pending) && self.visible) {
             return None;
         }
         let (Some(target), Some(layout)) = (&self.target, self.layout) else {
             return None;
         };
+        #[cfg(target_os = "windows")]
+        let keepalive = !real && self.keepalive_dirty;
         self.dirty = false;
+        #[cfg(target_os = "windows")]
+        {
+            self.keepalive_dirty = false;
+        }
         self.cursor.drawn(now);
         Some(Work {
             target: want_target.then(|| target.clone()),
             layout,
+            #[cfg(target_os = "windows")]
+            keepalive,
         })
     }
 
@@ -145,6 +168,8 @@ impl<T: Target> SurfaceState<T> {
         Some(self.take(want_target).unwrap_or(Work {
             target: None,
             layout,
+            #[cfg(target_os = "windows")]
+            keepalive: false,
         }))
     }
 }
@@ -206,6 +231,18 @@ impl<T: Target> Surface<T> {
     /// The guest presented a frame: it is drawn.
     pub(crate) fn request_draw(&self) {
         self.update(|s| s.dirty = true);
+    }
+
+    /// Requests an opt-in Windows VRR keep-alive redraw without overwriting any real `dirty` draw.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn request_keepalive_draw(&self) {
+        self.update(|s| s.keepalive_dirty = true);
+    }
+
+    /// The window's current screen refresh period (`Surface::set_refresh`).
+    #[cfg(target_os = "windows")]
+    pub(crate) fn refresh(&self) -> Duration {
+        self.state.lock().refresh
     }
 
     /// The presenter is to look now, whether or not the window draws ([`crate::Window::look_now`]):
@@ -758,5 +795,28 @@ mod tests {
             end(&surface);
             assert!(surface.opened_within(Duration::from_secs(60)));
         }
+    }
+
+    /// An opt-in Windows keep-alive draw never masks a concurrent real guest draw, and a solo
+    /// keep-alive draw is explicitly flagged `Work::keepalive == true`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn keepalive_draw_never_masks_concurrent_real_draw() {
+        let surface = drawn_with(a_layout());
+        surface.request_keepalive_draw();
+        let Some(Next::Draw(solo)) = surface.next(false, None, None) else {
+            panic!("expected keep-alive draw");
+        };
+        assert!(solo.keepalive, "solo keep-alive draw is flagged keepalive");
+
+        surface.request_keepalive_draw();
+        surface.request_draw();
+        let Some(Next::Draw(merged)) = surface.next(false, None, None) else {
+            panic!("expected merged real draw");
+        };
+        assert!(
+            !merged.keepalive,
+            "concurrent real draw must clear keepalive classification"
+        );
     }
 }

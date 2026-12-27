@@ -40,6 +40,10 @@
 //! (`super::sdl`), and it says nothing either.
 
 use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::sync::OnceLock;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ash::vk;
@@ -135,9 +139,171 @@ pub(crate) fn start(window: Arc<Window>) {
     );
 }
 
+/// How long after pointer/wheel activity the Windows render thread keeps presenting at the
+/// display's native refresh rate when the guest desktop is otherwise idle, preventing NVIDIA
+/// Windowed+Fullscreen G-SYNC from dropping the physical monitor Hz to 48–60 Hz (which would make
+/// even a static Win32 hardware cursor look choppy). Drops back to 0% idle GPU usage once quiet.
+#[cfg(target_os = "windows")]
+const VRR_KEEPALIVE_WINDOW_NS: u64 = 750_000_000;
+
+/// Minimum quiet gap before `note_interaction` prods the render thread with `request_look`, so
+/// continuous `WM_MOUSEMOVE` events cost only a single relaxed atomic store.
+#[cfg(target_os = "windows")]
+const VRR_WAKE_PROD_NS: u64 = 50_000_000;
+
+/// Monotonic timestamp (ns) of the most recent pointer motion, button press, or wheel event on
+/// Windows.
+#[cfg(target_os = "windows")]
+static LAST_INTERACTION_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether Windows interactive VRR keep-alive is enabled (`REIMS_VGPU_VRR_KEEPALIVE=1`,
+/// default OFF so idle/active pacing is never distorted by coarse Condvar wakeups).
+#[cfg(target_os = "windows")]
+fn vrr_keepalive_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        vrr_keepalive_enabled_from(std::env::var("REIMS_VGPU_VRR_KEEPALIVE").ok().as_deref())
+    })
+}
+
+/// Parses `REIMS_VGPU_VRR_KEEPALIVE`: strictly opt-in (`1`/`true`/`on`), default `false`.
+#[cfg(target_os = "windows")]
+fn vrr_keepalive_enabled_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+}
+
+/// Records focused user pointer/wheel interaction on Windows and wakes the window's render thread
+/// if opt-in VRR keep-alive is enabled.
+#[cfg(target_os = "windows")]
+pub(crate) fn note_interaction(surface: &Surface, focused: bool) {
+    if !focused || !vrr_keepalive_enabled() {
+        return;
+    }
+    let now_ns = crate::native::now().as_nanos();
+    let prev = LAST_INTERACTION_NS.swap(now_ns, Ordering::Relaxed);
+    if now_ns.saturating_sub(prev) >= VRR_WAKE_PROD_NS {
+        surface.request_look();
+    }
+}
+
+/// Clears any pending opt-in VRR keep-alive interaction window (called on focus loss or pointer
+/// exit so an unfocused window never injects keep-alive redraws).
+#[cfg(target_os = "windows")]
+pub(crate) fn clear_interaction() {
+    LAST_INTERACTION_NS.store(0, Ordering::Relaxed);
+}
+
+/// Computes the real-frame grace duration after a genuine guest/window draw before interactive
+/// VRR keep-alive is permitted to inject a redraw. Strictly longer than one physical refresh
+/// period (+50%, clamped to 2.5–6 ms) so active native-Hz guest streams (scrolling, animations,
+/// window drags, video) NEVER race a keep-alive redraw or lose a FIFO swapchain slot.
+#[cfg(target_os = "windows")]
+fn vrr_real_grace_ns(period_ns: u64) -> u64 {
+    period_ns.saturating_add((period_ns / 2).clamp(2_500_000, 6_000_000))
+}
+
+/// Computes the steady idle-desktop keep-alive redraw interval. Strictly slower than one physical
+/// refresh period (+20%, clamped to 1–2.5 ms; e.g. ~7.5 ms / ~133 Hz on a 160 Hz panel, ~10 ms /
+/// 100 Hz on 120 Hz, ~5.2 ms / 193 Hz on 240 Hz) so VRR/G-SYNC/FreeSync stays comfortably above
+/// LFC while NEVER outpacing physical scanout or filling a driver-forced FIFO queue.
+#[cfg(target_os = "windows")]
+fn vrr_keepalive_pace_ns(period_ns: u64) -> u64 {
+    period_ns.saturating_add((period_ns / 5).clamp(1_000_000, 2_500_000))
+}
+
+/// Computes the next keep-alive look timeout while pointer/wheel interaction is recent on Windows,
+/// returning `None` once quiet so the render thread sleeps with 0% CPU/GPU usage.
+///
+/// Distinguishes genuine guest/window draws (`last_real_draw_ns`) from keep-alive redraws
+/// (`last_any_draw_ns`):
+/// - While real guest frames arrive at or near native refresh rate, `last_real_draw_ns` keeps
+///   advancing and keep-alive stays strictly behind `vrr_real_grace_ns(period_ns)` (zero
+///   collisions with active guest rendering).
+/// - Once the guest desktop is genuinely static for `>= vrr_real_grace_ns(period_ns)` while the
+///   user moves the pointer, keep-alive paces idle redraws at `vrr_keepalive_pace_ns(period_ns)`,
+///   keeping VRR refresh high with zero FIFO queue buildup.
+#[cfg(target_os = "windows")]
+fn vrr_keepalive_wake(
+    shown: bool,
+    visible: bool,
+    last_real_draw_ns: u64,
+    last_any_draw_ns: u64,
+    now_ns: u64,
+    period_ns: u64,
+) -> Option<Duration> {
+    vrr_keepalive_wake_with(
+        vrr_keepalive_enabled(),
+        shown,
+        visible,
+        last_real_draw_ns,
+        last_any_draw_ns,
+        now_ns,
+        period_ns,
+    )
+}
+
+/// Pure implementation of [`vrr_keepalive_wake`] for deterministic unit testing.
+#[cfg(target_os = "windows")]
+fn vrr_keepalive_wake_with(
+    enabled: bool,
+    shown: bool,
+    visible: bool,
+    last_real_draw_ns: u64,
+    last_any_draw_ns: u64,
+    now_ns: u64,
+    period_ns: u64,
+) -> Option<Duration> {
+    if !enabled || !shown || !visible {
+        return None;
+    }
+    let interaction_ns = LAST_INTERACTION_NS.load(Ordering::Relaxed);
+    if interaction_ns == 0 || now_ns.saturating_sub(interaction_ns) >= VRR_KEEPALIVE_WINDOW_NS {
+        return None;
+    }
+    let real_due = last_real_draw_ns.saturating_add(vrr_real_grace_ns(period_ns));
+    let pace_due = last_any_draw_ns.saturating_add(vrr_keepalive_pace_ns(period_ns));
+    let due_ns = real_due.max(pace_due);
+    Some(Duration::from_nanos(due_ns.saturating_sub(now_ns)))
+}
+
+/// Current display refresh period in nanoseconds for opt-in VRR keep-alive: follows the live
+/// `Surface::refresh()` updated on every `SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED` /
+/// `tell_screen()`, clamped to 60–360 Hz.
+#[cfg(target_os = "windows")]
+fn current_keepalive_period_ns(surface: &Surface) -> u64 {
+    let raw = u64::try_from(surface.refresh().as_nanos()).unwrap_or(16_666_667);
+    if raw == 0 {
+        super::smooth_scroll::target_period_ns()
+    } else {
+        raw.clamp(2_777_778, 16_666_667)
+    }
+}
+
+/// Combines two optional wakeup durations, picking the earlier one.
+#[cfg(target_os = "windows")]
+fn sooner(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 /// The render thread's body: draws until the window's end, then lets its presenter go and posts
 /// the window's release to the UI thread.
 fn run(window: &Window) {
+    #[cfg(target_os = "windows")]
+    super::super::windows::boost_interactive_thread("reims-vgpu.window");
+    #[cfg(target_os = "windows")]
+    let mut last_real_draw_ns: u64 = 0;
+    #[cfg(target_os = "windows")]
+    let mut last_any_draw_ns: u64 = 0;
+    #[cfg(target_os = "windows")]
+    let mut keepalive_logged = false;
+    #[cfg(target_os = "windows")]
+    let mut keepalive_draws: u64 = 0;
+    #[cfg(target_os = "windows")]
+    let mut real_draws: u64 = 0;
     let surface = window.surface();
     // SDL's opening waits, with no bound of its own, for the window system to show the window (on
     // X11, `X11_ShowWindow` for the window manager to map it): the host is told, rather than a
@@ -165,9 +331,42 @@ fn run(window: &Window) {
             Next::Draw(work) => work,
             Next::Look => {
                 look = looked(&mut presenting, surface);
+                #[cfg(target_os = "windows")]
+                {
+                    let now_ns = crate::native::now().as_nanos();
+                    let keepalive_period_ns = current_keepalive_period_ns(surface);
+                    if let Some(wait) = vrr_keepalive_wake(
+                        presenting.shown() && !presenting.is_gone(),
+                        surface.is_visible(),
+                        last_real_draw_ns,
+                        last_any_draw_ns,
+                        now_ns,
+                        keepalive_period_ns,
+                    ) {
+                        if wait.is_zero() {
+                            if !keepalive_logged {
+                                keepalive_logged = true;
+                                log::info!(
+                                    "window {:?}: interactive VRR keep-alive active \
+                                     (period {} us, real grace {} us, idle pace {} us, window {} ms)",
+                                    window.title(),
+                                    keepalive_period_ns / 1000,
+                                    vrr_real_grace_ns(keepalive_period_ns) / 1000,
+                                    vrr_keepalive_pace_ns(keepalive_period_ns) / 1000,
+                                    VRR_KEEPALIVE_WINDOW_NS / 1_000_000
+                                );
+                            }
+                            surface.request_keepalive_draw();
+                        } else {
+                            look = sooner(look, Some(wait));
+                        }
+                    }
+                }
                 continue;
             }
         };
+        #[cfg(target_os = "windows")]
+        let was_keepalive = work.keepalive;
         target = work.target.or(target);
         let Some(target) = &target else {
             continue;
@@ -187,8 +386,32 @@ fn run(window: &Window) {
             cursor.as_ref(),
             overlay.as_ref(),
         );
+        #[cfg(target_os = "windows")]
+        {
+            let finished_ns = crate::native::now().as_nanos();
+            last_any_draw_ns = finished_ns;
+            if was_keepalive {
+                keepalive_draws = keepalive_draws.saturating_add(1);
+            } else {
+                last_real_draw_ns = finished_ns;
+                real_draws = real_draws.saturating_add(1);
+            }
+        }
         retry = again.map(|wait| (work.layout, wait));
         look = looked(&mut presenting, surface);
+        #[cfg(target_os = "windows")]
+        {
+            let keepalive_period_ns = current_keepalive_period_ns(surface);
+            let keepalive = vrr_keepalive_wake(
+                presenting.shown() && !presenting.is_gone(),
+                surface.is_visible(),
+                last_real_draw_ns,
+                last_any_draw_ns,
+                last_any_draw_ns,
+                keepalive_period_ns,
+            );
+            look = sooner(look, keepalive);
+        }
         if presenting.shown() {
             window.set_shown();
         }
@@ -201,6 +424,13 @@ fn run(window: &Window) {
             let id = window.id();
             super::ui::post(move || super::sdl::overlay_unshown(id));
         }
+    }
+    #[cfg(target_os = "windows")]
+    if real_draws > 0 || keepalive_draws > 0 {
+        log::info!(
+            "window {:?}: render totals: real_draws={real_draws}, keepalive_draws={keepalive_draws}",
+            window.title()
+        );
     }
     drop(presenting);
     let id = window.id();
@@ -324,6 +554,92 @@ mod tests {
             presenting.make(|| Some(Box::new(Told(Arc::clone(&scales)))), || None);
             draw(&mut presenting, &work.layout, None, None);
             assert_eq!(*scales.lock(), [told], "{density} pixels a unit");
+        }
+    }
+
+    /// On Windows, interactive VRR keep-alive defaults OFF (opt-in only via
+    /// `REIMS_VGPU_VRR_KEEPALIVE=1`); when opted in, it stays strictly behind active native-Hz
+    /// guest frames, paces strictly slower than physical scanout, and stops once idle or cleared.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn vrr_keepalive_defaults_off_and_never_races_active_guest_frames() {
+        assert!(!vrr_keepalive_enabled_from(None));
+        assert!(!vrr_keepalive_enabled_from(Some("0")));
+        assert!(!vrr_keepalive_enabled_from(Some("false")));
+        assert!(vrr_keepalive_enabled_from(Some("1")));
+        assert!(vrr_keepalive_enabled_from(Some("true")));
+        assert!(vrr_keepalive_enabled_from(Some("ON")));
+
+        for period_ns in [16_666_667u64, 8_333_333, 6_250_200, 4_166_667] {
+            let grace = vrr_real_grace_ns(period_ns);
+            let pace = vrr_keepalive_pace_ns(period_ns);
+            assert!(
+                grace > period_ns + 2_000_000,
+                "grace {grace} must leave >= 2 ms headroom above period {period_ns}"
+            );
+            assert!(
+                pace > period_ns,
+                "idle pace {pace} must stay strictly slower than scanout period {period_ns}"
+            );
+
+            let t0 = 10_000_000_000u64;
+            LAST_INTERACTION_NS.store(t0, Ordering::Relaxed);
+
+            // Disabled (default) returns None even with recent interaction.
+            assert_eq!(
+                vrr_keepalive_wake_with(false, true, true, t0, t0, t0 + grace, period_ns),
+                None
+            );
+
+            // Active native-Hz guest frame stream: right before the next real frame arrives
+            // (0.98 * period), keep-alive must NOT fire yet.
+            let wait_during_active = vrr_keepalive_wake_with(
+                true,
+                true,
+                true,
+                t0,
+                t0,
+                t0 + period_ns - 100_000,
+                period_ns,
+            )
+            .expect("scheduled while interactive");
+            assert!(
+                !wait_during_active.is_zero(),
+                "must never inject stale redraw before real frame arrives at period {period_ns}"
+            );
+
+            // Once the guest desktop is static past `grace`, keep-alive fires immediately.
+            let due = vrr_keepalive_wake_with(true, true, true, t0, t0, t0 + grace, period_ns)
+                .expect("due after real grace");
+            assert!(due.is_zero(), "should fire once real grace elapsed");
+
+            // After a keep-alive redraw at `t1 = t0 + grace`, the next redraw waits a full `pace`.
+            let t1 = t0 + grace;
+            let next_wait = vrr_keepalive_wake_with(true, true, true, t0, t1, t1, period_ns)
+                .expect("paced while interactive");
+            assert_eq!(next_wait, Duration::from_nanos(pace));
+
+            // Once quiet past VRR_KEEPALIVE_WINDOW_NS, returns None (0% idle CPU/GPU).
+            assert_eq!(
+                vrr_keepalive_wake_with(
+                    true,
+                    true,
+                    true,
+                    t0,
+                    t1,
+                    t0 + VRR_KEEPALIVE_WINDOW_NS,
+                    period_ns
+                ),
+                None
+            );
+
+            // Focus loss clears interaction immediately.
+            LAST_INTERACTION_NS.store(t0, Ordering::Relaxed);
+            clear_interaction();
+            assert_eq!(
+                vrr_keepalive_wake_with(true, true, true, t0, t0, t0 + grace, period_ns),
+                None
+            );
         }
     }
 }
