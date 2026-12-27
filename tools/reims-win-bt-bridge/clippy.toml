@@ -1,0 +1,3 @@
+# reims-win-bt-bridge's own: the repository root's bans (architecture 17.4) are the library's,
+# whose threads, locks and clocks come from its platform. reims-win-bt-bridge is a standalone
+# zero-dependency Windows CLI binary that links nothing of the library.

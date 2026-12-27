@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# Portable incremental release build + staging/hot-swap pipeline for Windows (MSYS2 CLANG64).
+# Preserves full -O3 + ThinLTO + -Zthreads=0 runtime performance while skipping
+# unchanged crates/binaries, unused QEMU tools, and redundant DLL churn.
+#
+# Usage:
+#   bash scripts/windows/build-incremental.sh [--dry-run] [--deploy] [--full-stage]
+#                                             [--portable DIR] [--no-debug] [--force]
+set -euo pipefail
+
+DRY_RUN=0
+DEPLOY=0
+FULL_STAGE=0
+NO_DEBUG=0
+FORCE=0
+PORTABLE="${REIMS_PORTABLE_DIR:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)    DRY_RUN=1; shift ;;
+    --deploy)     DEPLOY=1; shift ;;
+    --full-stage) FULL_STAGE=1; shift ;;
+    --no-debug)   NO_DEBUG=1; shift ;;
+    --force)      FORCE=1; shift ;;
+    --portable)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --portable requires a directory path" >&2
+        exit 2
+      fi
+      PORTABLE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,9p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown flag: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Auto-detect repo root from this script's location (scripts/windows/build-incremental.sh).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+# Auto-detect Cargo / Rustup without hardcoding any username.
+if [[ -z "${CARGO_HOME:-}" ]]; then
+  if [[ -n "${USERPROFILE:-}" ]]; then
+    CARGO_HOME="$(cygpath -m "$USERPROFILE/.cargo" 2>/dev/null || echo "$HOME/.cargo")"
+  else
+    CARGO_HOME="$HOME/.cargo"
+  fi
+fi
+if [[ -z "${RUSTUP_HOME:-}" ]]; then
+  if [[ -n "${USERPROFILE:-}" ]]; then
+    RUSTUP_HOME="$(cygpath -m "$USERPROFILE/.rustup" 2>/dev/null || echo "$HOME/.rustup")"
+  else
+    RUSTUP_HOME="$HOME/.rustup"
+  fi
+fi
+export CARGO_HOME RUSTUP_HOME
+CARGO_BIN_UNIX="$(cygpath -u "$CARGO_HOME/bin" 2>/dev/null || echo "$HOME/.cargo/bin")"
+export PATH="$CARGO_BIN_UNIX:/clang64/bin:$PATH"
+
+export CC=clang CXX=clang++ AR=llvm-ar CMAKE_GENERATOR="MSYS Makefiles"
+export CC_x86_64_pc_windows_gnullvm=clang
+export CXX_x86_64_pc_windows_gnullvm=clang++
+export AR_x86_64_pc_windows_gnullvm=llvm-ar
+export CMAKE_GENERATOR_x86_64_pc_windows_gnullvm="MSYS Makefiles"
+export PYTHONUTF8=1
+
+# Enable incremental compilation for workspace crates while preserving release -O3 + lto=thin.
+export CARGO_INCREMENTAL=1
+if [[ "$NO_DEBUG" -eq 1 ]]; then
+  # Opt-in: 1-time dep rebuild, then ~5x smaller libreims_vgpu.a / qemu.exe & faster objcopy/lld.
+  export CARGO_PROFILE_RELEASE_DEBUG=0
+fi
+
+# Auto-detect sibling metal2vulkan checkout if present (optional; Cargo may also fetch via git).
+M2V_ROOT="${REIMS_M2V_ROOT:-}"
+if [[ -z "$M2V_ROOT" ]]; then
+  for cand in "$ROOT/../metal2vulkan" "$ROOT/../metal2vulkan-custom"; do
+    if [[ -f "$cand/Cargo.toml" ]]; then
+      M2V_ROOT="$(cd "$cand" && pwd)"
+      break
+    fi
+  done
+fi
+
+BT_ROOT="${REIMS_BT_ROOT:-$ROOT/tools/reims-win-bt-bridge}"
+TARGET="$ROOT/target"
+DIST="$TARGET/dist-vulkan"
+BUILD="$TARGET/qemu-build-windows-x86_64"
+STAGE="$TARGET/qemu-stage"
+
+if [[ -n "$PORTABLE" ]]; then
+  PORTABLE="$(cygpath -u "$PORTABLE" 2>/dev/null || echo "$PORTABLE")"
+fi
+
+T_START=$SECONDS
+
+# Return 0 (true) if $ref does not exist or any file under remaining paths is newer than $ref.
+needs_rebuild() {
+  local ref="$1"
+  shift
+  if [[ "$FORCE" -eq 1 ]] || [[ ! -f "$ref" ]]; then
+    return 0
+  fi
+  local existing=()
+  local p
+  for p in "$@"; do
+    if [[ -e "$p" ]]; then
+      existing+=("$p")
+    fi
+  done
+  if [[ "${#existing[@]}" -eq 0 ]]; then
+    return 1
+  fi
+  local newer
+  newer="$(find "${existing[@]}" -type f \
+    ! -path '*/target/*' \
+    ! -path '*/.git/*' \
+    -newer "$ref" -print -quit 2>/dev/null || true)"
+  [[ -n "$newer" ]]
+}
+
+# =============================================================================
+# [0/5] Auto-apply patches/qemu.patch into vendor/qemu if present and unapplied
+# =============================================================================
+QEMU_PATCH="$ROOT/patches/qemu.patch"
+if [[ -f "$QEMU_PATCH" ]] && [[ -d "$ROOT/vendor/qemu/.git" || -f "$ROOT/vendor/qemu/.git" ]]; then
+  if git -C "$ROOT/vendor/qemu" apply --check --reverse "$QEMU_PATCH" >/dev/null 2>&1; then
+    echo "=== [0/5] vendor/qemu patch already applied ==="
+  elif git -C "$ROOT/vendor/qemu" apply --check "$QEMU_PATCH" >/dev/null 2>&1; then
+    echo "=== [0/5] Applying patches/qemu.patch into vendor/qemu ==="
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      git -C "$ROOT/vendor/qemu" apply "$QEMU_PATCH"
+    else
+      echo "  [dry-run] would run: git -C $ROOT/vendor/qemu apply $QEMU_PATCH"
+    fi
+  else
+    echo "=== [0/5] Note: patches/qemu.patch neither cleanly applies nor reverses (vendor/qemu has local edits) ==="
+  fi
+fi
+
+# =============================================================================
+# [1/5] reims-win-bt-bridge.exe (only if bt-bridge sources changed)
+# =============================================================================
+BT_OUT="$BT_ROOT/target/release/reims-win-bt-bridge.exe"
+T1=$SECONDS
+if [[ -f "$BT_ROOT/Cargo.toml" ]]; then
+  if needs_rebuild "$BT_OUT" "$BT_ROOT/src" "$BT_ROOT/Cargo.toml" "$BT_ROOT/Cargo.lock"; then
+    echo "=== [1/5] Building reims-win-bt-bridge.exe (incremental release) ==="
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      (cd "$BT_ROOT" && cargo build --release)
+      test -x "$BT_OUT"
+    else
+      echo "  [dry-run] would run: cargo build --release in $BT_ROOT"
+    fi
+  else
+    echo "=== [1/5] SKIP reims-win-bt-bridge.exe (up to date) ==="
+  fi
+else
+  echo "=== [1/5] SKIP reims-win-bt-bridge.exe (not found at $BT_ROOT) ==="
+fi
+echo "    [1/5 elapsed: $((SECONDS - T1))s]"
+
+# =============================================================================
+# [2/5] libreims_vgpu.a + reims-vgpu-compile.exe via cargo xtask dist
+# =============================================================================
+DIST_LIB="$DIST/lib/libreims_vgpu.a"
+DIST_HELPER="$DIST/bin/reims-vgpu-compile.exe"
+T2=$SECONDS
+DIST_WATCH=(
+  "$ROOT/Cargo.toml" "$ROOT/Cargo.lock"
+  "$ROOT/crates/reims-vgpu"
+  "$ROOT/crates/reims-vgpu-c"
+  "$ROOT/crates/reims-vgpu-vulkan"
+  "$ROOT/crates/reims-vgpu-window"
+  "$ROOT/crates/reims-vgpu-graphics"
+  "$ROOT/crates/reims-vgpu-video"
+  "$ROOT/crates/reims-vgpu-wireless"
+  "$ROOT/crates/reims-vgpu-awdl"
+  "$ROOT/crates/reims-vgpu-bt-arbiter"
+)
+if [[ -n "$M2V_ROOT" ]]; then
+  DIST_WATCH+=(
+    "$M2V_ROOT/Cargo.toml" "$M2V_ROOT/Cargo.lock"
+    "$M2V_ROOT/crates/metal2vulkan"
+    "$M2V_ROOT/crates/metal2vulkan-air"
+    "$M2V_ROOT/crates/metal2vulkan-runtime"
+  )
+fi
+if needs_rebuild "$DIST_LIB" "${DIST_WATCH[@]}" || [[ ! -x "$DIST_HELPER" ]]; then
+  echo "=== [2/5] Building reims-vgpu static library (CARGO_INCREMENTAL=1 cargo xtask dist) ==="
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET" cargo xtask dist)
+    test -f "$DIST/lib/pkgconfig/reims-vgpu.pc"
+    test -x "$DIST_HELPER"
+  else
+    echo "  [dry-run] would run: CARGO_INCREMENTAL=1 cargo xtask dist"
+  fi
+else
+  echo "=== [2/5] SKIP cargo xtask dist (libreims_vgpu.a & helper up to date) ==="
+fi
+echo "    [2/5 elapsed: $((SECONDS - T2))s]"
+
+# =============================================================================
+# [3/5] QEMU x86_64-softmmu (target ONLY qemu-system-x86_64.exe)
+# =============================================================================
+T3=$SECONDS
+PC="$DIST/lib/pkgconfig"
+PREFIX=/reims-ctl-qemu
+QEMU_CONFIGURE=(
+  --target-list=x86_64-softmmu
+  --enable-whpx
+  --enable-spice-protocol
+  --enable-spice
+  --disable-sdl
+  --enable-gtk
+  --enable-slirp
+  --enable-libusb
+  --enable-usb-redir
+  --enable-gnutls
+  --enable-zstd
+  --disable-guest-agent
+  --extra-cflags=-Wno-pragma-pack
+  --bindir=bin
+  --enable-reims-vgpu
+  --disable-docs
+  --disable-tests
+  --disable-werror
+  --disable-containers
+  --container-command=no
+)
+mkdir -p "$BUILD"
+CONFIGURED="PKG_CONFIG_PATH=$PC $ROOT/vendor/qemu/configure --prefix=$PREFIX ${QEMU_CONFIGURE[*]}"
+NEED_CONFIG=0
+if [[ ! -f "$BUILD/build.ninja" ]] ||
+   [[ "$(cat "$BUILD/configured-with" 2>/dev/null || true)" != "$CONFIGURED" ]] ||
+   ! cmp -s "$PC/reims-vgpu.pc" "$BUILD/reims-vgpu.pc.configured" ||
+   ! ninja -C "$BUILD" -n qemu-system-x86_64.exe >/dev/null 2>&1; then
+  NEED_CONFIG=1
+fi
+
+if [[ "$NEED_CONFIG" -eq 1 ]]; then
+  echo "=== [3/5] Re-configuring QEMU (reims-vgpu.pc or configure args changed) ==="
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    (cd "$BUILD" && PKG_CONFIG_PATH="$PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+      "$ROOT/vendor/qemu/configure" --prefix="$PREFIX" "${QEMU_CONFIGURE[@]}")
+    cp "$PC/reims-vgpu.pc" "$BUILD/reims-vgpu.pc.configured"
+    printf '%s\n' "$CONFIGURED" >"$BUILD/configured-with"
+  else
+    echo "  [dry-run] would run vendor/qemu/configure"
+  fi
+fi
+
+NINJA_DRY="$(ninja -C "$BUILD" -n qemu-system-x86_64.exe 2>&1 || true)"
+if [[ "$NINJA_DRY" == *"no work to do"* ]] && [[ "$NEED_CONFIG" -eq 0 ]]; then
+  echo "=== [3/5] SKIP ninja qemu-system-x86_64.exe (no work to do) ==="
+else
+  echo "=== [3/5] Building qemu-system-x86_64.exe ONLY (skipping qemu-system-x86_64w & tools) ==="
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    ninja -C "$BUILD" qemu-system-x86_64.exe
+    test -x "$BUILD/qemu-system-x86_64.exe"
+  else
+    echo "  [dry-run] would run: ninja -C $BUILD qemu-system-x86_64.exe"
+    echo "$NINJA_DRY" | head -n 10
+  fi
+fi
+echo "    [3/5 elapsed: $((SECONDS - T3))s]"
+
+# =============================================================================
+# [4/5] reims-ctl.exe (only if reims-ctl / reims-restore / prebuilts changed)
+# =============================================================================
+CTL_OUT="$TARGET/ctl-target/release/reims-ctl.exe"
+T4=$SECONDS
+if needs_rebuild "$CTL_OUT" \
+    "$ROOT/crates/reims-ctl" \
+    "$ROOT/crates/reims-restore" \
+    "$ROOT/guest/prebuilt" \
+    "$ROOT/firmware/prebuilt"; then
+  echo "=== [4/5] Building reims-ctl.exe (incremental release --locked) ==="
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET/ctl-target" \
+      cargo build --release --locked --manifest-path crates/reims-ctl/Cargo.toml)
+    test -x "$CTL_OUT"
+  else
+    echo "  [dry-run] would run: cargo build --release --locked --manifest-path crates/reims-ctl/Cargo.toml"
+  fi
+else
+  echo "=== [4/5] SKIP reims-ctl.exe (up to date) ==="
+fi
+echo "    [4/5 elapsed: $((SECONDS - T4))s]"
+
+# =============================================================================
+# [5/5] Staging / Hot-Swap Deployment / DLL Verification
+# =============================================================================
+T5=$SECONDS
+if [[ "$FULL_STAGE" -eq 1 ]]; then
+  echo "=== [5/5] Full staging (--full-stage): ninja install + CLANG64 DLL sync ==="
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    rm -rf "$STAGE"
+    DESTDIR="$(cygpath -w "$STAGE")" ninja -C "$BUILD" install >/dev/null
+    STAGED_BIN="$(find "$STAGE" -path "*/bin/qemu-system-x86_64.exe" -print -quit)"
+    STAGED_ROOT="${STAGED_BIN%/bin/*}"
+    cp "$DIST_HELPER" "$STAGED_ROOT/bin/"
+    {
+      for exe in qemu-system-x86_64.exe qemu-img.exe reims-vgpu-compile.exe; do
+        if [[ -f "$STAGED_ROOT/bin/$exe" ]]; then
+          ldd "$STAGED_ROOT/bin/$exe" | awk '$3 ~ "^/clang64/" { print $3 }'
+        fi
+      done
+      for dll in libva libva_win32 vaon12_drv_video libusb-1.0; do
+        if [[ -f "/clang64/bin/$dll.dll" ]]; then
+          echo "/clang64/bin/$dll.dll"
+          ldd "/clang64/bin/$dll.dll" | awk '$3 ~ "^/clang64/" { print $3 }'
+        fi
+      done
+    } | sort -u | while read -r dll; do
+      cp "$dll" "$STAGED_ROOT/bin/"
+    done
+    PATH="" "$STAGED_ROOT/bin/qemu-system-x86_64.exe" -device help > "$STAGE/devices.txt"
+    grep -F '"reims-graphics-pci"' "$STAGE/devices.txt"
+    grep -F '"reims-wlan"' "$STAGE/devices.txt"
+    grep -F '"usb-reims-bt"' "$STAGE/devices.txt"
+    grep -F '"usb-redir"' "$STAGE/devices.txt"
+    echo "  staged standalone QEMU bundle under $STAGED_ROOT"
+  else
+    echo "  [dry-run] would run full ninja install + DLL sync into $STAGE"
+  fi
+elif [[ "$DEPLOY" -eq 1 ]]; then
+  if [[ -z "$PORTABLE" ]]; then
+    echo "ERROR: --deploy requires --portable <DIR> or REIMS_PORTABLE_DIR=<DIR>" >&2
+    exit 2
+  fi
+  PORTABLE_WIN="$(cygpath -w "$PORTABLE")"
+  QEMU_WIN="$PORTABLE_WIN\\qemu\\bin\\qemu-system-x86_64.exe"
+  echo "=== [5/5] Incremental hot-swap deploy into $PORTABLE ==="
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    if ! REIMS_CHECK_QEMU="$QEMU_WIN" powershell.exe -NoProfile -Command \
+      "if (Get-Process -Name qemu-system-x86_64 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -eq \$env:REIMS_CHECK_QEMU }) { exit 1 }"; then
+      echo "ERROR: Live QEMU from $PORTABLE is still running! Stop your VM before --deploy." >&2
+      exit 1
+    fi
+    mkdir -p "$PORTABLE/bin" "$PORTABLE/qemu/bin"
+    copy_if_diff() {
+      local src="$1" dst="$2"
+      if ! cmp -s "$src" "$dst" 2>/dev/null; then
+        cp -f "$src" "$dst"
+        echo "  deployed: $(basename "$dst") ($(stat -c%s "$dst") B)"
+      else
+        echo "  unchanged: $(basename "$dst")"
+      fi
+    }
+    copy_if_diff "$BUILD/qemu-system-x86_64.exe" "$PORTABLE/qemu/bin/qemu-system-x86_64.exe"
+    copy_if_diff "$DIST_HELPER"                  "$PORTABLE/qemu/bin/reims-vgpu-compile.exe"
+    copy_if_diff "$CTL_OUT"                      "$PORTABLE/bin/reims-ctl.exe"
+    if [[ -x "$BT_OUT" ]]; then
+      if ! cmp -s "$BT_OUT" "$PORTABLE/bin/reims-win-bt-bridge.exe" 2>/dev/null; then
+        if powershell.exe -NoProfile -Command \
+          "if (Get-Process -Name reims-win-bt-bridge -ErrorAction SilentlyContinue) { exit 1 }"; then
+          copy_if_diff "$BT_OUT" "$PORTABLE/bin/reims-win-bt-bridge.exe"
+        else
+          echo "ERROR: reims-win-bt-bridge.exe is still running! Stop it (reims-win-bt-bridge.exe --stop) before --deploy." >&2
+          exit 1
+        fi
+      else
+        echo "  unchanged: reims-win-bt-bridge.exe"
+      fi
+    fi
+
+    echo "=== Verifying deployed QEMU standalone (empty PATH) ==="
+    PATH="" "$PORTABLE/qemu/bin/qemu-system-x86_64.exe" -device help > "$TARGET/devices_check.txt"
+    grep -F '"reims-graphics-pci"' "$TARGET/devices_check.txt"
+    grep -F '"reims-wlan"'         "$TARGET/devices_check.txt"
+    grep -F '"usb-reims-bt"'       "$TARGET/devices_check.txt"
+    grep -F '"usb-redir"'          "$TARGET/devices_check.txt"
+  else
+    echo "  [dry-run] would hot-swap changed EXEs into $PORTABLE and verify standalone -device help"
+  fi
+elif [[ -n "$PORTABLE" ]] && [[ -d "$PORTABLE/qemu/bin" ]]; then
+  echo "=== [5/5] Verify built qemu-system-x86_64.exe against $PORTABLE/qemu/bin DLLs ==="
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    MISSING_DLLS=0
+    while read -r dll; do
+      base="$(basename "$dll")"
+      if [[ ! -f "$PORTABLE/qemu/bin/$base" ]]; then
+        echo "  MISSING DLL in $PORTABLE/qemu/bin: $base (run with --full-stage or copy it!)" >&2
+        MISSING_DLLS=1
+      fi
+    done < <(ldd "$BUILD/qemu-system-x86_64.exe" | awk '$3 ~ "^/clang64/" { print $3 }' | sort -u)
+    test "$MISSING_DLLS" -eq 0
+    echo "  all CLANG64 DLL dependencies present in $PORTABLE/qemu/bin (re-run with --deploy after stopping VM)"
+  else
+    echo "  [dry-run] would verify DLL coverage in $PORTABLE/qemu/bin"
+  fi
+else
+  echo "=== [5/5] Build artifacts ready (pass --full-stage or --portable DIR --deploy to stage) ==="
+fi
+echo "    [5/5 elapsed: $((SECONDS - T5))s]"
+echo "=== INCREMENTAL BUILD COMPLETE in $((SECONDS - T_START))s ==="
