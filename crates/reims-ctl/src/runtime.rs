@@ -2054,7 +2054,7 @@ fn context_of(
         whpx_nested_virt_off: whpx_nested_virt_off(vm, host, &qemu),
         model_without_avx2: crate::host::host_model_without_avx2(),
         avx512_xstate: avx512_xstate(vm, host, &qemu),
-        cpu_extra_features: cpu_extra_features(vm),
+        cpu_extra_features: cpu_extra_features(vm, host, &qemu),
         smbios_memory_type: smbios_memory_type(vm, &qemu),
         smbios_error_correction,
         smbios_memory_slots,
@@ -2153,14 +2153,21 @@ fn avx512_xstate_with(vm: &Vm, host: Host, qemu: &Path, kexts_held: impl FnOnce(
         )
 }
 
-/// The host's cryptographic CPU features ([`crate::host::host_crypto_features`]) for an x86-64 VM,
-/// none for an arm64 one; `qemu::q35` passes them only to a VM on the default model.
-fn cpu_extra_features(vm: &Vm) -> Vec<&'static str> {
-    if vm.config.profile == Profile::Q35X86_64 {
-        crate::host::host_crypto_features()
-    } else {
-        Vec::new()
+/// Host CPU features supported by this accelerator. `qemu::q35` restricts them to the
+/// default model and applies the VM's own overrides last.
+fn cpu_extra_features(vm: &Vm, host: Host, qemu: &Path) -> Vec<&'static str> {
+    if vm.config.profile != Profile::Q35X86_64 {
+        return Vec::new();
     }
+    let mut features = crate::host::host_crypto_features();
+    if vm.config.profile.accel(host) == "whpx" {
+        features.extend(
+            crate::host::host_whpx_features()
+                .into_iter()
+                .filter(|name| crate::install::cpu_has_property(qemu, name) == Some(true)),
+        );
+    }
+    features
 }
 
 /// Whether an x86-64 VM's memory devices get SMBIOS's Memory Type: where `qemu` takes the option

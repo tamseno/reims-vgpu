@@ -225,8 +225,7 @@ pub struct Ctx {
     /// Whether the guest's CPU lists the AVX-512 state components in CPUID leaf 0xD, QEMU's
     /// `x-avx512-xstate` ([`avx512_xstate`]).
     pub avx512_xstate: bool,
-    /// Host cryptographic CPU features absent from [`crate::vm::default_cpu_model`]
-    /// ([`crate::host::host_crypto_features`]), emitted as `<feature>=on` when the VM stays on
+    /// Host CPU extensions from `runtime::cpu_extra_features`, emitted as `<feature>=on` on
     /// the default model so a VM's `cpu_flags` can turn any of them off.
     pub cpu_extra_features: Vec<&'static str>,
     /// Whether QEMU takes `-smbios type=17`'s `memory_type`

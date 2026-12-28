@@ -280,6 +280,22 @@ pub fn host_crypto_features() -> Vec<&'static str> {
     crypto_features(&cpuid_has)
 }
 
+/// Extra features with no additional XSAVE state. The host must offer each one, the
+/// executable must know its name, and WHPX still masks it to the partition's CPUID.
+/// RDPID also needs the TSC_AUX state that RDTSCP uses. The model already requests
+/// ARAT, whose availability depends on the virtual APIC, not the host's physical timer.
+fn whpx_features(has: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    ["fsrm", "clflushopt", "clwb", "rdpid", "pdpe1gb"]
+        .into_iter()
+        .filter(|&feature| has(feature) && (feature != "rdpid" || has("rdtscp")))
+        .collect()
+}
+
+/// Candidates for the default CPU on WHPX, filtered further by the program starting it.
+pub fn host_whpx_features() -> Vec<&'static str> {
+    whpx_features(&cpuid_has)
+}
+
 /// Whether this host gives VMs its CPU's AES instructions (AES-NI), by the CPU flags its OS
 /// reports: on Linux the `aes` flag of /proc/cpuinfo, from which KVM gives a guest its CPUID
 /// ([`aes_in_cpuinfo`]); on Windows CPUID's own (leaf 1, ECX bit 25). None where the flags can't
@@ -334,6 +350,10 @@ fn cpuid_has(feature: &str) -> bool {
         "rdseed" => (7, 0, 1, 18),
         "adx" => (7, 0, 1, 19),
         "smap" => (7, 0, 1, 20),
+        "clflushopt" => (7, 0, 1, 23),
+        "clwb" => (7, 0, 1, 24),
+        "rdpid" => (7, 0, 2, 22),
+        "fsrm" => (7, 0, 3, 4),
         "sha-ni" => (7, 0, 1, 29),
         "vaes" => (7, 0, 2, 9),
         "vpclmulqdq" => (7, 0, 2, 10),
@@ -344,6 +364,7 @@ fn cpuid_has(feature: &str) -> bool {
         "xgetbv1" => (0xd, 1, 0, 2),
         "abm" => (0x8000_0001, 0, 2, 5),
         "3dnowprefetch" => (0x8000_0001, 0, 2, 8),
+        "pdpe1gb" => (0x8000_0001, 0, 3, 26),
         "rdtscp" => (0x8000_0001, 0, 3, 27),
         _ => return false,
     };
@@ -948,6 +969,20 @@ pub(crate) mod tests {
         assert_eq!(drop(&nehalem), "+avx,+aes,+xsave,+xsaveopt");
         let haswell = [&ivy_ep[..], &["avx2", "fma", "bmi1", "bmi2", "movbe"]].concat();
         assert_eq!(model_without_avx2(&|f| haswell.contains(&f)), None);
+    }
+
+    #[test]
+    fn whpx_features_require_host_support_and_tsc_aux() {
+        let pick = |have: &[&str]| whpx_features(&|f| have.contains(&f));
+        assert!(pick(&[]).is_empty());
+        assert!(pick(&["rdpid", "spec-ctrl", "arat", "rdcl-no"]).is_empty());
+        assert_eq!(pick(&["rdpid", "rdtscp"]), ["rdpid"]);
+        assert_eq!(pick(&["clwb", "fsrm"]), ["fsrm", "clwb"]);
+        assert_eq!(pick(&["pdpe1gb", "clflushopt"]), ["clflushopt", "pdpe1gb"]);
+        assert_eq!(
+            whpx_features(&|_| true),
+            ["fsrm", "clflushopt", "clwb", "rdpid", "pdpe1gb"]
+        );
     }
 
     #[test]
