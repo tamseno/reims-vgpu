@@ -227,6 +227,8 @@ pub(crate) struct Input {
     /// Host-side high-refresh sub-pixel smooth scroll state on Windows.
     #[cfg(target_os = "windows")]
     smooth_scroll: super::smooth_scroll::SmoothScroll,
+    #[cfg(target_os = "windows")]
+    wheel_target: super::smooth_scroll::WheelTarget,
     /// A close's question is open over the window: nothing reaches the guest (the module doc).
     question: bool,
     /// The ways a program made a key the window got since it gained the keyboard
@@ -415,20 +417,30 @@ impl Input {
 
     /// Sends one smooth-scroll gesture step (`Began`/`Changed`/`Ended`/`Cancelled`) to the guest.
     #[cfg(target_os = "windows")]
-    fn emit_smooth_scroll(&self, emit: super::smooth_scroll::SmoothEmit) -> bool {
+    fn emit_smooth_scroll(&mut self, emit: super::smooth_scroll::SmoothEmit) -> bool {
         let Some(motion) = &self.guest.motion else {
             return false;
         };
         if emit.end_prior_coast {
             motion.end_glide();
         }
-        motion.scrolled(GuestScroll {
+        let mut step = GuestScroll {
             delta: emit.delta,
             precise: true,
             phase: emit.phase,
             coast: emit.coast,
             ..GuestScroll::default()
-        })
+        };
+        if self.wheel_target.split(&emit)
+            && motion.scrolled(GuestScroll {
+                precise: true,
+                phase: ScrollPhase::Ended,
+                ..GuestScroll::default()
+            })
+        {
+            step.phase = ScrollPhase::Began;
+        }
+        motion.scrolled(step)
     }
 
     /// Cancels any active host-side smooth-scroll gesture on Windows, closing an open gesture
@@ -533,6 +545,10 @@ impl Input {
             // so push() and tick() share one monotonic QPC nanosecond clock.
             // SAFETY: SDL's monotonic clock.
             let now_ns = unsafe { sdl3_sys::everything::SDL_GetTicksNS() };
+            if let Some(mode) = at.mode() {
+                self.wheel_target
+                    .notch(self.smooth_scroll.is_active(), at.cursor, mode);
+            }
             let emitted = match self.smooth_scroll.push(
                 (sign * lines.0, -sign * lines.1),
                 now_ns,
@@ -1406,6 +1422,45 @@ mod tests {
         let mouse = Arc::new(Mouse::scrolling());
         let motion = Arc::clone(&mouse) as Arc<dyn PointerMotion>;
         (mouse, Input::with_links(None, Some(motion)))
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_wheel_move_retargets_at_the_next_notch_without_losing_a_step() {
+        use super::super::smooth_scroll::SmoothEmit;
+
+        let (mouse, mut input) = scrolling();
+        let mode = (3840, 2160);
+        let step = |phase, delta| SmoothEmit {
+            phase,
+            delta,
+            coast: false,
+            end_prior_coast: phase == ScrollPhase::Began,
+        };
+        let sent = |phase, delta| GuestScroll {
+            phase,
+            ..fine(delta)
+        };
+        input.wheel_target.notch(false, Some((1024, 512)), mode);
+        assert!(input.emit_smooth_scroll(step(ScrollPhase::Began, (256, 0))));
+        input.wheel_target.notch(true, Some((1203, 512)), mode);
+        assert!(input.emit_smooth_scroll(step(ScrollPhase::Changed, (512, 0))));
+        input.wheel_target.notch(true, Some((1204, 512)), mode);
+        assert!(input.emit_smooth_scroll(step(ScrollPhase::Changed, (768, -256))));
+        assert!(input.emit_smooth_scroll(step(ScrollPhase::Changed, (512, -256))));
+        assert!(input.emit_smooth_scroll(step(ScrollPhase::Ended, (256, 0))));
+        assert_eq!(
+            mouse.take_scrolled(),
+            [
+                sent(ScrollPhase::Began, (256, 0)),
+                sent(ScrollPhase::Changed, (512, 0)),
+                sent(ScrollPhase::Ended, (0, 0)),
+                sent(ScrollPhase::Began, (768, -256)),
+                sent(ScrollPhase::Changed, (512, -256)),
+                sent(ScrollPhase::Ended, (256, 0)),
+            ]
+        );
+        assert_eq!(mouse.ended.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// A touchpad's fingers' scroll of `lines` up at `at_ms`.

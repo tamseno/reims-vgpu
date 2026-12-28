@@ -852,6 +852,13 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   `manual` (`make -C guest test` runs the glide's own test,
   `guest/kext/tests/scroll_glide_test.cpp`; an x86-64 guest on a Linux host:
   a scroll and a sideways one in Finder and Safari)
+- With smooth scrolling on Windows, turning a discrete wheel again after
+  moving across the screen lets the guest pick the view under the pointer.
+  A move of one twelfth of the shorter display dimension, at least 32 guest
+  pixels, qualifies. The next moving step begins the new gesture at the
+  existing speed. Small movements and an unaccompanied glide do not split it.
+  `test: native::sdl_thread::input::a_wheel_move_retargets_at_the_next_notch_without_losing_a_step`,
+  `test: native::sdl_thread::smooth_scroll::a_new_wheel_target_splits_once_and_preserves_the_next_step`
 - A notch turned with a modifier key held (Shift, Control, Option or Command)
   stays whole, one of the guest's wheel events a notch, for the apps that
   give it a meaning of its own, such as a zoom. A captured pointer's wheel is

@@ -7,7 +7,7 @@
 //! 160 Hz) and trails down to `60 pt/s` (sub-1pt `0,0,1` 53 Hz judder on high-Hz panels).
 //!
 //! Instead, this module drives discrete mouse wheel notches (with no modifier keys held and not in
-//! a locked-mouse game) through a single unbroken, DWM-phase-locked gesture lifecycle on one
+//! a locked-mouse game) through a DWM-phase-locked stream of gestures on one
 //! monotonic clock (`SDL_GetTicksNS()`):
 //! - **First notch** (`ScrollPhase::Began`): emitted immediately for zero first-notch latency.
 //! - **Continuous glide & deceleration** (`ScrollPhase::Changed`): paced strictly on an absolute
@@ -17,6 +17,8 @@
 //!   at native refresh rate and settles to exact zero in finite time without gesture-restart
 //!   thrashing, velocity jumps, or sub-1pt tail stutter. Every `Changed` step is quantized to
 //!   whole guest points (1/256 fixed multiples of 256) so zero-point Ring 0 traffic is never sent.
+//! - **New target**: a further notch after a large cursor move ends the old gesture and starts
+//!   another with the next step. Only the phase changes. The integrator and pacer keep running.
 //! - **Clean stop** (`ScrollPhase::Ended`, `coast: false`): closes the gesture cleanly once
 //!   settled (or `ScrollPhase::Cancelled` on key/button/focus cancel) and disarms the pacer (0%
 //!   idle CPU, 0 Ring 0 IRQs/sec).
@@ -284,6 +286,45 @@ impl Axis {
         self.last_notch_ns = 0;
         self.burst = 0;
         self.last_sign = 0;
+    }
+}
+
+/// AppKit latches a phased gesture to the view under the cursor at Began.
+/// A stream of wheel detents can outlive a move to another pane. Track the
+/// guest cursor at real detents only, so moving during a glide cannot start
+/// a gesture. The integrator and the display clock continue unchanged.
+#[derive(Debug, Default)]
+pub(crate) struct WheelTarget {
+    origin: Option<(u16, u16)>,
+    pending: bool,
+}
+
+impl WheelTarget {
+    pub(crate) fn notch(&mut self, active: bool, cursor: Option<(u16, u16)>, mode: (u16, u16)) {
+        if !active {
+            self.origin = cursor;
+            self.pending = false;
+            return;
+        }
+        let Some(now) = cursor else { return };
+        let start = *self.origin.get_or_insert(now);
+        // A small wobble during a flick must not interrupt scrolling. Scale
+        // with the guest's short edge to allow the same motion on HiDPI.
+        let distance = (mode.0.min(mode.1) / 12).max(32);
+        if start.0.abs_diff(now.0).max(start.1.abs_diff(now.1)) >= distance {
+            self.origin = Some(now);
+            self.pending = true;
+        }
+    }
+
+    /// Split only at a non-empty moving step. A cancellation or the final
+    /// step closes the original gesture and must not open a new one.
+    pub(crate) fn split(&mut self, step: &SmoothEmit) -> bool {
+        if step.phase != ScrollPhase::Changed {
+            self.pending = false;
+            return false;
+        }
+        step.delta != (0, 0) && std::mem::take(&mut self.pending)
     }
 }
 
@@ -670,6 +711,31 @@ pub(crate) fn disarm_pacer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_wheel_target_splits_once_and_preserves_the_next_step() {
+        let mut target = WheelTarget::default();
+        let mode = (3840, 2160);
+        let mut scroll = SmoothScroll::default();
+        let period = 6_250_000;
+        let now = 1_000_000_000;
+        target.notch(false, Some((800, 600)), mode);
+        let first = scroll.push_with_period((1.0, 0.0), now, period).unwrap();
+        assert!(!target.split(&first));
+        target.notch(true, Some((830, 625)), mode);
+        target.notch(true, None, mode);
+        assert!(!target.split(&scroll.tick(now + period).unwrap()));
+        target.notch(true, Some((2050, 690)), mode);
+        let step = scroll.tick(now + 2 * period).unwrap();
+        assert!(target.split(&step));
+        assert!(!target.split(&step));
+        target.notch(true, Some((2050, 480)), mode);
+        assert!(!target.split(&scroll.cancel().unwrap()));
+        assert!(!target.split(&step));
+        target.notch(false, None, mode);
+        target.notch(true, Some((800, 500)), mode);
+        assert!(!target.split(&step));
+    }
 
     #[test]
     fn smooth_scroll_glides_at_native_hz_and_settles_cleanly_without_coast_jump() {
