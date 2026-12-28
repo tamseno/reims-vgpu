@@ -1090,6 +1090,7 @@ RGFX_RESOURCE_SPI
 }
 
 RGFX_ANSWERS(BOOL, rgfxOverPagesItself, _pagesRegion != nullptr && _overPagesItself)
+RGFX_ANSWERS(BOOL, rgfxAsksOfTextures, rgfxCpuStorage(_options) && ![self rgfxOverPagesItself])
 
 - (uint64_t)rgfxRangeObjId
 {
