@@ -2417,6 +2417,9 @@ pub(crate) struct Display {
     /// It is plugged in: always, but on a device with a connected state ([`Shared::connect`]),
     /// where the host plugs it in and out ([`Device::set_connected`]).
     pub(crate) connected: AtomicBool,
+    /// `VBLANK` is enabled (`DisplayState::vblank`), mirrored atomically so `PresentAnswer` can
+    /// read it with no lock when deciding whether immediate-on-show answering is allowed.
+    pub(crate) vblank_on: Arc<AtomicBool>,
     /// Its presents whose answers the host still holds ([`OwedPresent`]): the host gives them at
     /// its refreshes, so its refresh thread refreshes it unplugged while any is owed.
     owed: Arc<AtomicU32>,
@@ -2664,6 +2667,7 @@ impl Device {
                 state: Mutex::new(DisplayState::default()),
                 lowered_mhz: AtomicU32::new(0),
                 connected: AtomicBool::new(mask & (1 << i) != 0),
+                vblank_on: Arc::new(AtomicBool::new(false)),
                 owed: Arc::default(),
                 woken: Condvar::new(),
                 nudges: AtomicU64::new(0),
@@ -3319,6 +3323,8 @@ pub struct CompleteAnswer {
     asked: Asked,
     /// A `PRESENT_SURFACE`'s: counted in its display's presents owed while it lives.
     _owed: Option<OwedPresent>,
+    /// A `PRESENT_SURFACE`'s display's `VBLANK` enable flag (`Display::vblank_on`).
+    display_vblank: Option<Arc<AtomicBool>>,
     /// Counted among the answers owed while it lives.
     _counted: OwedAnswer,
 }
@@ -3501,8 +3507,17 @@ impl CompleteAnswer {
             later: false,
             asked: Asked::now(RGFX_CMD_PRESENT_SURFACE),
             _owed: None,
+            display_vblank: None,
             _counted: OwedAnswer::of(&Arc::default()),
         }
+    }
+
+    /// Whether the display of this `PRESENT_SURFACE` currently has `SET_VBLANK` enabled.
+    /// Returns `false` for non-present answers or when `VBLANK` is disabled.
+    pub fn display_vblank_enabled(&self) -> bool {
+        self.display_vblank
+            .as_ref()
+            .is_some_and(|v| v.load(Ordering::Acquire))
     }
 
     /// Posts the `COMPLETE` with `status` onto the control completion ring, waiting for nothing,
@@ -4186,6 +4201,7 @@ impl Shared {
             {
                 let mut st = display.state.lock();
                 display.connected.store(ds.connected, Ordering::Release);
+                display.vblank_on.store(ds.vblank, Ordering::Release);
                 st.scanout = ds.scanout;
                 st.vblank = ds.vblank;
                 st.asleep = ds.asleep;
@@ -4339,8 +4355,11 @@ impl Shared {
         self.control_full_since.store(0, Ordering::Relaxed);
         // Each display's scanout stays (the module doc): its screen is told nothing of it. Its
         // panel is on.
-        let woken: Vec<bool> = (states.iter_mut())
-            .map(|state| {
+        let woken: Vec<bool> = (states.iter_mut().enumerate())
+            .map(|(i, state)| {
+                if let Some(display) = self.displays.get(i) {
+                    display.vblank_on.store(false, Ordering::Release);
+                }
                 let woken = state.asleep;
                 **state = DisplayState {
                     scanout: state.scanout,
@@ -6675,6 +6694,7 @@ impl Shared {
             later: false,
             asked: Asked::now(kind),
             _owed: None,
+            display_vblank: None,
             _counted: OwedAnswer::of(&self.answers_owed),
         }
     }
@@ -6689,6 +6709,7 @@ impl Shared {
         if let Some(shown) = self.displays.get(display as usize) {
             shown.owed.fetch_add(1, Ordering::AcqRel);
             answer._owed = Some(OwedPresent(Arc::clone(&shown.owed)));
+            answer.display_vblank = Some(Arc::clone(&shown.vblank_on));
             shown.presented();
         }
         answer
@@ -7486,32 +7507,53 @@ impl Shared {
     /// [`Self::refresh_thread`]'s refreshes of display `display` (`shown`), until the device
     /// ends.
     fn refresh_loop(&self, display: u32, shown: &Display) {
+        /// While the guest's display panel is off (`SET_DISPLAY_POWER(0)`), throttle any
+        /// remaining `VBLANK`-driven ticks to 1 Hz on an interruptible condvar wait so overnight
+        /// panel-off idle burns ~0% CPU while waking in <50 us on `SET_DISPLAY_POWER(1)`.
+        const ASLEEP_REFRESH_PERIOD_NS: u64 = 1_000_000_000;
+        /// Keep an awake, active display's refresh grid ticking for this many periods after a
+        /// `VBLANK` or present so per-frame `SET_VBLANK(0)`/`SET_VBLANK(1)` toggles never park
+        /// into `wait_idle()` and skip a refresh tick (~37.5 ms at 160 Hz, 0% CPU when idle).
+        const VBLANK_KEEP_WARM_TICKS: u8 = 6;
+
         let mut grid = RefreshGrid::new(now_ns());
         // The period read before a wait with no timer, which the ticks passed in it and the first
         // refresh after it keep, as a refresh the thread sleeps to keeps the period read before
         // its sleep: a rate set meanwhile applies from the refresh after.
         let mut held = None;
+        let mut warm_ticks: u8 = 0;
+        let hysteresis_on = !cfg!(test) && !vblank_hysteresis_disabled();
         #[cfg(windows)]
         let mut dwm_sync: Option<(u64, u64)> = None;
         #[cfg(windows)]
         let mut dwm_refreshes: u64 = 0;
+        #[cfg(windows)]
+        let mut dwm_phase = DwmPhase::default();
+        #[cfg(windows)]
+        let phase_guard_on = !phase_guard_disabled();
         #[cfg(windows)]
         let mut dwm_snapped = false;
         while !self.ending() {
             if self.wait_unplugged(display, shown) {
                 grid = RefreshGrid::new(now_ns());
                 held = None;
+                warm_ticks = 0;
                 #[cfg(windows)]
                 {
                     dwm_sync = None;
                     dwm_refreshes = 0;
+                    dwm_phase.reset();
                     dwm_snapped = false;
                 }
                 continue;
             }
+            let asleep = shown.state.lock().asleep;
+            if asleep {
+                warm_ticks = 0;
+            }
             let mode_period = held.take().unwrap_or_else(|| self.refresh_period_ns(shown));
             #[cfg(windows)]
-            let period = if display == 0 {
+            let period = if display == 0 && !asleep {
                 // Re-query DWM composition timing at startup, after unplug, and once per ~160
                 // refreshes (~1 s at 160 Hz) to track the exact host panel cadence without beat
                 // drift; only apply when DWM's period is within +/-1% of the display mode's period
@@ -7523,7 +7565,29 @@ impl Shared {
                     Some((dwm_period, dwm_vblank))
                         if dwm_period.abs_diff(mode_period).saturating_mul(100) <= mode_period =>
                     {
-                        if !dwm_snapped {
+                        if phase_guard_on {
+                            let err_ns = dwm_phase.align(
+                                &mut grid,
+                                mode_period,
+                                dwm_period,
+                                dwm_vblank,
+                                now_ns(),
+                            );
+                            if !dwm_snapped {
+                                dwm_snapped = true;
+                                static DWM_LOGGED: AtomicBool = AtomicBool::new(false);
+                                if !DWM_LOGGED.swap(true, Ordering::Relaxed) {
+                                    log::info!(
+                                        "display 0 refresh aligned to Windows DWM vblank with \
+                                         PLL phase guard (period {:.4} ms vs mode {:.4} ms, \
+                                         initial phase shift {} us)",
+                                        dwm_period as f64 / 1e6,
+                                        mode_period as f64 / 1e6,
+                                        err_ns / 1_000
+                                    );
+                                }
+                            }
+                        } else if !dwm_snapped {
                             let err_ns = grid.align_phase(dwm_period, dwm_vblank, u64::MAX);
                             dwm_snapped = true;
                             static DWM_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -7537,14 +7601,13 @@ impl Shared {
                                 );
                             }
                         } else if dwm_refreshes.is_multiple_of(160) {
-                            // Gently steer phase by at most 50 us per ~1 s check so guest
-                            // VBLANK timestamps stay strictly monotonic and smooth.
                             let max_step = 50_000u64.min(dwm_period / 16);
                             let _ = grid.align_phase(dwm_period, dwm_vblank, max_step);
                         }
                         dwm_period
                     }
                     _ => {
+                        dwm_phase.reset();
                         dwm_snapped = false;
                         mode_period
                     }
@@ -7554,27 +7617,95 @@ impl Shared {
             };
             #[cfg(not(windows))]
             let period = mode_period;
-            if self.wait_idle(display, shown) {
+            let keep_warm = hysteresis_on
+                && !asleep
+                && warm_ticks > 0
+                && shown.connected.load(Ordering::Acquire);
+            if keep_warm {
+                warm_ticks = warm_ticks.saturating_sub(1);
+            } else if self.wait_idle(display, shown) {
                 grid.pass(period, now_ns());
                 held = Some(mode_period);
                 #[cfg(windows)]
-                {
+                if !phase_guard_on {
                     dwm_sync = None;
                     dwm_refreshes = 0;
                     dwm_snapped = false;
                 }
                 continue;
             }
+            if asleep && !cfg!(test) {
+                let now = now_ns();
+                let asleep_period = period.max(ASLEEP_REFRESH_PERIOD_NS);
+                let (tick, ticks) = grid.advance(asleep_period, now);
+                if !self.sleep_asleep(shown, now, tick) {
+                    // Woke early because panel turned back on (or device ending): re-anchor to
+                    // the active refresh rate immediately with zero extra sleep.
+                    if self.ending() {
+                        break;
+                    }
+                    grid = RefreshGrid::new(now_ns());
+                    held = None;
+                    #[cfg(windows)]
+                    {
+                        dwm_sync = None;
+                        dwm_refreshes = 0;
+                        dwm_phase.reset();
+                        dwm_snapped = false;
+                    }
+                    continue;
+                }
+                self.refresh_ticks(display, tick, ticks, asleep_period);
+                continue;
+            }
+            let active_before = hysteresis_on && self.display_active_now(display, shown);
             let now = now_ns();
             let wait = |tick| self.sleep_to_tick(shown, now, tick);
             if !self.refresh_on_grid(display, &mut grid, period, now, wait) {
                 break;
+            }
+            if active_before || (hysteresis_on && self.display_active_now(display, shown)) {
+                warm_ticks = VBLANK_KEEP_WARM_TICKS;
             }
             #[cfg(windows)]
             {
                 dwm_refreshes = dwm_refreshes.wrapping_add(1);
             }
         }
+    }
+
+    /// Whether display `id` (`shown`) currently has active `VBLANK`, a recent present, or an owed
+    /// present answer that warrants keeping the refresh grid warm across per-frame `SET_VBLANK(0)`
+    /// toggles.
+    fn display_active_now(&self, id: u32, shown: &Display) -> bool {
+        if shown.owed.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let seen = id < self.displays_seen();
+        let state = shown.state.lock();
+        !state.asleep && ((state.vblank && seen) || state.presented)
+    }
+
+    /// Interruptible sleep while `shown` is asleep (`SET_DISPLAY_POWER(0)`): returns `true` when
+    /// `tick` was reached while still asleep and running, or `false` if the panel woke early or
+    /// the device is ending.
+    fn sleep_asleep(&self, shown: &Display, now: u64, tick: u64) -> bool {
+        let mut cur = now;
+        while cur < tick {
+            let mut state = shown.state.lock();
+            if self.ending() || !state.asleep {
+                return false;
+            }
+            let wait = Duration::from_nanos(tick.saturating_sub(cur)).min(REFRESH_SLEEP_PART);
+            let _ = shown.woken.wait_for(&mut state, wait);
+            shown.woke();
+            if self.ending() || !state.asleep {
+                return false;
+            }
+            drop(state);
+            cur = now_ns();
+        }
+        !self.ending() && shown.state.lock().asleep
     }
 
     /// One step of display `display`'s refresh thread on its grid (`grid`), asked at `now` on the
@@ -8012,6 +8143,122 @@ impl RefreshGrid {
             self.last = self.last.saturating_add(step);
             -i64::try_from(early).unwrap_or(i64::MAX)
         }
+    }
+}
+
+/// Kill-switch for the VBLANK keep-warm hysteresis (`REIMS_VGPU_DISABLE_VBLANK_HYSTERESIS=1`).
+fn vblank_hysteresis_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var_os("REIMS_VGPU_DISABLE_VBLANK_HYSTERESIS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Kill-switch for the default-on Windows DWM PLL phase guard
+/// (`REIMS_VGPU_DISABLE_PHASE_GUARD=1`).
+#[cfg(windows)]
+fn phase_guard_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var_os("REIMS_VGPU_DISABLE_PHASE_GUARD").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Smooth PLL phase filter for Windows DWM vblank anchoring during active refresh runs.
+///
+/// Prevents per-frame `wait_idle()` wakes from hard-snapping `RefreshGrid::last` by up to
+/// `+/- period / 2` on VRR/MPO displays while gently slewing coherent phase drift (`<= 50 us`
+/// and `<= period / 512` per check). Hard re-snaps occur only on startup, unplug/replug, mode
+/// changes, wake from panel sleep, or substantial idle (`grid.passed >= 4`).
+#[cfg(windows)]
+#[derive(Default)]
+struct DwmPhase {
+    mode: Option<u64>,
+}
+
+#[cfg(windows)]
+impl DwmPhase {
+    fn reset(&mut self) {
+        self.mode = None;
+    }
+
+    fn align(
+        &mut self,
+        grid: &mut RefreshGrid,
+        mode: u64,
+        period: u64,
+        anchor: u64,
+        now: u64,
+    ) -> i64 {
+        if self.mode.replace(mode) != Some(mode) || grid.passed >= 4 {
+            return grid.align_phase(period, anchor, u64::MAX);
+        }
+        let mut probe = RefreshGrid::new(grid.last);
+        let error = probe.align_phase(period, anchor, u64::MAX);
+        let magnitude = error.unsigned_abs();
+        let next = grid.last.saturating_add(period);
+        // Reject large erratic single-sample offsets and never perturb an imminent deadline.
+        if magnitude > period / 16 || next.saturating_sub(now) <= period / 16 {
+            return error;
+        }
+        let step = (magnitude / 8).min(50_000).min(period / 512);
+        if step != 0 {
+            grid.align_phase(period, anchor, step);
+        }
+        error
+    }
+}
+
+#[cfg(all(test, windows))]
+mod dwm_phase_tests {
+    use super::{DwmPhase, RefreshGrid};
+
+    const P: u64 = 6_250_000;
+
+    #[test]
+    fn irregular_dwm_samples_cannot_resnap_active_grid() {
+        let mut grid = RefreshGrid::new(20 * P);
+        let mut phase = DwmPhase::default();
+        phase.align(&mut grid, P, P, 0, 20 * P);
+        let mut prior = grid.last;
+        for offset in [
+            2_200_000,
+            3_110_000,
+            4_100_000,
+            0,
+            64_000,
+            P - 52_000,
+            1,
+            P - 1,
+        ] {
+            let now = prior + P / 2;
+            grid.pass(P, now);
+            phase.align(&mut grid, P, P, offset, now);
+            let (tick, count) = grid.advance(P, now);
+            assert_eq!(count, 1);
+            assert!(tick > now);
+            assert!(tick.abs_diff(prior + P) <= P / 512);
+            prior = tick;
+        }
+    }
+
+    #[test]
+    fn substantial_idle_or_mode_change_allows_resnap() {
+        let mut grid = RefreshGrid::new(10 * P);
+        let mut phase = DwmPhase::default();
+        phase.align(&mut grid, P, P, 0, 10 * P);
+        // 2 idle ticks (< 4): large offset ignored.
+        let now = 12 * P + P / 2;
+        grid.pass(P, now);
+        phase.align(&mut grid, P, P, P / 3, now);
+        assert_eq!(grid.advance(P, now), (13 * P, 3));
+        // 4 idle ticks (>= 4): fresh re-snap allowed.
+        let now = 17 * P + P / 2;
+        grid.pass(P, now);
+        phase.align(&mut grid, P, P, P / 4, now);
+        assert_eq!(grid.advance(P, now), (18 * P + P / 4, 5));
     }
 }
 

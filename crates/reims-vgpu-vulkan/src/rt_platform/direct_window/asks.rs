@@ -57,7 +57,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, PCWSTR, w};
 
-use super::{DirectWindow, Route, TARGET, change_route, route, set_route};
+use super::{
+    DirectMode, DirectWindow, DisplayPath, Route, TARGET, change_route, display_path, route,
+    set_route,
+};
 use crate::core::platform::Handle as _;
 use crate::core::platform::command::CommandBuffer as _;
 use crate::core::platform::command::CommandQueue as _;
@@ -117,8 +120,48 @@ enum Unanswered {
 }
 
 /// Asks the driver, on a thread of its own, the first time a process calls it (the module doc);
-/// the answer is [`route`]'s.
+/// the answer is [`route`]'s. Explicit `REIMS_VGPU_DISPLAY_PATH` / `REIMS_VGPU_DESKTOP_COPY=1`
+/// settings resolve immediately without opening probe windows.
 pub fn ask(device: &RtObj<RtDevice>) {
+    match display_path() {
+        DisplayPath::Dcomp => {
+            if change_route(Route::Unasked, Route::Direct) {
+                log::info!(
+                    target: TARGET,
+                    "a window's frames go through zero-copy DirectComposition (REIMS_VGPU_DISPLAY_PATH=dcomp)"
+                );
+            }
+            return;
+        }
+        DisplayPath::DcompFlip => {
+            if change_route(Route::Unasked, Route::Direct) {
+                log::info!(
+                    target: TARGET,
+                    "a window's frames go through DirectComposition flip-model (REIMS_VGPU_DISPLAY_PATH=dcomp-flip)"
+                );
+            }
+            return;
+        }
+        DisplayPath::Copy => {
+            if change_route(Route::Unasked, Route::Direct) {
+                log::info!(
+                    target: TARGET,
+                    "a window's frames go through DXGI windowed copy (REIMS_VGPU_DISPLAY_PATH=copy)"
+                );
+            }
+            return;
+        }
+        DisplayPath::Vulkan => {
+            if change_route(Route::Unasked, Route::Vulkan) {
+                log::info!(
+                    target: TARGET,
+                    "a window's frames go through Vulkan's swapchain (REIMS_VGPU_DISPLAY_PATH=vulkan)"
+                );
+            }
+            return;
+        }
+        DisplayPath::Auto => {}
+    }
     if change_route(Route::Unasked, Route::Asking) {
         start(device);
     }
@@ -245,7 +288,9 @@ fn asked(device: &RtObj<RtDevice>, began: u64) -> Result<bool, Unanswered> {
     let picture = Picture::new().map_err(Unanswered::Unread)?;
     let ours = Aside::new().map_err(Unanswered::Unread)?;
     // SAFETY: the window outlives the value, declared after it, and nothing else is over it.
-    let mut direct = unsafe { DirectWindow::new(device, ours.0.0) }.map_err(Unanswered::Refused)?;
+    let mut direct =
+        unsafe { DirectWindow::new_with_mode(device, ours.0.0, DirectMode::DcompFlip) }
+            .map_err(Unanswered::Refused)?;
     let first = first_direct(device, &mut direct).map_err(Unanswered::Refused)?;
     drop(first);
     read(device, &picture, &ours, began).map_err(Unanswered::Unread)

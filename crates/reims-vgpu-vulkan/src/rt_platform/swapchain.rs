@@ -285,8 +285,11 @@ impl Waiting {
 
 /// One image of the swapchain.
 struct Image {
-    /// rt's drawable texture over it.
-    texture: RtObj<RtTexture>,
+    /// Raw swapchain image handle (`vkGetSwapchainImagesKHR`), retained so `texture` can be
+    /// lazily wrapped on first acquire when `DEFERRED_MEMORY_ALLOCATION_EXT` is enabled.
+    raw: vk::Image,
+    /// rt's drawable texture over it (`None` until first acquire under deferred allocation).
+    texture: Option<RtObj<RtTexture>>,
     /// The semaphore its frame's command buffer signals (`present_drawable`), and its present
     /// waits on.
     ready: vk::Semaphore,
@@ -299,6 +302,19 @@ struct Image {
     acquired: bool,
 }
 
+/// Swapchain image metadata retained to construct `vk::SwapchainCreateInfoKHR` when lazily
+/// wrapping a deferred-allocation swapchain image upon its first `vkAcquireNextImageKHR`.
+#[derive(Clone, Copy)]
+struct WrapInfo {
+    flags: vk::SwapchainCreateFlagsKHR,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    usage: vk::ImageUsageFlags,
+    pre_transform: vk::SurfaceTransformFlagsKHR,
+    composite_alpha: vk::CompositeAlphaFlagsKHR,
+    present_mode: vk::PresentModeKHR,
+}
+
 /// A swapchain and its images.
 struct Chain {
     /// The swapchain.
@@ -307,6 +323,8 @@ struct Chain {
     size: (u64, u64),
     /// Its images' size in pixels, within the surface's limits ([`extent_for`]).
     extent: (u64, u64),
+    /// Metadata for lazily wrapping deferred-allocation images on first acquire.
+    wrap: WrapInfo,
     /// Its images, by index.
     images: Vec<Image>,
 }
@@ -406,12 +424,13 @@ impl MailboxPace {
     }
 }
 
-/// Lightweight, zero-allocation present-pacing histogram owned by [`RtSwapchain`] on its render
-/// thread. Logs periodic 30-second summaries of active inter-present intervals (`p50/p95/p99/max`),
-/// `wait_turn` / `MailboxPace` waits, `vkAcquireNextImageKHR`, `wait_until_scheduled`,
-/// `with_present_queue` lock wait, and `vkQueuePresentKHR` latency (plus slow-call count).
+/// Lightweight, zero-allocation present-pacing histogram shared by [`RtSwapchain`] and
+/// [`super::direct_window`] on their presenting threads. Logs periodic 30-second summaries of
+/// active inter-present intervals (`p50/p95/p99/max`), effective active FPS, `wait_turn` /
+/// `MailboxPace` waits, `vkAcquireNextImageKHR`, `wait_until_scheduled` / draw completion waits,
+/// `with_present_queue` lock wait, and present call latency (plus slow-call count).
 #[derive(Debug)]
-struct PresentPacingStats {
+pub(super) struct PresentPacingStats {
     /// Start of the current 30-second reporting window, in monotonic nanoseconds.
     window_start_ns: u64,
     /// Monotonic timestamp of the previous successful present (`0` before the first).
@@ -420,6 +439,8 @@ struct PresentPacingStats {
     presents: u64,
     /// Active inter-present gaps counted (excluding idle pauses `> 100 ms`).
     active_gaps: u64,
+    /// Sum of active inter-present intervals in nanoseconds (for exact effective active FPS).
+    active_gap_sum_ns: u64,
     /// Histogram of active inter-present intervals in 0.5 ms buckets (`0..31.5 ms`, bucket 63 = `>= 31.5 ms`).
     gap_buckets: [u32; 64],
     /// Longest active inter-present interval observed in this window, in nanoseconds.
@@ -432,14 +453,16 @@ struct PresentPacingStats {
     turn_wait_max_ns: u64,
     /// Longest single `vkAcquireNextImageKHR` take in nanoseconds.
     acquire_max_ns: u64,
-    /// Longest single `wait_until_scheduled` wait in nanoseconds.
+    /// Longest single `wait_until_scheduled` or draw-completion wait in nanoseconds.
     sched_wait_max_ns: u64,
     /// Longest single wait to enter `with_present_queue` in nanoseconds.
     queue_lock_max_ns: u64,
-    /// Longest single `vkQueuePresentKHR` call in nanoseconds.
+    /// Longest single `vkQueuePresentKHR` or `IDXGISwapChain::Present` call in nanoseconds.
     present_call_max_ns: u64,
-    /// Count of `vkQueuePresentKHR` calls taking `>= 4 ms` in this window.
+    /// Count of present calls taking `>= 4 ms` in this window.
     present_call_slow: u64,
+    /// Count of stale ahead frames skipped to keep latency bounded (`DirectWindow`).
+    skipped_ahead: u64,
 }
 
 impl Default for PresentPacingStats {
@@ -449,6 +472,7 @@ impl Default for PresentPacingStats {
             last_present_ns: 0,
             presents: 0,
             active_gaps: 0,
+            active_gap_sum_ns: 0,
             gap_buckets: [0; 64],
             gap_max_ns: 0,
             turn_waits: 0,
@@ -459,6 +483,7 @@ impl Default for PresentPacingStats {
             queue_lock_max_ns: 0,
             present_call_max_ns: 0,
             present_call_slow: 0,
+            skipped_ahead: 0,
         }
     }
 }
@@ -468,15 +493,18 @@ impl PresentPacingStats {
     const REPORT_INTERVAL_NS: u64 = 30_000_000_000;
     /// Minimum presents in a window before emitting an `INFO` summary.
     const MIN_PRESENTS_TO_LOG: u64 = 60;
+    /// Minimum presents before emitting a final summary on drop.
+    #[cfg(windows)]
+    const MIN_PRESENTS_ON_DROP: u64 = 10;
     /// Upper bound for active inter-present intervals (100 ms); longer gaps are idle pauses.
     const MAX_ACTIVE_GAP_NS: u64 = 100_000_000;
     /// Bucket width in nanoseconds (0.5 ms).
     const BUCKET_NS: u64 = 500_000;
-    /// Threshold above which a single `vkQueuePresentKHR` call counts as slow (4 ms).
+    /// Threshold above which a single present call counts as slow (4 ms).
     const SLOW_PRESENT_CALL_NS: u64 = 4_000_000;
 
-    /// Records one `wait_turn` duration.
-    fn record_turn_wait(&mut self, waited_ns: u64) {
+    /// Records one `wait_turn` / `WaitForSingleObject(turn)` duration.
+    pub(super) fn record_turn_wait(&mut self, waited_ns: u64) {
         if waited_ns >= 50_000 {
             self.turn_waits = self.turn_waits.saturating_add(1);
             self.turn_wait_total_ns = self.turn_wait_total_ns.saturating_add(waited_ns);
@@ -485,21 +513,18 @@ impl PresentPacingStats {
     }
 
     /// Records one `vkAcquireNextImageKHR` take duration.
-    fn record_acquire(&mut self, elapsed_ns: u64) {
+    pub(super) fn record_acquire(&mut self, elapsed_ns: u64) {
         self.acquire_max_ns = self.acquire_max_ns.max(elapsed_ns);
     }
 
-    /// Records one completed present at monotonic timestamp `now_ns` with its pre-present waits
-    /// (`sched_ns`, `q_lock_ns`) and pure `vkQueuePresentKHR` call duration `call_ns`.
-    /// Periodically logs and resets every 30 s of active presenting.
-    fn record_present(
-        &mut self,
-        now_ns: u64,
-        sched_ns: u64,
-        q_lock_ns: u64,
-        call_ns: u64,
-        mode_name: &str,
-    ) {
+    /// Records a stale ahead frame skipped by `DirectWindow`'s `Line` latency guard.
+    #[cfg(windows)]
+    pub(super) fn record_skipped_ahead(&mut self) {
+        self.skipped_ahead = self.skipped_ahead.saturating_add(1);
+    }
+
+    /// Accumulates common per-present metrics and active inter-present gap histogram.
+    fn record_sample(&mut self, now_ns: u64, sched_ns: u64, q_lock_ns: u64, call_ns: u64) {
         if self.window_start_ns == 0 {
             self.window_start_ns = now_ns;
         }
@@ -514,6 +539,7 @@ impl PresentPacingStats {
             let gap = now_ns.saturating_sub(self.last_present_ns);
             if gap > 0 && gap <= Self::MAX_ACTIVE_GAP_NS {
                 self.active_gaps = self.active_gaps.saturating_add(1);
+                self.active_gap_sum_ns = self.active_gap_sum_ns.saturating_add(gap);
                 let idx = usize::try_from(gap / Self::BUCKET_NS)
                     .unwrap_or(self.gap_buckets.len() - 1)
                     .min(self.gap_buckets.len() - 1);
@@ -522,9 +548,57 @@ impl PresentPacingStats {
             }
         }
         self.last_present_ns = now_ns;
+    }
+
+    /// Records one completed Vulkan swapchain present at monotonic timestamp `now_ns`.
+    pub(super) fn record_present(
+        &mut self,
+        now_ns: u64,
+        sched_ns: u64,
+        q_lock_ns: u64,
+        call_ns: u64,
+        mode_name: &str,
+    ) {
+        self.record_sample(now_ns, sched_ns, q_lock_ns, call_ns);
         if now_ns.saturating_sub(self.window_start_ns) >= Self::REPORT_INTERVAL_NS {
             self.flush(now_ns, mode_name);
         }
+    }
+
+    /// Records one completed `DirectWindow` (D3D11/DXGI/DirectComposition) present at `now_ns`.
+    #[cfg(windows)]
+    pub(super) fn record_direct_present(
+        &mut self,
+        now_ns: u64,
+        draw_wait_ns: u64,
+        call_ns: u64,
+        mode_name: &str,
+        target: &str,
+    ) {
+        self.record_sample(now_ns, draw_wait_ns, 0, call_ns);
+        if now_ns.saturating_sub(self.window_start_ns) >= Self::REPORT_INTERVAL_NS {
+            self.flush_direct(now_ns, mode_name, target, Self::MIN_PRESENTS_TO_LOG);
+        }
+    }
+
+    /// Flushes any accumulated `DirectWindow` pacing stats when the window/screen closes.
+    #[cfg(windows)]
+    pub(super) fn flush_direct_on_drop(&mut self, now_ns: u64, mode_name: &str, target: &str) {
+        self.flush_direct(now_ns, mode_name, target, Self::MIN_PRESENTS_ON_DROP);
+    }
+
+    /// Effective active FPS computed strictly from non-idle inter-present intervals.
+    pub(super) fn effective_fps(&self) -> f64 {
+        if self.active_gaps == 0 || self.active_gap_sum_ns == 0 {
+            return 0.0;
+        }
+        (self.active_gaps as f64) * 1e9 / (self.active_gap_sum_ns as f64)
+    }
+
+    /// Total presents accumulated in the current window (for tests).
+    #[cfg(all(windows, test))]
+    pub(super) fn presents(&self) -> u64 {
+        self.presents
     }
 
     /// Returns the upper edge (in ms) of the bucket holding quantile `pct` (0..=100).
@@ -532,11 +606,7 @@ impl PresentPacingStats {
         if self.active_gaps == 0 {
             return 0.0;
         }
-        let target = self
-            .active_gaps
-            .saturating_mul(pct)
-            .div_ceil(100)
-            .max(1);
+        let target = self.active_gaps.saturating_mul(pct).div_ceil(100).max(1);
         let mut seen = 0u64;
         for (idx, &count) in self.gap_buckets.iter().enumerate() {
             seen = seen.saturating_add(u64::from(count));
@@ -547,7 +617,26 @@ impl PresentPacingStats {
         self.gap_max_ns as f64 / 1e6
     }
 
-    /// Logs the current window when active and resets window accumulators.
+    /// Resets window accumulators after flushing.
+    fn reset_window(&mut self, now_ns: u64) {
+        self.window_start_ns = now_ns;
+        self.presents = 0;
+        self.active_gaps = 0;
+        self.active_gap_sum_ns = 0;
+        self.gap_buckets.fill(0);
+        self.gap_max_ns = 0;
+        self.turn_waits = 0;
+        self.turn_wait_total_ns = 0;
+        self.turn_wait_max_ns = 0;
+        self.acquire_max_ns = 0;
+        self.sched_wait_max_ns = 0;
+        self.queue_lock_max_ns = 0;
+        self.present_call_max_ns = 0;
+        self.present_call_slow = 0;
+        self.skipped_ahead = 0;
+    }
+
+    /// Logs the current Vulkan swapchain window when active and resets window accumulators.
     fn flush(&mut self, now_ns: u64, mode_name: &str) {
         let elapsed_s = now_ns.saturating_sub(self.window_start_ns) as f64 / 1e9;
         if self.presents >= Self::MIN_PRESENTS_TO_LOG && elapsed_s > 0.0 {
@@ -566,12 +655,13 @@ impl PresentPacingStats {
             } else {
                 log::info!(
                     target: TARGET,
-                    "window swapchain pacing ({elapsed_s:.1}s, mode {mode_name}, {} presents): \
-                     interval p50<={:.1}ms p95<={:.1}ms p99<={:.1}ms max={:.1}ms ({} active gaps); \
-                     wait_turn {} in {:.1}ms (max {:.1}ms); acquire max {:.1}ms; \
-                     sched max {:.1}ms; q_lock max {:.1}ms; \
+                    "window swapchain pacing ({elapsed_s:.1}s, mode {mode_name}, {} presents, \
+                     active {:.1} FPS): interval p50<={:.1}ms p95<={:.1}ms p99<={:.1}ms \
+                     max={:.1}ms ({} active gaps); wait_turn {} in {:.1}ms (max {:.1}ms); \
+                     acquire max {:.1}ms; sched max {:.1}ms; q_lock max {:.1}ms; \
                      present_call max {:.1}ms ({} >=4ms)",
                     self.presents,
+                    self.effective_fps(),
                     self.quantile_ms(50),
                     self.quantile_ms(95),
                     self.quantile_ms(99),
@@ -588,19 +678,52 @@ impl PresentPacingStats {
                 );
             }
         }
-        self.window_start_ns = now_ns;
-        self.presents = 0;
-        self.active_gaps = 0;
-        self.gap_buckets.fill(0);
-        self.gap_max_ns = 0;
-        self.turn_waits = 0;
-        self.turn_wait_total_ns = 0;
-        self.turn_wait_max_ns = 0;
-        self.acquire_max_ns = 0;
-        self.sched_wait_max_ns = 0;
-        self.queue_lock_max_ns = 0;
-        self.present_call_max_ns = 0;
-        self.present_call_slow = 0;
+        self.reset_window(now_ns);
+    }
+
+    /// Logs the current `DirectWindow` pacing window when active and resets window accumulators.
+    #[cfg(windows)]
+    fn flush_direct(&mut self, now_ns: u64, mode_name: &str, target: &str, min_presents: u64) {
+        let elapsed_s = now_ns.saturating_sub(self.window_start_ns) as f64 / 1e9;
+        if self.presents >= min_presents && elapsed_s > 0.0 {
+            if self.active_gaps == 0 {
+                log::info!(
+                    target: target,
+                    "direct window pacing ({elapsed_s:.1}s, mode {mode_name}, {} presents): \
+                     idle (0 active gaps); draw_wait max {:.1}ms; present_call max {:.1}ms \
+                     ({} >=4ms); skipped_ahead {}",
+                    self.presents,
+                    self.sched_wait_max_ns as f64 / 1e6,
+                    self.present_call_max_ns as f64 / 1e6,
+                    self.present_call_slow,
+                    self.skipped_ahead,
+                );
+            } else {
+                log::info!(
+                    target: target,
+                    "direct window pacing ({elapsed_s:.1}s, mode {mode_name}, {} presents, \
+                     active {:.1} FPS): interval p50<={:.1}ms p95<={:.1}ms p99<={:.1}ms \
+                     max={:.1}ms ({} active gaps); wait_turn {} in {:.1}ms (max {:.1}ms); \
+                     draw_wait max {:.1}ms; present_call max {:.1}ms ({} >=4ms); \
+                     skipped_ahead {}",
+                    self.presents,
+                    self.effective_fps(),
+                    self.quantile_ms(50),
+                    self.quantile_ms(95),
+                    self.quantile_ms(99),
+                    self.gap_max_ns as f64 / 1e6,
+                    self.active_gaps,
+                    self.turn_waits,
+                    self.turn_wait_total_ns as f64 / 1e6,
+                    self.turn_wait_max_ns as f64 / 1e6,
+                    self.sched_wait_max_ns as f64 / 1e6,
+                    self.present_call_max_ns as f64 / 1e6,
+                    self.present_call_slow,
+                    self.skipped_ahead,
+                );
+            }
+        }
+        self.reset_window(now_ns);
     }
 }
 
@@ -633,6 +756,9 @@ pub struct RtSwapchain {
     presents: Presents,
     /// The presents' fences, where the device has present fences.
     fences: Option<Fences>,
+    /// `vkReleaseSwapchainImagesKHR` / `vkReleaseSwapchainImagesEXT`, loaded when
+    /// `swapchainMaintenance1` is enabled, to release unpresented acquired images cleanly.
+    release_images_fn: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
     /// `VK_KHR_present_wait` commands, where the window's draws wait for their turn
     /// ([`takes_turns`]) or cap Windows in-flight presents ([`MailboxPace`]): each present then
     /// carries its number.
@@ -774,9 +900,33 @@ impl RtSwapchain {
             .map_err(|e| destroy(refused("vkCreateFence", e)))?;
         drop(wsi);
         let fences = device.has_present_fences().then(Fences::default);
+        let release_images_fn = if device.has_present_fences() {
+            // Prefer KHR entry point when VK_KHR_swapchain_maintenance1 is enabled, falling back
+            // to EXT when only VK_EXT_swapchain_maintenance1 is present.
+            let load = |name: &std::ffi::CStr| {
+                // SAFETY: `raw.instance` and `raw.device` are live; `name` is NUL-terminated.
+                unsafe {
+                    raw.instance
+                        .get_device_proc_addr(raw.device.handle(), name.as_ptr())
+                }
+            };
+            load(c"vkReleaseSwapchainImagesKHR")
+                .or_else(|| load(c"vkReleaseSwapchainImagesEXT"))
+                .map(|p| {
+                    // SAFETY: `vkReleaseSwapchainImagesKHR` and `vkReleaseSwapchainImagesEXT`
+                    // share the identical ABI signature (`PFN_vkReleaseSwapchainImagesEXT`).
+                    unsafe {
+                        std::mem::transmute::<
+                            unsafe extern "system" fn(),
+                            vk::PFN_vkReleaseSwapchainImagesEXT,
+                        >(p)
+                    }
+                })
+        } else {
+            None
+        };
         let has_wait = device.has_present_wait();
-        let mailbox_paced =
-            cfg!(target_os = "windows") && is_latest_frame_mode(mode) && has_wait;
+        let mailbox_paced = cfg!(target_os = "windows") && is_latest_frame_mode(mode) && has_wait;
         let waits = takes_turns(mode, has_wait) || mailbox_paced;
         let present_wait = waits.then(|| khr::present_wait::Device::new(raw.instance, raw.device));
         let mailbox_pace = mailbox_paced.then(MailboxPace::default);
@@ -794,6 +944,7 @@ impl RtSwapchain {
             retired: Vec::new(),
             presents: Presents::default(),
             fences,
+            release_images_fn,
             present_wait,
             turn: Turn::default(),
             mailbox_pace,
@@ -1140,8 +1291,13 @@ impl RtSwapchain {
     /// Whether an encode of `encode` nanoseconds, begun now rather than after the wait for
     /// `early`'s image, ends the frame sooner: the window is behind the screen, and the compositor
     /// still holds the image (the module doc, "Behind the screen"). An error of the fence's is the
-    /// wait's to answer.
+    /// wait's to answer. Under `DEFERRED_MEMORY_ALLOCATION_EXT`, an image not yet wrapped has no
+    /// texture until its acquire fence signals (`wait_ready`), so `behind` returns `false` for
+    /// that image's first acquire.
     pub fn behind(&self, early: &Early, encode: u64) -> bool {
+        if self.early_texture(early).is_none() {
+            return false;
+        }
         // SAFETY: the fence is live.
         let signalled = || unsafe { self.vk.get_fence_status(self.fence) };
         self.blocked < encode
@@ -1236,12 +1392,23 @@ impl RtSwapchain {
     /// Image `index`, taken, its fence waited for: held once rt's `drawable_acquired` of its
     /// texture is made; the swapchain's draws end where rt refuses it, counted.
     fn acquired(&mut self, index: u32) -> Acquired {
+        if let Err(why) = self.ensure_image_texture(index) {
+            log::warn!(
+                target: TARGET, kind:% = why;
+                "wrapping deferred swapchain image {index} failed ({why}): the window's swapchain \
+                 ends"
+            );
+            return Acquired::Failed;
+        }
         let Some(image) = self.image_mut(index) else {
+            return Acquired::Failed;
+        };
+        let Some(texture) = image.texture.as_ref() else {
             return Acquired::Failed;
         };
         // SAFETY: the image was taken from the swapchain since its texture was made or last
         // presented, its fence waited for, and the swapchain lives.
-        match unsafe { image.texture.rt().drawable_acquired() } {
+        match unsafe { texture.rt().drawable_acquired() } {
             Ok(()) => {
                 image.acquired = true;
                 self.held = Some(index);
@@ -1275,7 +1442,7 @@ impl RtSwapchain {
 
     /// The texture over image `index`, made in a recorded stream ([`RtSwapchain::texture`]).
     fn adopted_texture(&self, index: u32) -> Option<&RtObj<RtTexture>> {
-        let texture = self.image(index).map(|i| &i.texture);
+        let texture = self.image(index).and_then(|i| i.texture.as_ref());
         if let Some(t) = texture {
             crate::recorder::adopt_rt_texture(t);
         }
@@ -1289,6 +1456,9 @@ impl RtSwapchain {
         let Some(image) = self.image(frame.index()) else {
             return false;
         };
+        let Some(texture) = image.texture.as_ref() else {
+            return false;
+        };
         // SAFETY: the semaphore is a binary semaphore of rt's device. It is unsignalled with
         // nothing pending on it: the last frame that signalled it was presented, its present
         // waiting on it, and that present is complete, as the image was taken again since and its
@@ -1296,8 +1466,7 @@ impl RtSwapchain {
         // without running signalled nothing. It lives until the swapchain's end, after the command
         // buffer completes ([`RtSwapchain::retire`]), and only this swapchain's present waits on
         // it.
-        let made =
-            unsafe { (command_buffer.rt()).present_drawable(image.texture.rt(), image.ready) };
+        let made = unsafe { (command_buffer.rt()).present_drawable(texture.rt(), image.ready) };
         match made {
             Ok(()) => true,
             Err(e) => {
@@ -1509,16 +1678,51 @@ impl RtSwapchain {
         if !crate::os::SHORT_WAITS {
             chain.wait_frames();
         }
+        let held = self.held.take();
         self.settle_acquired(&mut chain);
-        if let Some(index) = self.settle_fence()
-            && let Some(image) = usize::try_from(index)
+        let mut to_release = Vec::with_capacity(2);
+        if let Some(held_idx) = held {
+            to_release.push(held_idx);
+        }
+        if let Some(index) = self.settle_fence() {
+            if let Some(image) = usize::try_from(index)
                 .ok()
                 .and_then(|i| chain.images.get(i))
-        {
-            self.presents.taken_again(image.presented);
+            {
+                self.presents.taken_again(image.presented);
+            }
+            if !to_release.contains(&index) {
+                to_release.push(index);
+            }
         }
-        self.held = None;
+        self.release_acquired_images(chain.raw, &to_release);
         Some(chain)
+    }
+
+    /// Releases acquired-but-unpresented swapchain images via `vkReleaseSwapchainImagesKHR/EXT`
+    /// when `swapchainMaintenance1` is enabled and all GPU work referencing them has completed.
+    fn release_acquired_images(&self, swapchain: vk::SwapchainKHR, indices: &[u32]) {
+        let Some(release_fn) = self.release_images_fn else {
+            return;
+        };
+        if indices.is_empty() || self.device_lost() {
+            return;
+        }
+        let info = vk::ReleaseSwapchainImagesInfoEXT::default()
+            .swapchain(swapchain)
+            .image_indices(indices);
+        let _wsi = WSI.lock();
+        // SAFETY: `swapchain` is not yet retired/destroyed, each index in `indices` was acquired
+        // and never presented, and all GPU operations referencing them have completed
+        // (`settle_acquired` and `settle_fence`).
+        let res = unsafe { release_fn(self.vk.handle(), &info) };
+        if res != vk::Result::SUCCESS {
+            self.note("vkReleaseSwapchainImagesEXT", res);
+            log::debug!(
+                target: TARGET,
+                "vkReleaseSwapchainImagesEXT({indices:?}): {res:?}"
+            );
+        }
     }
 
     /// Commits a clear of each image of `chain` whose `drawable_acquired` was made and that no
@@ -1535,7 +1739,9 @@ impl RtSwapchain {
         }
         for image in chain.images.iter_mut().filter(|i| i.acquired) {
             image.acquired = false;
-            if let Err(e) = self.clear(&image.texture) {
+            if let Some(texture) = image.texture.as_ref()
+                && let Err(e) = self.clear(texture)
+            {
                 log::warn!(
                     target: TARGET, kind:% = class(&e);
                     "rt refused the clear of a window image taken and not presented ({e}), which \
@@ -1816,7 +2022,14 @@ impl RtSwapchain {
         } else {
             vk::CompositeAlphaFlagsKHR::INHERIT
         };
+        let deferred = self.device.has_present_fences() && deferred_swapchain_enabled();
+        let flags = if deferred {
+            vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION_EXT
+        } else {
+            vk::SwapchainCreateFlagsKHR::empty()
+        };
         let info = vk::SwapchainCreateInfoKHR::default()
+            .flags(flags)
             .surface(self.surface)
             .min_image_count(count)
             .image_format(self.format)
@@ -1838,7 +2051,7 @@ impl RtSwapchain {
         }
         let raw = made.map_err(|e| Unmade::Asked(self.refused_by("vkCreateSwapchainKHR", e)))?;
         let images = self
-            .wrap(raw, &info)
+            .wrap(raw, &info, deferred)
             .inspect_err(|_| {
                 // SAFETY: nothing was presented from the new swapchain.
                 unsafe { self.swapchain_api.destroy_swapchain(raw, None) };
@@ -1850,20 +2063,91 @@ impl RtSwapchain {
             let mode = present_mode_name(self.mode);
             log::info!(
                 target: TARGET,
-                "a window's swapchain presents with {mode}, {} images ({count} asked for)",
-                images.len()
+                "a window's swapchain presents with {mode}, {} images ({count} asked for{})",
+                images.len(),
+                if deferred { ", deferred memory" } else { "" }
             );
         }
         self.turn.begin(self.presents.made);
         if let Some(pace) = self.mailbox_pace.as_mut() {
             pace.begin(self.presents.made);
         }
+        let wrap = WrapInfo {
+            flags,
+            format: self.format,
+            extent,
+            usage,
+            pre_transform: caps.current_transform,
+            composite_alpha: alpha,
+            present_mode: self.mode,
+        };
         Ok(Chain {
             raw,
             size,
             extent: (u64::from(extent.width), u64::from(extent.height)),
+            wrap,
             images,
         })
+    }
+
+    /// Ensures swapchain image `index` has been wrapped as an rt drawable texture. Under
+    /// `DEFERRED_MEMORY_ALLOCATION_EXT`, Vulkan requires deferring `vkCreateImageView` until
+    /// after `vkAcquireNextImageKHR` has returned `index` for the first time
+    /// (`VUID-VkImageViewCreateInfo-image-09178`).
+    fn ensure_image_texture(&mut self, index: u32) -> Result<(), Refused> {
+        let Some(chain) = self.chain.as_mut() else {
+            return Err(Refused("no swapchain".into()));
+        };
+        let Some(image) = usize::try_from(index)
+            .ok()
+            .and_then(|i| chain.images.get_mut(i))
+        else {
+            return Err(Refused(format!(
+                "swapchain image index {index} out of range"
+            )));
+        };
+        if image.texture.is_some() {
+            return Ok(());
+        }
+        let wrap = chain.wrap;
+        let info = vk::SwapchainCreateInfoKHR::default()
+            .flags(wrap.flags)
+            .surface(self.surface)
+            .image_format(wrap.format)
+            .image_color_space(COLOR_SPACE)
+            .image_extent(wrap.extent)
+            .image_array_layers(1)
+            .image_usage(wrap.usage)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(wrap.pre_transform)
+            .composite_alpha(wrap.composite_alpha)
+            .present_mode(wrap.present_mode)
+            .clipped(true);
+        let descriptor =
+            texture::drawable_descriptor(wrap.format, wrap.extent.width, wrap.extent.height);
+        let reached = texture::reaches(descriptor.usage, descriptor.pixel_format);
+        let Some((own_idx, own)) = self.device.index_for(NEXT_DRAWABLE, reached, 0) else {
+            return Err(Refused("no texture index for a drawable".into()));
+        };
+        // SAFETY: `image.raw` belongs to `chain.raw` and has been returned by
+        // `vkAcquireNextImageKHR`, so its backing memory is bound even under
+        // `DEFERRED_MEMORY_ALLOCATION_EXT`.
+        let made = unsafe {
+            (self.device.rt()).new_drawable_texture(&descriptor, own_idx, image.raw, &info)
+        };
+        match made {
+            Ok(made) => {
+                image.texture = Some(texture::drawable(&self.device, made, own));
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(own) = own {
+                    self.device.indices().give_back(own);
+                }
+                rt_refused(NEXT_DRAWABLE, &e);
+                Err(Refused(format!("new_drawable_texture: {}", classed(&e))))
+            }
+        }
     }
 
     /// `what`'s refusal with `result`, which marks the surface lost where it says so, and reports
@@ -1874,12 +2158,14 @@ impl RtSwapchain {
         refused(what, result)
     }
 
-    /// `swapchain`'s images, made with `info`, each wrapped as rt's drawable texture with a
-    /// semaphore of its own; rt's refusal of a texture is counted.
+    /// `swapchain`'s images, made with `info`, each paired with a semaphore of its own and
+    /// wrapped eagerly (or lazily on first acquire when `deferred` is `true`); rt's refusal of a
+    /// texture is counted.
     fn wrap(
         &self,
         swapchain: vk::SwapchainKHR,
         info: &vk::SwapchainCreateInfoKHR<'_>,
+        deferred: bool,
     ) -> Result<Vec<Image>, Refused> {
         // SAFETY: `swapchain` is live.
         let raw_images =
@@ -1902,30 +2188,35 @@ impl RtSwapchain {
             e
         };
         for raw in raw_images {
-            // A colour target, it takes an index as any texture shaders reach (`texture::reaches`).
-            let Some((index, own)) = self.device.index_for(NEXT_DRAWABLE, reached, 0) else {
-                return Err(undo(
-                    images,
-                    Refused("no texture index for a drawable".into()),
-                ));
-            };
-            // SAFETY: the image is one `vkGetSwapchainImagesKHR` gives of `swapchain`, made on
-            // rt's device with `info`, exclusive to rt's one queue family; no other drawable
-            // texture is over it, and it is not taken. The swapchain is destroyed only once every
-            // command buffer that used the texture has completed, and the move home of its last
-            // `drawable_acquired` has run, and its texture is gone ([`RtSwapchain::retire`],
-            // [`RtSwapchain::destroy`]).
-            let made =
-                unsafe { (self.device.rt()).new_drawable_texture(&descriptor, index, raw, info) };
-            let texture = match made {
-                Ok(made) => texture::drawable(&self.device, made, own),
-                Err(e) => {
-                    if let Some(own) = own {
-                        self.device.indices().give_back(own);
+            let texture = if deferred {
+                None
+            } else {
+                // A colour target, it takes an index as any texture shaders reach (`texture::reaches`).
+                let Some((index, own)) = self.device.index_for(NEXT_DRAWABLE, reached, 0) else {
+                    return Err(undo(
+                        images,
+                        Refused("no texture index for a drawable".into()),
+                    ));
+                };
+                // SAFETY: the image is one `vkGetSwapchainImagesKHR` gives of `swapchain`, made on
+                // rt's device with `info`, exclusive to rt's one queue family; no other drawable
+                // texture is over it, and it is not taken. The swapchain is destroyed only once every
+                // command buffer that used the texture has completed, and the move home of its last
+                // `drawable_acquired` has run, and its texture is gone ([`RtSwapchain::retire`],
+                // [`RtSwapchain::destroy`]).
+                let made = unsafe {
+                    (self.device.rt()).new_drawable_texture(&descriptor, index, raw, info)
+                };
+                match made {
+                    Ok(made) => Some(texture::drawable(&self.device, made, own)),
+                    Err(e) => {
+                        if let Some(own) = own {
+                            self.device.indices().give_back(own);
+                        }
+                        rt_refused(NEXT_DRAWABLE, &e);
+                        let why = Refused(format!("new_drawable_texture: {}", classed(&e)));
+                        return Err(undo(images, why));
                     }
-                    rt_refused(NEXT_DRAWABLE, &e);
-                    let why = Refused(format!("new_drawable_texture: {}", classed(&e)));
-                    return Err(undo(images, why));
                 }
             };
             // SAFETY: a valid create info, on rt's live device.
@@ -1940,6 +2231,7 @@ impl RtSwapchain {
                 }
             };
             images.push(Image {
+                raw,
                 texture,
                 ready,
                 last: None,
@@ -1949,6 +2241,22 @@ impl RtSwapchain {
         }
         Ok(images)
     }
+}
+
+/// Opt-in for `VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT`
+/// (`REIMS_VGPU_DEFERRED_SWAPCHAIN=1`).
+///
+/// Kept OFF by default on Windows because NVIDIA driver 621.47 (`nvoglv64.dll+0xe0dc3f`) crashes
+/// with `STATUS_ACCESS_VIOLATION (0xc0000005)` inside `vkCreateSwapchainKHR` / `vkDestroySwapchainKHR`
+/// when a `DEFERRED_MEMORY_ALLOCATION_EXT` swapchain is retired with unacquired images while an
+/// earlier frame is still rendering (`a_resize_takes_its_next_image_while_the_old_frame_renders_on_vulkan`).
+/// `vkReleaseSwapchainImagesKHR/EXT` remains enabled by default whenever `swapchainMaintenance1` is present.
+fn deferred_swapchain_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("REIMS_VGPU_DEFERRED_SWAPCHAIN").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
 }
 
 /// Where the swapchain's Vulkan call `call` on `device`, rt's, answered `result`: the one place a
@@ -3436,8 +3744,10 @@ mod tests {
         let surface_api = khr::surface::Instance::new(entry, instance);
         // SAFETY: live physical device and surface of the same instance.
         let offered = unsafe {
-            surface_api
-                .get_physical_device_surface_present_modes(device.rt().raw().physical_device, surface)
+            surface_api.get_physical_device_surface_present_modes(
+                device.rt().raw().physical_device,
+                surface,
+            )
         }
         .unwrap_or_default();
         // SAFETY: `surface` is live and owned by this test until passed into `RtSwapchain::new`.

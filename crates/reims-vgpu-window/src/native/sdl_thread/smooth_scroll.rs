@@ -55,6 +55,12 @@ const BURST_GAP_NS: u64 = 220_000_000;
 /// Maximum consecutive notch burst counter for velocity ramp.
 const BURST_MAX: u32 = 10;
 
+/// Ergonomic cap on queued remaining scroll distance per axis (in macOS points). Prevents
+/// sustained high-rate wheel spinning (e.g., 25 Hz continuous notches) from building runaway
+/// backlog velocity (~3,500+ pt/s) that thrashes virtualized collection views while keeping
+/// single notches crisp and rapid flicks fluid at native display refresh rate.
+const MAX_REMAINING_POINTS: f64 = 480.0;
+
 /// Maximum dt clamped per tick, in seconds, preventing jumps after host stalls.
 const MAX_DT_SECONDS: f64 = 0.05;
 
@@ -81,9 +87,7 @@ pub(crate) struct SmoothEmit {
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        enabled_from(std::env::var("REIMS_VGPU_SMOOTH_SCROLL").ok().as_deref())
-    })
+    *ENABLED.get_or_init(|| enabled_from(std::env::var("REIMS_VGPU_SMOOTH_SCROLL").ok().as_deref()))
 }
 
 /// Pure parser for `REIMS_VGPU_SMOOTH_SCROLL`: defaults to `true`, disabled on
@@ -142,9 +146,7 @@ fn select_target_period_ns(
         (1_000_000_000.0 / clamped).round() as u64
     });
     match (configured_ns, dwm_period_ns) {
-        (Some(cfg_ns), Some(dwm_ns))
-            if dwm_ns.abs_diff(cfg_ns).saturating_mul(100) <= cfg_ns =>
-        {
+        (Some(cfg_ns), Some(dwm_ns)) if dwm_ns.abs_diff(cfg_ns).saturating_mul(100) <= cfg_ns => {
             dwm_ns.clamp(2_777_778, 16_666_667)
         }
         (Some(cfg_ns), _) => cfg_ns.clamp(2_777_778, 16_666_667),
@@ -191,16 +193,18 @@ impl Axis {
         self.last_notch_ns = now_ns;
         self.last_sign = sign;
 
-        // Smooth velocity ramp: 1.0x for single ticks, up to ~2.8x on fast continuous flicks.
+        // Smooth velocity ramp: 1.0x for single ticks, ergonomically capped at 1.85x on fast
+        // continuous flicks so sustained 25 Hz spinning never thrashes virtualized app views.
         let speed_boost = if self.burst == 0 {
             1.0
         } else {
             let gap_ms = (gap_ns as f64 / 1_000_000.0).clamp(10.0, 220.0);
-            let pace = (140.0 / gap_ms).clamp(1.0, 2.2);
-            let ramp = 1.0 + (f64::from(self.burst) / f64::from(BURST_MAX)) * (pace - 1.0) * 1.45;
-            ramp.min(2.8)
+            let pace = (120.0 / gap_ms).clamp(1.0, 1.75);
+            let ramp = 1.0 + (f64::from(self.burst) / f64::from(BURST_MAX)) * (pace - 1.0) * 1.15;
+            ramp.min(1.85)
         };
-        self.remaining += lines * base_points * speed_boost;
+        self.remaining = (self.remaining + lines * base_points * speed_boost)
+            .clamp(-MAX_REMAINING_POINTS, MAX_REMAINING_POINTS);
     }
 
     /// Advances the axis by `dt_s` seconds for a display refreshing every `period_s` seconds and
@@ -479,7 +483,11 @@ mod pacer {
     /// composition timing is available and matches `target_period_ns` within `+/- 1%` (so mixed-Hz
     /// multi-monitor windows never lock onto another monitor's rate), else uses pure monotonic QPC
     /// at `target_period_ns` (RDP / headless / mixed-Hz safe).
-    fn initial_deadline_qpc(now_qpc: i64, qpc_freq: i64, target_period_ns: u64) -> (i64, i64, bool) {
+    fn initial_deadline_qpc(
+        now_qpc: i64,
+        qpc_freq: i64,
+        target_period_ns: u64,
+    ) -> (i64, i64, bool) {
         select_deadline_qpc(
             now_qpc,
             qpc_freq,
@@ -741,7 +749,9 @@ mod tests {
         let mut ended60 = false;
         for _ in 0..40 {
             t60 += PERIOD_60HZ;
-            let emit = s60.tick(t60).expect("60 Hz tick emits every frame until settled");
+            let emit = s60
+                .tick(t60)
+                .expect("60 Hz tick emits every frame until settled");
             assert_eq!(emit.delta.0 % 256, 0);
             total60 += i64::from(emit.delta.0);
             if emit.phase == ScrollPhase::Ended {
@@ -787,7 +797,10 @@ mod tests {
                 );
             }
         }
-        assert!(s.is_active(), "gesture stays continuously active while scrolling");
+        assert!(
+            s.is_active(),
+            "gesture stays continuously active while scrolling"
+        );
     }
 
     #[test]
@@ -802,17 +815,26 @@ mod tests {
 
         // Second notch lands mid-frame (+3.5 ms into a 6.25 ms frame): must accumulate cleanly
         // without emitting an unaligned step or overwriting last_tick_ns.
-        assert_eq!(s.push_with_period((1.0, 0.0), t0 + 3_500_000, PERIOD_160HZ), None);
+        assert_eq!(
+            s.push_with_period((1.0, 0.0), t0 + 3_500_000, PERIOD_160HZ),
+            None
+        );
 
         // The scheduled 160 Hz DWM tick at +6.25 ms MUST still fire squarely on the grid!
         let on_grid = s
             .tick(t0 + PERIOD_160HZ)
             .expect("mid-frame push must not suppress the next 160 Hz tick");
         assert_eq!(on_grid.phase, ScrollPhase::Changed);
-        assert!(on_grid.delta.0 > first.delta.0, "accumulated second notch boosts next tick");
+        assert!(
+            on_grid.delta.0 > first.delta.0,
+            "accumulated second notch boosts next tick"
+        );
 
         // Another notch arriving +2 ms after tick 1 also leaves tick 2 at +12.50 ms intact.
-        assert_eq!(s.push_with_period((1.0, 0.0), t0 + 8_250_000, PERIOD_160HZ), None);
+        assert_eq!(
+            s.push_with_period((1.0, 0.0), t0 + 8_250_000, PERIOD_160HZ),
+            None
+        );
         let tick2 = s
             .tick(t0 + PERIOD_160HZ * 2)
             .expect("subsequent mid-frame push must not suppress tick 2");
@@ -864,7 +886,10 @@ mod tests {
         assert!(enabled_from(Some("1")));
         assert!(enabled_from(Some("true")));
         for off in ["0", " 0 ", "false", "FALSE", "off", "OFF", "no", "NO"] {
-            assert!(!enabled_from(Some(off)), "expected {off:?} to disable smooth scroll");
+            assert!(
+                !enabled_from(Some(off)),
+                "expected {off:?} to disable smooth scroll"
+            );
         }
 
         // Headless / RDP (no env, no screen, no DWM) falls back safely to 60 Hz.

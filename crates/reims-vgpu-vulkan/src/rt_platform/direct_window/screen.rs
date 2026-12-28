@@ -13,7 +13,7 @@ use metal2vulkan_runtime as rt;
 use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice, IDCompositionEffectGroup, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain3};
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -26,19 +26,12 @@ use crate::core::trace;
 use crate::core::work::spawn_driver;
 use crate::rt_platform::RtObj;
 use crate::rt_platform::device::RtDevice;
+use crate::rt_platform::swapchain::PresentPacingStats;
 use crate::rt_platform::window_times;
 use crate::swapchain::{Refused, WAIT_NS};
 
-/// The flip-model swapchain, the composition that shows it over the window, and the turn of its
-/// frames: used by the window's render thread, or while frames drawn ahead are to be shown by the
-/// thread that shows them ([`Ahead`]), whichever holds its lock.
-pub(super) struct Screen {
-    /// Direct3D's immediate context, this window's alone.
-    pub(super) context: ID3D11DeviceContext4,
-    /// Signalled with [`Screen::copied`] after each copy.
-    pub(super) fence: ID3D11Fence,
-    /// The swapchain.
-    pub(super) swapchain: IDXGISwapChain3,
+/// Resources attached only to a flip-model DirectComposition swapchain.
+pub(super) struct Layer {
     /// Signalled as the last frame presented no longer waits.
     pub(super) turn: OwnedHandle,
     /// The composition over the window.
@@ -47,12 +40,39 @@ pub(super) struct Screen {
     pub(super) _target: IDCompositionTarget,
     /// The visual that holds the swapchain.
     pub(super) _visual: IDCompositionVisual,
+    /// Optional opacity effect group blocking MPO Independent Flip promotion for `dcomp` mode.
+    pub(super) _effect: Option<IDCompositionEffectGroup>,
+}
+
+/// The swapchain, optional DirectComposition target, and turn of its frames: used by the window's
+/// render thread, or while frames drawn ahead are to be shown by the thread that shows them
+/// ([`Ahead`]), whichever holds its lock.
+pub(super) struct Screen {
+    /// Direct3D's immediate context, this window's alone.
+    pub(super) context: ID3D11DeviceContext4,
+    /// Signalled with [`Screen::copied`] after each copy.
+    pub(super) fence: ID3D11Fence,
+    /// The swapchain.
+    pub(super) swapchain: IDXGISwapChain3,
+    /// Present only for DirectComposition flip-model swapchains (`None` for legacy windowed copy).
+    pub(super) layer: Option<Layer>,
     /// The composition was put over the window, as the first frame was presented.
     pub(super) over_window: bool,
     /// The copies made.
     pub(super) copied: u64,
     /// The turn was waited for, and no frame presented since.
     pub(super) taken: bool,
+    /// Mode label for periodic pacing summaries (`dcomp`, `dcomp-flip`, `copy`).
+    pub(super) mode_name: &'static str,
+    /// Lightweight present-pacing histogram logged every 30 s and on drop.
+    pub(super) pacing: PresentPacingStats,
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        self.pacing
+            .flush_direct_on_drop(trace::now(), self.mode_name, TARGET);
+    }
 }
 
 // SAFETY: Direct3D 11's objects are free-threaded, DXGI's and DirectComposition's too, and the
@@ -63,14 +83,20 @@ impl Screen {
     /// Waits up to [`WAIT_NS`] for the turn, the last frame presented no longer waiting; whether it
     /// came.
     pub(super) fn turn_came(&mut self) -> Result<bool, Refused> {
+        let Some(layer) = &self.layer else {
+            self.taken = true;
+            return Ok(true);
+        };
         let began = trace::now();
         let long = long_waits::begin();
         // SAFETY: the swapchain's live waitable object.
-        let waited = unsafe { WaitForSingleObject(handle(&self.turn), WAIT_MS) };
+        let waited = unsafe { WaitForSingleObject(handle(&layer.turn), WAIT_MS) };
         long.end("window-take");
         let returned = trace::now();
+        let waited_ns = returned.saturating_sub(began);
+        self.pacing.record_turn_wait(waited_ns);
         if window_times::on() {
-            window_times::acquired(returned.saturating_sub(began));
+            window_times::acquired(waited_ns);
         }
         self.taken = waited == WAIT_OBJECT_0;
         if trace::on() {
@@ -89,19 +115,28 @@ impl Screen {
 
     /// Copies `shared`, whose draw has ended, into the swapchain's next buffer and presents it, its
     /// turn taken; the first presented puts the composition over the window. The copy's number.
-    /// `drawing` is when the wait for its draw began.
-    pub(super) fn show(&mut self, shared: &ID3D11Texture2D, drawing: u64) -> Result<u64, Refused> {
+    /// `drawing` is when the wait for its draw began; `draw_wait_ns` is how long GPU draw
+    /// completion waited before presenting.
+    pub(super) fn show(
+        &mut self,
+        shared: &ID3D11Texture2D,
+        drawing: u64,
+        draw_wait_ns: u64,
+    ) -> Result<u64, Refused> {
         let called = trace::now();
         let presented = self.presented(shared);
         let returned = trace::now();
+        let call_ns = returned.saturating_sub(called);
         if window_times::on() {
-            window_times::presented(0, returned.saturating_sub(called));
+            window_times::presented(0, call_ns);
         }
         if trace::on() {
             let ok = u64::from(presented.is_ok());
             trace::event_at(returned, "winpresent", &[drawing, called, called, ok]);
         }
         presented?;
+        self.pacing
+            .record_direct_present(returned, draw_wait_ns, call_ns, self.mode_name, TARGET);
         self.taken = false;
         Ok(self.copied)
     }
@@ -121,11 +156,19 @@ impl Screen {
                 (self.swapchain.GetBuffer(0)).map_err(|e| refused("GetBuffer", &e))?;
             self.context.CopyResource(&buffer, shared);
             (self.context.Signal(&self.fence, self.copied)).map_err(|e| refused("Signal", &e))?;
-            // A window that is covered answers so with a success.
-            (self.swapchain.Present(1, DXGI_PRESENT(0)).ok())
-                .map_err(|e| refused("Present", &e))?;
+            // Flip-model DirectComposition uses SyncInterval=1 (paced by waitable object);
+            // legacy windowed copy uses SyncInterval=0 so DWM composites without double-vsync.
+            let sync = u32::from(self.layer.is_some());
+            let presented = self.swapchain.Present(sync, DXGI_PRESENT(0));
+            if sync == 0 && presented.0 != 0 {
+                // Occlusion can skip the present that normally flushes the copy fence.
+                self.context.Flush();
+            }
+            presented.ok().map_err(|e| refused("Present", &e))?;
             if !self.over_window {
-                (self.composition.Commit()).map_err(|e| refused("Commit", &e))?;
+                if let Some(layer) = &self.layer {
+                    (layer.composition.Commit()).map_err(|e| refused("Commit", &e))?;
+                }
                 self.over_window = true;
             }
         }
@@ -167,6 +210,8 @@ pub(super) fn drawn(device: &RtObj<RtDevice>, command_buffer: &rt::CommandBuffer
 
 /// A frame drawn ahead of its turn, committed.
 pub(super) struct Drawn {
+    /// One notification for the legacy desktop-copy path, sent on rt's completion thread.
+    pub(super) ready: Option<Receiver<bool>>,
     /// What draws it.
     pub(super) command_buffer: rt::CommandBuffer,
     /// Direct3D's texture it is drawn into.
@@ -342,7 +387,15 @@ fn show_all(
     let mut next = None;
     while let Some(frame) = next.take().or_else(|| frames.recv().ok()) {
         let drawing = trace::now();
-        let ended = drawn(device, &frame.command_buffer);
+        let ended = if let Some(ready) = frame.ready {
+            match ready.recv() {
+                Ok(true) if !device.is_lost() => Ended::Ran,
+                _ if device.is_lost() => Ended::Lost,
+                _ => Ended::Failed,
+            }
+        } else {
+            drawn(device, &frame.command_buffer)
+        };
         let drew = trace::now();
         let copy = if failed || !matches!(ended, Ended::Ran) {
             Ok(None)
@@ -351,14 +404,18 @@ fn show_all(
                 let Some(mut screen) = screen else {
                     return Ok(None);
                 };
-                next = frames.try_recv().ok();
-                let newer = (next.as_ref()).is_some_and(|next| {
-                    next.command_buffer.status() == rt::CommandBufferStatus::Completed
-                });
-                if line.leaves_out(newer) {
-                    return Ok(None);
+                if screen.layer.is_some() {
+                    next = frames.try_recv().ok();
+                    let newer = (next.as_ref()).is_some_and(|next| {
+                        next.command_buffer.status() == rt::CommandBufferStatus::Completed
+                    });
+                    if line.leaves_out(newer) {
+                        screen.pacing.record_skipped_ahead();
+                        return Ok(None);
+                    }
                 }
-                screen.show(&frame.shared, drawing).map(Some)
+                let draw_wait_ns = drew.saturating_sub(drawing);
+                screen.show(&frame.shared, drawing, draw_wait_ns).map(Some)
             })
         };
         let mut shown = told.shown.lock();

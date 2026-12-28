@@ -675,6 +675,34 @@ fn listed_rates(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec
     rates
 }
 
+/// Desktop composition at a smaller client size should keep a configured 4K guest when
+/// `REIMS_VGPU_KEEP_GUEST_MODE=1` is active.
+#[test]
+fn a_titled_window_can_keep_the_guest_mode_across_resizes() {
+    let requested = Some((3840, 2160));
+    for drawn in [(3584, 2016), (1920, 1080), (1137, 721), (4320, 2700)] {
+        let fixed = window_mode_pixels(drawn, requested, false);
+        assert_eq!(geometry::offered_mode(fixed), (3840, 2160));
+        assert_eq!(window_mode_pixels(drawn, requested, true), drawn);
+        assert_eq!(window_mode_pixels(drawn, None, false), drawn);
+        let layout = geometry::layout(
+            (
+                f64::from(u32::try_from(drawn.0).unwrap()),
+                f64::from(u32::try_from(drawn.1).unwrap()),
+            ),
+            1.0,
+            geometry::Insets::default(),
+            requested,
+        );
+        assert_eq!(layout.drawable, drawn);
+        assert!(layout.pixels.width <= drawn.0 && layout.pixels.height <= drawn.1);
+    }
+    assert_eq!(
+        geometry::offered_mode(window_mode_pixels((3584, 2016), Some((3839, 2159)), false)),
+        (3824, 2158),
+    );
+}
+
 /// A borderless window whose whole points come to a column less than its screen's pixels (1706
 /// points at 1.5 on a 2560 × 1440 screen) offers its guest the screen's own size first; the same
 /// window titled offers its own, to the step

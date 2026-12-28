@@ -820,11 +820,32 @@ impl<P: Platform> State<P> {
 pub(crate) trait Answer: Send {
     /// Gives the answer.
     fn answer_ok(self);
+
+    /// Whether this present may be answered immediately upon `show` (or upon `let_go` once any
+    /// earlier window draw finishes reading prior surfaces) instead of waiting for the next
+    /// `RefreshGrid` tick.
+    fn early_answer_allowed(&self) -> bool {
+        false
+    }
+}
+
+/// Kill-switch that forces `PRESENT_SURFACE` answers to always wait for the next `RefreshGrid`
+/// tick even when the guest has `SET_VBLANK == 0` (`REIMS_VGPU_STRICT_GRID_ANSWER=1`).
+fn strict_grid_answer() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| {
+        std::env::var_os("REIMS_VGPU_STRICT_GRID_ANSWER").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
 }
 
 impl Answer for PresentAnswer {
     fn answer_ok(self) {
         self.answer(RGFX_STATUS_OK);
+    }
+
+    fn early_answer_allowed(&self) -> bool {
+        !strict_grid_answer() && !self.display_vblank_enabled()
     }
 }
 
@@ -859,6 +880,9 @@ struct AnswersState<A> {
 /// A present shown and not yet answered.
 struct Owed<A> {
     answer: A,
+    /// Whether this present may be answered as soon as no earlier window draw holds it, without
+    /// waiting for the next `RefreshGrid` tick (`SET_VBLANK == 0`).
+    early_ok: bool,
     /// Whether a window draw has taken it ([`PresentAnswers::drawn`]), for its timing line.
     taken_by_draw: bool,
     /// When it was taken, shown, and the first draw that took it let go of what it held, and how.
@@ -1386,12 +1410,58 @@ impl<A: Answer> PresentAnswers<A> {
 
     /// A present `taken` then is shown; the window will draw it. When it is shown, as its timing
     /// line reads it.
+    ///
+    /// When the guest has `SET_VBLANK == 0` (`Answer::early_answer_allowed`), the answer is
+    /// released immediately as soon as no earlier window draw holds a prior surface in
+    /// `state.reading`, eliminating the multi-millisecond `RefreshGrid` quantization wait while
+    /// preserving the exact surface-reuse safety invariant.
     pub(crate) fn shown(&self, answer: A, taken: Taken) -> MonoTime {
+        let shown = (self.now)();
+        let early_ok = answer.early_answer_allowed();
+        let timed = early_ok && log::log_enabled!(target: TIMING, log::Level::Debug);
+        let summed = early_ok && super::summary::on();
+        let mut answers = Vec::new();
+        let mut timings = Vec::new();
+        let mut summary = Vec::new();
+        {
+            let mut state = self.state.lock();
+            state.next += 1;
+            state.owed.push_back(Owed {
+                answer,
+                early_ok,
+                taken_by_draw: false,
+                taken,
+                shown,
+                drawn: None,
+            });
+            if early_ok {
+                Self::drain_early(
+                    &mut state,
+                    shown,
+                    timed,
+                    summed,
+                    &mut answers,
+                    &mut timings,
+                    &mut summary,
+                );
+            }
+        }
+        Self::finish_answers(answers, timings, summary, shown);
+        shown
+    }
+
+    /// A present `taken` then is shown while the display's panel is off (`SET_DISPLAY_POWER(0)`):
+    /// no host window draw runs for it, and it is never early-answered even when `SET_VBLANK == 0`
+    /// (`early_ok: false`). Instead it waits for the refresh thread's throttled 1 Hz asleep tick
+    /// ([`Self::refreshed`]), preventing the guest compositor from spinning at 120–160 FPS behind
+    /// a dark screen while preserving instant wake when the panel turns back on.
+    pub(crate) fn shown_asleep(&self, answer: A, taken: Taken) -> MonoTime {
         let shown = (self.now)();
         let mut state = self.state.lock();
         state.next += 1;
         state.owed.push_back(Owed {
             answer,
+            early_ok: false,
             taken_by_draw: false,
             taken,
             shown,
@@ -1483,22 +1553,99 @@ impl<A: Answer> PresentAnswers<A> {
         if drawing.is_empty() {
             return;
         }
-        let drawn = ((self.now)(), how);
-        let mut state = self.state.lock();
-        if let Some(reads) = drawing.reads
-            && let Some(i) = state.reading.iter().position(|&r| r == reads)
+        let at = (self.now)();
+        let drawn = (at, how);
+        let timed = log::log_enabled!(target: TIMING, log::Level::Debug);
+        let summed = super::summary::on();
+        let mut answers = Vec::new();
+        let mut timings = Vec::new();
+        let mut summary = Vec::new();
         {
-            state.reading.swap_remove(i);
-        }
-        let front = state.next - state.owed.len().to_u64();
-        for number in drawing.took {
-            if let Some(owed) = number
-                .checked_sub(front)
-                .and_then(|i| state.owed.get_mut(i.to_usize()))
-                && owed.drawn.is_none()
+            let mut state = self.state.lock();
+            if let Some(reads) = drawing.reads
+                && let Some(i) = state.reading.iter().position(|&r| r == reads)
             {
-                owed.drawn = Some(drawn);
+                state.reading.swap_remove(i);
             }
+            let front = state.next - state.owed.len().to_u64();
+            for number in drawing.took {
+                if let Some(owed) = number
+                    .checked_sub(front)
+                    .and_then(|i| state.owed.get_mut(i.to_usize()))
+                    && owed.drawn.is_none()
+                {
+                    owed.drawn = Some(drawn);
+                }
+            }
+            Self::drain_early(
+                &mut state,
+                at,
+                timed,
+                summed,
+                &mut answers,
+                &mut timings,
+                &mut summary,
+            );
+        }
+        Self::finish_answers(answers, timings, summary, at);
+    }
+
+    /// Pops front `owed` entries that allow early answering (`early_ok`) and are not held behind
+    /// any active window draw (`state.reading`). Preserves strict FIFO answer ordering.
+    fn drain_early(
+        state: &mut AnswersState<A>,
+        at: MonoTime,
+        timed: bool,
+        summed: bool,
+        answers: &mut Vec<A>,
+        timings: &mut Vec<Timing>,
+        summary: &mut Vec<(MonoTime, MonoTime)>,
+    ) {
+        let now = state.refreshes;
+        let held_after = state.reading.iter().copied().min();
+        let mut number = state.next - state.owed.len().to_u64();
+        while state.owed.front().is_some_and(|o| o.early_ok)
+            && held_after.is_none_or(|r| number <= r)
+        {
+            if let Some(owed) = state.owed.pop_front() {
+                if summed {
+                    summary.push((owed.taken.at, owed.shown));
+                }
+                if timed {
+                    timings.push(Timing {
+                        taken: owed.taken,
+                        shown: owed.shown,
+                        window: true,
+                        taken_by_draw: owed.taken_by_draw,
+                        drawn: owed.drawn,
+                        refresh: now,
+                        at,
+                    });
+                }
+                answers.push(owed.answer);
+            }
+            number += 1;
+        }
+        if !answers.is_empty() || state.owed.is_empty() {
+            state.held = None;
+        }
+    }
+
+    /// Delivers popped answers outside the lock, then logs debug timing and updates summary.
+    fn finish_answers(
+        answers: Vec<A>,
+        timings: Vec<Timing>,
+        summary: Vec<(MonoTime, MonoTime)>,
+        at: MonoTime,
+    ) {
+        for answer in answers {
+            answer.answer_ok();
+        }
+        for timing in timings {
+            timing.log();
+        }
+        for (taken, shown) in summary {
+            super::summary::answered(taken, shown, at);
         }
     }
 
@@ -1715,6 +1862,64 @@ mod tests {
                 assert_eq!(at, shown + 1, "frame {frame}'s answer");
             }
         }
+    }
+
+    /// An early-answerable present (modeling `SET_VBLANK == 0`) answers immediately on `show`
+    /// when no earlier window draw holds `state.reading`, and when an earlier draw IS active,
+    /// waits until that draw calls `let_go` — releasing immediately without waiting for `refreshed`.
+    #[test]
+    fn early_answer_releases_on_show_and_respects_active_draws() {
+        struct EarlyRecorded {
+            frame: usize,
+            log: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Answer for EarlyRecorded {
+            fn answer_ok(self) {
+                self.log.lock().push(self.frame);
+            }
+            fn early_answer_allowed(&self) -> bool {
+                true
+            }
+        }
+
+        let answers = PresentAnswers::<EarlyRecorded>::default();
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        // Frame 0 with no active draw: answered immediately on `shown`, before any `refreshed`.
+        answers.shown(
+            EarlyRecorded {
+                frame: 0,
+                log: Arc::clone(&log),
+            },
+            answers.taken(),
+        );
+        assert_eq!(*log.lock(), [0]);
+
+        // Window begins drawing frame 0 (reads = Some(0)).
+        let draw0 = answers.drawn();
+
+        // Frame 1 arrives while draw0 is still reading frame 0's surface: MUST wait so guest
+        // cannot overwrite frame 0's surface yet!
+        answers.shown(
+            EarlyRecorded {
+                frame: 1,
+                log: Arc::clone(&log),
+            },
+            answers.taken(),
+        );
+        assert_eq!(
+            *log.lock(),
+            [0],
+            "frame 1 must wait while draw0 reads frame 0"
+        );
+
+        // As soon as draw0 lets go (scheduled), frame 1 is answered immediately with no refresh!
+        answers.let_go(draw0, LetGo::Scheduled);
+        assert_eq!(
+            *log.lock(),
+            [0, 1],
+            "frame 1 must answer immediately on let_go without waiting for RefreshGrid"
+        );
     }
 
     /// The refreshes [`one_queue`] runs, and the ticks of the GPU's queue from one to the next.
@@ -2309,5 +2514,65 @@ mod tests {
                 "its last part's GPU end unknown, its handler's entry unknown,",
             ],
         );
+    }
+
+    /// While a display's panel is off (`shown_asleep`), even presents whose guest has
+    /// `SET_VBLANK == 0` (`early_answer_allowed() == true`) are NOT answered immediately; they
+    /// wait in FIFO order for the refresh thread's throttled asleep tick (`refreshed`), stopping
+    /// panel-off 120–160 FPS guest compositor spin.
+    #[test]
+    fn asleep_present_waits_for_refresh_even_when_early_answer_allowed() {
+        struct EarlyAnswer {
+            frame: usize,
+            log: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Answer for EarlyAnswer {
+            fn answer_ok(self) {
+                self.log.lock().push(self.frame);
+            }
+            fn early_answer_allowed(&self) -> bool {
+                true
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let answers = PresentAnswers::<EarlyAnswer>::default();
+
+        // While asleep, early_answer_allowed() must NOT release immediately.
+        let t1 = answers.taken();
+        answers.shown_asleep(
+            EarlyAnswer {
+                frame: 1,
+                log: Arc::clone(&log),
+            },
+            t1,
+        );
+        let t2 = answers.taken();
+        answers.shown_asleep(
+            EarlyAnswer {
+                frame: 2,
+                log: Arc::clone(&log),
+            },
+            t2,
+        );
+        assert!(
+            log.lock().is_empty(),
+            "asleep presents must wait for the 1 Hz asleep refresh tick"
+        );
+
+        // Next asleep refresh tick answers them in strict FIFO order.
+        answers.refreshed(Duration::from_secs(1));
+        assert_eq!(*log.lock(), vec![1, 2]);
+
+        // Once awake again, normal shown() with early_answer_allowed() still answers immediately.
+        let t3 = answers.taken();
+        answers.shown(
+            EarlyAnswer {
+                frame: 3,
+                log: Arc::clone(&log),
+            },
+            t3,
+        );
+        assert_eq!(*log.lock(), vec![1, 2, 3]);
     }
 }

@@ -1131,6 +1131,9 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 }
                 decoder.set_view_imports(imports);
             }
+            if let Some(run_imports) = platform.view_run_imports() {
+                decoder.set_view_run_imports(run_imports);
+            }
             // Each texture over a device cache is a view of its shape's image, the platform's
             // (`ApiPlatform::shape_image`, `decode::surface_shapes`).
             let in_place = Arc::clone(&platform);
@@ -1363,6 +1366,11 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let cursors: Vec<Arc<HostCursor>> = (0..count)
                 .map(|display| Arc::new(HostCursor::new(&platform, &config.callbacks, display)))
                 .collect();
+            let cb_pieces_flag = if cb_pieces_enabled(unified_memory) {
+                RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES
+            } else {
+                0
+            };
             let features_ext = RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES
                 | RGFX_FEATURE_EXT_DISPLAY_RATE
                 | RGFX_FEATURE_EXT_STOP_REQUEST
@@ -1370,7 +1378,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 | RGFX_FEATURE_EXT_TEXTURE_CREATOR
                 | RGFX_FEATURE_EXT_RESUMED
                 | RGFX_FEATURE_EXT_PIPELINE_AWAIT
-                | RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES
+                | cb_pieces_flag
                 | managed_features(unified_memory)
                 // A device of one memory may make an image in place over the guest's
                 // pages it imports by copying the bytes out and back, so it offers the hold that
@@ -1498,8 +1506,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     Box::new(move |scanout: &Scanout| known.import(scanout)) as ImportScanout
                 });
                 let cursor = Arc::clone(&cursors[display]);
-                let slot = ScreenSlot::new(screen, cursor, import);
-                let slot = Arc::new(slot.sleeping(Arc::clone(&sleeps), display));
+                let slot = ScreenSlot::new(screen, cursor, import)
+                    .sleeping(Arc::clone(&sleeps), display)
+                    .presented_asleep(control.presented[display].asleep_flag());
+                let slot = Arc::new(slot);
                 let room = match config.connected_displays {
                     Some(_) => ScanoutRoom::connected(id),
                     None => ScanoutRoom::split(id, displays),
@@ -3349,6 +3359,10 @@ pub(crate) struct Presented<P: Platform> {
     /// The window while it is open: from its opening, at the device's start or its display's
     /// plug, to its display's unplug ([`GraphicsDevice::set_display_connected`]).
     window: Mutex<Option<Arc<Window>>>,
+    /// Whether this display's panel is currently off (`SET_DISPLAY_POWER(0)`): while off,
+    /// `Presented::show` keeps tracking the latest IOSurface and color and answers immediately
+    /// without requesting redundant black window frames.
+    asleep: Arc<AtomicBool>,
     /// A surface the sink could not draw was logged ([`Self::refuse_draw`]).
     refused: AtomicBool,
     /// The presents' answers, owed until the device's display shows them.
@@ -3388,6 +3402,7 @@ impl<P: Platform> Presented<P> {
             surface_id: AtomicU32::new(0),
             changes: AtomicU64::new(0),
             window: Mutex::new(None),
+            asleep: Arc::new(AtomicBool::new(false)),
             refused: AtomicBool::new(false),
             formats: Mutex::new(None),
             answers: PresentAnswers::new(now),
@@ -3395,6 +3410,11 @@ impl<P: Platform> Presented<P> {
             copies: OnceLock::new(),
             copy_view: Mutex::new(Weak::new()),
         }
+    }
+
+    /// Shared flag updated when this display's panel turns off or on (`SET_DISPLAY_POWER`).
+    fn asleep_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.asleep)
     }
 
     /// What the display shows changed: a present was shown, the colour was set, or a surface's
@@ -3783,6 +3803,25 @@ impl<P: Platform> Presented<P> {
             .as_ref()
             .is_some_and(|hold| hold.hand_over_if_awaited());
         let window = self.window.lock().clone();
+        if self.asleep.load(Ordering::Acquire) {
+            // While the panel is off (`SET_DISPLAY_POWER(0)`), keep tracking the latest surface
+            // and color for instant wake, suppress redundant black frames on the window render
+            // thread, and hold the present answer for the refresh thread's 1 Hz asleep tick
+            // (`shown_asleep`) so the guest compositor cannot spin at full 120–160 FPS behind a
+            // dark screen. Headless displays (no window) keep answering immediately.
+            if let Some(window) = window {
+                let shown = self.answers.shown_asleep(answer, taken);
+                if let Some(stamped) = stamped {
+                    stamped.stamps.shown(taken.at(), shown);
+                }
+                if handed {
+                    window.look_now();
+                }
+            } else {
+                self.answers.answered_at_show(answer, taken);
+            }
+            return hold;
+        }
         match window {
             Some(window) => {
                 let shown = self.answers.shown(answer, taken);
@@ -3882,6 +3921,7 @@ impl<P: Platform> Presented<P> {
     /// middle of a fade would leave the window black, with no transaction left to undo it. The
     /// guest's next transaction that sets a stage sets it again.
     fn reset(&self) {
+        self.asleep.store(false, Ordering::Release);
         {
             let mut color = self.color.lock();
             *color = (color.0.wrapping_add(1), Arc::default());
@@ -4901,7 +4941,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             // earlier one, which is held off until the view is made (`decode::surface_pages`, "An
             // import over pages imported already"); outside the reset gate too.
             let held = (me.imports_write)
-                .then(|| me.decoder().imports_anew_and_importers(&pages, &runs, flags))
+                .then(|| {
+                    me.decoder()
+                        .imports_anew_and_importers(&pages, &runs, flags)
+                })
                 .flatten()
                 .map(|(over, contexts)| {
                     let contexts = me.hold_importers(&contexts);
@@ -7957,6 +8000,8 @@ fn scale_in_120ths(scale: f64) -> u32 {
 pub(crate) struct WindowScreen {
     /// The window.
     window: Arc<Window>,
+    /// Fixed guest mode requested for a titled Windows window (`REIMS_VGPU_KEEP_GUEST_MODE=1`).
+    windowed_mode: Option<(u16, u16)>,
     /// What it shows.
     shown: Arc<Shown>,
     /// Whether it shows a presented surface in place of the scanout ([`Presented`]).
@@ -8211,6 +8256,8 @@ struct ScreenSlot {
     wake: OnceLock<ScreenWake>,
     /// The displays' sleep, which this one's is part of, and its number among them.
     sleeps: Option<(Arc<Sleeps>, usize)>,
+    /// Mirrors panel-off state into [`Presented`] so sleeping displays suppress black redraws.
+    presented_asleep: Option<Arc<AtomicBool>>,
 }
 
 /// Whether every display of the guest sleeps, for who is told of it ([`Sleeps::tell`]). A display
@@ -8303,6 +8350,7 @@ impl ScreenSlot {
             import,
             wake: OnceLock::new(),
             sleeps: None,
+            presented_asleep: None,
         }
     }
 
@@ -8310,6 +8358,14 @@ impl ScreenSlot {
     fn sleeping(self, sleeps: Arc<Sleeps>, display: usize) -> ScreenSlot {
         ScreenSlot {
             sleeps: Some((sleeps, display)),
+            ..self
+        }
+    }
+
+    /// Links `presented_asleep` so `Screen::power` updates [`Presented::asleep`].
+    fn presented_asleep(self, presented_asleep: Arc<AtomicBool>) -> ScreenSlot {
+        ScreenSlot {
+            presented_asleep: Some(presented_asleep),
             ..self
         }
     }
@@ -8431,6 +8487,9 @@ impl Screen for ScreenSlot {
     }
 
     fn power(&self, on: bool) {
+        if let Some(asleep) = &self.presented_asleep {
+            asleep.store(!on, Ordering::Release);
+        }
         self.cursor.power(on);
         let mut state = self.state.lock();
         state.on = Some(on);
@@ -8491,6 +8550,24 @@ impl WindowScreen {
             }
             None => config.mode.unwrap_or((1920, 1080)),
         };
+        // Keep the guest's requested desktop independent of the room Windows leaves for chrome.
+        // The drawable and the pointer continue to use the fitted layout.
+        static FIXED: OnceLock<bool> = OnceLock::new();
+        let windowed_mode = config
+            .mode
+            .filter(|&(w, h)| {
+                cfg!(windows)
+                    && w > 0
+                    && h > 0
+                    && *FIXED.get_or_init(|| {
+                        std::env::var_os("REIMS_VGPU_KEEP_GUEST_MODE").as_deref()
+                            == Some("1".as_ref())
+                    })
+            })
+            .map(|_| first);
+        if let Some((w, h)) = windowed_mode {
+            log::info!("display {port}: windowed guest mode {w}x{h} follows the configured size");
+        }
         let window = Window::new(config, port, reims_vgpu_window::handle::title(port));
         window.offered_mode(first.0, first.1);
         let shown = Arc::clone(shown);
@@ -8515,6 +8592,7 @@ impl WindowScreen {
         let presented = Arc::clone(presented);
         let screen = WindowScreen {
             window: Arc::clone(&window),
+            windowed_mode,
             shown,
             shows_surface: Box::new(move || presented.shows_surface()),
             refresh_mhz,
@@ -8658,6 +8736,36 @@ fn hz_to_mhz(hz: f64) -> u32 {
     mhz
 }
 
+/// Size to advertise before applying mode steps. A titled window may keep its initial guest size
+/// across host resizes (`REIMS_VGPU_KEEP_GUEST_MODE=1`); a full-screen window uses its screen.
+fn window_mode_pixels(
+    pixels: (u64, u64),
+    windowed_mode: Option<(u16, u16)>,
+    fills: bool,
+) -> (u64, u64) {
+    match windowed_mode {
+        Some((width, height)) if !fills => (u64::from(width), u64::from(height)),
+        _ => pixels,
+    }
+}
+
+/// Whether to advertise `RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES` to the guest.
+///
+/// On fast discrete GPUs (`!unified_memory`), piecewise 32 KiB flushing triggers ~305/s
+/// `RgfxEncoder::grow`/`sendPiece` flushes, IOKit `SubmitBatch` traps, extra BAR4 doorbells, and
+/// `2x` `thread_info()` Mach traps per command buffer inside WindowServer. Disabling it on
+/// discrete GPUs keeps command buffers coalesced into a single submission; override explicitly via
+/// `REIMS_VGPU_CB_PIECES=1` (force on) or `0` (force off).
+fn cb_pieces_enabled(unified_memory: bool) -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| match std::env::var_os("REIMS_VGPU_CB_PIECES") {
+        Some(v) if v == "1" => Some(true),
+        Some(v) if v == "0" => Some(false),
+        _ => None,
+    });
+    forced.unwrap_or(unified_memory || cfg!(test))
+}
+
 impl Screen for WindowScreen {
     /// The window's size in pixels as last drawn into, else the mode it opened for, its width
     /// rounded down to a multiple of 16 and its height to even ([`geometry::offered_mode`]), or
@@ -8679,7 +8787,9 @@ impl Screen for WindowScreen {
             },
             |d| d.pixels,
         );
-        let (width, height) = match (self.window.shape(), self.window.filled_screen()) {
+        let filled = self.window.filled_screen();
+        let pixels = window_mode_pixels(pixels, self.windowed_mode, filled.is_some());
+        let (width, height) = match (self.window.shape(), filled) {
             (Some(shape), _) => geometry::offered_mode_shaped(pixels, shape),
             (None, Some(screen)) => geometry::offered_mode_filling(
                 pixels,

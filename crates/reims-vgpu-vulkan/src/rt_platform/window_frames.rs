@@ -114,13 +114,13 @@ impl WindowFrames {
         }
     }
 
-    /// Has `command_buffer` hand `frame` over once it has run ([`RtSwapchain::encode_ready`]);
-    /// through Direct3D it has nothing to encode, as the present waits for its end.
+    /// Has `command_buffer` hand `frame` over once it has run ([`RtSwapchain::encode_ready`],
+    /// `DirectWindow::encode_ready`).
     pub fn encode_ready(&self, frame: Frame, command_buffer: &RtCommandBuffer) -> bool {
         match self {
             WindowFrames::Swapchain(frames) => frames.encode_ready(frame, command_buffer),
             #[cfg(windows)]
-            WindowFrames::Direct(_) => true,
+            WindowFrames::Direct(frames) => frames.encode_ready(command_buffer),
         }
     }
 

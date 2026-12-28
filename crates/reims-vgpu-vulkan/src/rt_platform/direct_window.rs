@@ -72,8 +72,8 @@ pub mod asks;
 mod screen;
 
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ash::vk;
 use metal2vulkan_runtime as rt;
@@ -85,16 +85,20 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
     ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionEffectGroup,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH, DXGI_SHARED_RESOURCE_READ,
-    DXGI_SHARED_RESOURCE_WRITE, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory4, IDXGIResource1,
-    IDXGISwapChain3,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MWA_NO_ALT_ENTER,
+    DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SHARED_RESOURCE_READ,
+    DXGI_SHARED_RESOURCE_WRITE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory4, IDXGIResource1, IDXGISwapChain3,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface as _, PCWSTR};
@@ -123,6 +127,118 @@ pub const GIVEN_UP_CODE: &str = "direct-window-given-up";
 
 /// The swapchain's buffers: one shown, one that waits, and one a frame is copied into.
 const BUFFERS: u32 = 3;
+
+/// Selected Windows display presentation path (`REIMS_VGPU_DISPLAY_PATH=dcomp|dcomp-flip|copy|vulkan`,
+/// with legacy `REIMS_VGPU_DESKTOP_COPY=1` mapped to `Copy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayPath {
+    /// Automatic: probe the Vulkan driver once and use `DirectWindow` (`DcompFlip`) only where
+    /// the Vulkan driver itself copies into GDI.
+    Auto,
+    /// Zero-copy `Composed: Flip` via `CreateSwapChainForComposition` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`,
+    /// `SetMaximumFrameLatency(1)`, `Present(1, 0)`) with a non-MPO `IDCompositionEffectGroup`
+    /// (`SetOpacity(254.0 / 255.0)`) so DWM stays in zero-copy `Composed: Flip` without promoting
+    /// to `Independent Flip` (zero GDI copy, zero `SI=1 -> SI=0/Tear=1` focus-gain white flash).
+    Dcomp,
+    /// Flip-model `CreateSwapChainForComposition` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`,
+    /// `SetMaximumFrameLatency(1)`, `Present(1, 0)`, `AllowsTearing=0`) without the MPO-blocking
+    /// opacity effect: lets Windows promote to `Independent Flip` while staying strictly at
+    /// `SyncInterval=1, AllowsTearing=0`.
+    DcompFlip,
+    /// Legacy windowed `DXGI_SWAP_EFFECT_DISCARD` (`Composed: Copy with GPU GDI`) fallback.
+    Copy,
+    /// Force Vulkan `RtSwapchain` directly, skipping the driver probe.
+    Vulkan,
+}
+
+/// Which Direct3D 11 / DXGI mode a [`DirectWindow`] creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectMode {
+    /// Zero-copy `Composed: Flip` (blocks MPO promotion via `IDCompositionEffectGroup`).
+    DcompComposed,
+    /// Flip-model `CreateSwapChainForComposition` (allows MPO `Independent Flip` at `SI=1`).
+    DcompFlip,
+    /// Windowed `DXGI_SWAP_EFFECT_DISCARD` copy (`Composed: Copy with GPU GDI`).
+    DesktopCopy,
+}
+
+impl DirectMode {
+    fn name(self) -> &'static str {
+        match self {
+            DirectMode::DcompComposed => "dcomp",
+            DirectMode::DcompFlip => "dcomp-flip",
+            DirectMode::DesktopCopy => "copy",
+        }
+    }
+}
+
+/// Parses `REIMS_VGPU_DISPLAY_PATH` (and legacy `REIMS_VGPU_DESKTOP_COPY=1`).
+pub(crate) fn display_path() -> DisplayPath {
+    static PATH: OnceLock<DisplayPath> = OnceLock::new();
+    *PATH.get_or_init(|| {
+        parse_display_path(
+            std::env::var("REIMS_VGPU_DISPLAY_PATH").ok().as_deref(),
+            std::env::var_os("REIMS_VGPU_DESKTOP_COPY").as_deref() == Some("1".as_ref()),
+        )
+    })
+}
+
+fn parse_display_path(raw: Option<&str>, legacy_copy: bool) -> DisplayPath {
+    if let Some(val) = raw.map(str::trim) {
+        if val.eq_ignore_ascii_case("dcomp") || val.eq_ignore_ascii_case("composed") {
+            return DisplayPath::Dcomp;
+        }
+        if val.eq_ignore_ascii_case("dcomp-flip") || val.eq_ignore_ascii_case("direct") {
+            return DisplayPath::DcompFlip;
+        }
+        if val.eq_ignore_ascii_case("copy") || val.eq_ignore_ascii_case("gdi") {
+            return DisplayPath::Copy;
+        }
+        if val.eq_ignore_ascii_case("vulkan") || val.eq_ignore_ascii_case("vk") {
+            return DisplayPath::Vulkan;
+        }
+        if val.eq_ignore_ascii_case("auto") || val.is_empty() {
+            return if legacy_copy {
+                DisplayPath::Copy
+            } else {
+                DisplayPath::Auto
+            };
+        }
+        log::warn!(
+            target: TARGET,
+            "ignoring unknown REIMS_VGPU_DISPLAY_PATH={val:?} (expected dcomp|dcomp-flip|copy|vulkan|auto)"
+        );
+    }
+    if legacy_copy {
+        DisplayPath::Copy
+    } else {
+        DisplayPath::Auto
+    }
+}
+
+impl DisplayPath {
+    fn direct_mode(self) -> DirectMode {
+        match self {
+            DisplayPath::Dcomp => DirectMode::DcompComposed,
+            DisplayPath::Copy => DirectMode::DesktopCopy,
+            DisplayPath::Auto | DisplayPath::DcompFlip | DisplayPath::Vulkan => {
+                DirectMode::DcompFlip
+            }
+        }
+    }
+}
+
+fn buffers(blit: bool) -> u32 {
+    if blit { 1 } else { BUFFERS }
+}
+
+fn chain_flags(blit: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if blit {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    } else {
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    }
+}
 
 /// The frames' format, the first a window's Vulkan swapchain takes too (`crate::swapchain`).
 const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
@@ -225,6 +341,13 @@ struct Picture {
 /// A refresh of a screen whose rate is not known, in nanoseconds.
 const REFRESH: u64 = 16_666_667;
 
+/// Refresh-period threshold (9 ms, ~111 Hz) below which `DirectWindow` keeps flip-model frames
+/// continuously pipelined through the 3-picture `Ahead` thread instead of toggling between
+/// synchronous `wait_until_completed()` lockstep on the render thread and `Ahead` mode.
+/// Prevents 120–240 Hz VBlank misses from `behind` mode thrashing and `ahead.idle()` pipeline
+/// drains while adding zero latency when guest frame time exceeds the GPU draw.
+const HIGH_REFRESH_NS: u64 = 9_000_000;
+
 /// Whether the next frame is drawn ahead of its turn (the module doc), after one whose draw took
 /// `spent` nanoseconds on a screen that refreshes every `refresh`, 0 where that is not known, and
 /// was itself drawn ahead or not (`was`): draws near the limit do not go back and forth.
@@ -245,6 +368,10 @@ pub struct DirectWindow {
     event: OwnedHandle,
     /// What the frames reach the screen by.
     screen: Arc<Mutex<Screen>>,
+    /// Whether this window uses the legacy windowed DXGI copy (`DXGI_SWAP_EFFECT_DISCARD`).
+    blit: bool,
+    /// Completion notification for a `blit` frame, sent on rt's completion thread.
+    ready: Mutex<Option<std::sync::mpsc::Receiver<bool>>>,
     /// What shows the frames drawn ahead of their turn, from the first one on.
     ahead: Option<Ahead>,
     /// The frames' textures, of one size: the first from the first frame on, the others from the
@@ -332,6 +459,23 @@ impl DirectWindow {
         device: &RtObj<RtDevice>,
         window: *mut std::ffi::c_void,
     ) -> Result<DirectWindow, Refused> {
+        // SAFETY: the caller's contract on `window`.
+        unsafe { Self::new_with_mode(device, window, display_path().direct_mode()) }
+    }
+
+    /// Creates a [`DirectWindow`] over `window` in explicit [`DirectMode`] `mode`.
+    ///
+    /// # Safety
+    ///
+    /// `window` is a window of this process that lives longer than the value, and no other
+    /// [`DirectWindow`] is over it.
+    pub(crate) unsafe fn new_with_mode(
+        device: &RtObj<RtDevice>,
+        window: *mut std::ffi::c_void,
+        mode: DirectMode,
+    ) -> Result<DirectWindow, Refused> {
+        let blit = mode == DirectMode::DesktopCopy;
+        let block_mpo = mode == DirectMode::DcompComposed;
         let luid = (device.host_gpu().luid)
             .ok_or_else(|| Refused("the GPU names no DXGI adapter".to_owned()))?;
         let (d3d, context, factory) = open(luid)?;
@@ -358,57 +502,118 @@ impl DirectWindow {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: BUFFERS,
+            BufferCount: buffers(blit),
             // The one scaling a composition's swapchain takes. Its size is the window's, so
             // nothing is scaled.
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-                .0
-                .cast_unsigned(),
+            SwapEffect: if blit {
+                DXGI_SWAP_EFFECT_DISCARD
+            } else {
+                DXGI_SWAP_EFFECT_FLIP_DISCARD
+            },
+            AlphaMode: if blit {
+                DXGI_ALPHA_MODE_UNSPECIFIED
+            } else {
+                DXGI_ALPHA_MODE_IGNORE
+            },
+            Flags: chain_flags(blit).0.cast_unsigned(),
             ..DXGI_SWAP_CHAIN_DESC1::default()
         };
-        // SAFETY: a valid description, on the live device, with no output to keep to.
-        let swapchain =
-            unsafe { factory.CreateSwapChainForComposition(&d3d, &raw const desc, None) }
-                .and_then(|made| made.cast::<IDXGISwapChain3>())
-                .map_err(|e| refused("CreateSwapChainForComposition", &e))?;
-        // SAFETY: the swapchain was made with the waitable object's flag, and the handle the call
-        // gives is this value's to close.
-        let turn = unsafe {
-            (swapchain.SetMaximumFrameLatency(1))
-                .map_err(|e| refused("SetMaximumFrameLatency", &e))?;
-            let turn = swapchain.GetFrameLatencyWaitableObject();
-            if turn.is_invalid() {
-                return Err(Refused("no frame latency waitable object".to_owned()));
+        let (swapchain, layer) = if blit {
+            // SAFETY: this factory is private to this live device and HWND, with no fullscreen
+            // description or output restriction.
+            let made = unsafe {
+                factory
+                    .MakeWindowAssociation(
+                        HWND(window),
+                        DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES,
+                    )
+                    .map_err(|e| refused("MakeWindowAssociation", &e))?;
+                factory.CreateSwapChainForHwnd(&d3d, HWND(window), &raw const desc, None, None)
             }
-            OwnedHandle::from_raw_handle(turn.0)
-        };
-        let composed = |e| refused("DirectComposition", &e);
-        let dxgi: IDXGIDevice = d3d.cast().map_err(composed)?;
-        // SAFETY: the caller's window; the objects are live. Nothing shows before the commit that
-        // the first frame makes.
-        let (composition, target, visual) = unsafe {
-            let composition: IDCompositionDevice =
-                DCompositionCreateDevice(&dxgi).map_err(composed)?;
-            let target = (composition.CreateTargetForHwnd(HWND(window), true)).map_err(composed)?;
-            let visual = composition.CreateVisual().map_err(composed)?;
-            visual.SetContent(&swapchain).map_err(composed)?;
-            target.SetRoot(&visual).map_err(composed)?;
-            (composition, target, visual)
+            .and_then(|v| v.cast::<IDXGISwapChain3>())
+            .map_err(|e| refused("CreateSwapChainForHwnd", &e))?;
+            log::info!(
+                target: TARGET,
+                "window uses DXGI_SWAP_EFFECT_DISCARD windowed copy (Composed: Copy with GPU GDI)"
+            );
+            (made, None)
+        } else {
+            // SAFETY: a valid description, on the live device, with no output to keep to.
+            let swapchain =
+                unsafe { factory.CreateSwapChainForComposition(&d3d, &raw const desc, None) }
+                    .and_then(|made| made.cast::<IDXGISwapChain3>())
+                    .map_err(|e| refused("CreateSwapChainForComposition", &e))?;
+            // SAFETY: the swapchain was made with the waitable object's flag, and the handle the call
+            // gives is this value's to close.
+            let turn = unsafe {
+                (swapchain.SetMaximumFrameLatency(1))
+                    .map_err(|e| refused("SetMaximumFrameLatency", &e))?;
+                let turn = swapchain.GetFrameLatencyWaitableObject();
+                if turn.is_invalid() {
+                    return Err(Refused("no frame latency waitable object".to_owned()));
+                }
+                OwnedHandle::from_raw_handle(turn.0)
+            };
+            let composed = |e| refused("DirectComposition", &e);
+            let dxgi: IDXGIDevice = d3d.cast().map_err(composed)?;
+            // SAFETY: the caller's window; the objects are live. Nothing shows before the commit that
+            // the first frame makes.
+            let (composition, target, visual, effect) = unsafe {
+                let composition: IDCompositionDevice =
+                    DCompositionCreateDevice(&dxgi).map_err(composed)?;
+                let target =
+                    (composition.CreateTargetForHwnd(HWND(window), true)).map_err(composed)?;
+                let visual = composition.CreateVisual().map_err(composed)?;
+                visual.SetContent(&swapchain).map_err(composed)?;
+                let effect: Option<IDCompositionEffectGroup> = if block_mpo {
+                    // Attach a near-opaque effect group (254/255) on top of the opaque
+                    // DXGI_ALPHA_MODE_IGNORE flip-model swapchain: keeps VM pixels 100% immune
+                    // to guest alpha=0 while preventing Windows 11 DWM from promoting the visual
+                    // to an MPO Independent Flip plane (eliminating focus-gain SI=1->SI=0/Tear=1
+                    // white flashes with zero GDI redirection copy).
+                    let group = composition.CreateEffectGroup().map_err(composed)?;
+                    group.SetOpacity2(254.0 / 255.0).map_err(composed)?;
+                    visual.SetEffect(&group).map_err(composed)?;
+                    Some(group)
+                } else {
+                    None
+                };
+                target.SetRoot(&visual).map_err(composed)?;
+                (composition, target, visual, effect)
+            };
+            if block_mpo {
+                log::info!(
+                    target: TARGET,
+                    "window uses zero-copy DirectComposition flip-model (Composed: Flip, MPO blocked)"
+                );
+            } else {
+                log::info!(
+                    target: TARGET,
+                    "window uses DirectComposition flip-model (SyncInterval=1, AllowsTearing=0)"
+                );
+            }
+            (
+                swapchain,
+                Some(screen::Layer {
+                    turn,
+                    composition,
+                    _target: target,
+                    _visual: visual,
+                    _effect: effect,
+                }),
+            )
         };
         let screen = Screen {
             context,
             fence: fence.clone(),
             swapchain,
-            turn,
-            composition,
-            _target: target,
-            _visual: visual,
+            layer,
             over_window: false,
             copied: 0,
             taken: false,
+            mode_name: mode.name(),
+            pacing: super::swapchain::PresentPacingStats::default(),
         };
         Ok(DirectWindow {
             device: device.clone_ref(),
@@ -416,6 +621,8 @@ impl DirectWindow {
             fence,
             event,
             screen: Arc::new(Mutex::new(screen)),
+            blit,
+            ready: Mutex::new(None),
             ahead: None,
             pictures: [const { None }; PICTURES],
             at: 0,
@@ -469,8 +676,11 @@ impl DirectWindow {
         if let Some(spent) = self.ahead.as_ref().and_then(Ahead::spent) {
             self.behind = behind(self.behind, spent, self.refresh);
         }
-        self.early = self.behind && self.extent() == Some(size);
-        if self.early {
+        let same_size = self.pictures.iter().flatten().any(|p| p.size == size);
+        let recycle = self.blit && same_size;
+        let high_refresh = self.refresh > 0 && self.refresh <= HIGH_REFRESH_NS;
+        self.early = !self.blit && (self.behind || high_refresh) && self.extent() == Some(size);
+        if self.early || recycle {
             // The texture whose frame was drawn the longest ago, once it was shown.
             if std::mem::take(&mut self.used) {
                 self.at = (self.at + 1) % PICTURES;
@@ -586,11 +796,11 @@ impl DirectWindow {
         // one is held; the flags are those it was made with.
         unsafe {
             self.screen.lock().swapchain.ResizeBuffers(
-                BUFFERS,
+                buffers(self.blit),
                 width,
                 height,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                chain_flags(self.blit),
             )
         }
         .map_err(|e| refused("ResizeBuffers", &e))
@@ -686,6 +896,22 @@ impl DirectWindow {
         texture
     }
 
+    /// Before commit, arm a completion notification on rt's completion thread whenever the frame
+    /// will be handed to [`Ahead`] (`blit` or pipelined `early` frames), eliminating synchronous
+    /// `wait_until_completed()` polling on both the render thread and the `Ahead` thread.
+    pub(super) fn encode_ready(&self, command: &RtCommandBuffer) -> bool {
+        if !self.blit && !self.early {
+            *self.ready.lock() = None;
+            return true;
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let armed = command.rt().add_completed_handler(move |ended| {
+            let _ = sender.try_send(ended.status() == rt::CommandBufferStatus::Completed);
+        });
+        *self.ready.lock() = armed.is_ok().then_some(receiver);
+        armed.is_ok()
+    }
+
     /// Presents the frame `command_buffer` drew, committed: waits for the draw to end (the module
     /// doc, "The wait for the draw's end"), then copies the texture into the swapchain and
     /// presents that. A frame drawn ahead of its turn is handed to the thread that does so once
@@ -701,7 +927,7 @@ impl DirectWindow {
             return Present::Nothing;
         }
         self.used = true;
-        let presented = if self.early {
+        let presented = if self.blit || self.early {
             self.hand(raw)
         } else {
             let drawing = trace::now();
@@ -710,9 +936,11 @@ impl DirectWindow {
                 Ended::Failed => return Present::Unshown,
                 Ended::Lost => return Present::Nothing,
             }
-            let spent = trace::now().saturating_sub(self.began);
+            let drew = trace::now();
+            let draw_wait_ns = drew.saturating_sub(drawing);
+            let spent = drew.saturating_sub(self.began);
             self.behind = behind(self.behind, spent, self.refresh);
-            self.show(drawing)
+            self.show(drawing, draw_wait_ns)
         };
         match presented {
             Ok(()) => Present::Taken,
@@ -731,16 +959,30 @@ impl DirectWindow {
     }
 
     /// Shows the frame, whose draw has ended and was waited for from `drawing`.
-    fn show(&mut self, drawing: u64) -> Result<(), Refused> {
+    fn show(&mut self, drawing: u64, draw_wait_ns: u64) -> Result<(), Refused> {
         let shared = self.drawn_into()?.shared.clone();
-        let copied = self.screen.lock().show(&shared, drawing)?;
+        let copied = self.screen.lock().show(&shared, drawing, draw_wait_ns)?;
         self.drawn_into()?.copied = copied;
         Ok(())
     }
 
     /// Hands the frame, which `command_buffer` draws, to the thread that shows it at its turn.
     fn hand(&mut self, command_buffer: &rt::CommandBuffer) -> Result<(), Refused> {
+        let ready = if self.blit {
+            Some(
+                self.ready
+                    .lock()
+                    .take()
+                    .ok_or_else(|| Refused("no desktop copy completion".to_owned()))?,
+            )
+        } else {
+            // Opportunistically use the completion handler armed by `encode_ready` on pipelined
+            // flip-model frames; synthetic callers that skip `encode_ready` fall back cleanly to
+            // `drawn()`.
+            self.ready.lock().take()
+        };
         let frame = Drawn {
+            ready,
             command_buffer: command_buffer.clone(),
             shared: self.drawn_into()?.shared.clone(),
             at: self.at,
@@ -1019,6 +1261,110 @@ mod tests {
             })
             .count();
         assert_eq!(said, 1);
+        drop(window);
+        drop(platform);
+    }
+
+    #[test]
+    fn display_path_parsing_covers_all_modes_and_legacy_copy() {
+        assert_eq!(parse_display_path(None, false), DisplayPath::Auto);
+        assert_eq!(parse_display_path(None, true), DisplayPath::Copy);
+        assert_eq!(parse_display_path(Some("auto"), true), DisplayPath::Copy);
+        assert_eq!(parse_display_path(Some("dcomp"), false), DisplayPath::Dcomp);
+        assert_eq!(
+            parse_display_path(Some("COMPOSED"), false),
+            DisplayPath::Dcomp
+        );
+        assert_eq!(
+            parse_display_path(Some("dcomp-flip"), false),
+            DisplayPath::DcompFlip
+        );
+        assert_eq!(parse_display_path(Some("copy"), false), DisplayPath::Copy);
+        assert_eq!(
+            parse_display_path(Some("vulkan"), true),
+            DisplayPath::Vulkan
+        );
+        assert_eq!(
+            parse_display_path(Some("unknown"), false),
+            DisplayPath::Auto
+        );
+    }
+
+    /// Both the zero-copy `DcompComposed` (MPO-blocked `Composed: Flip`) and legacy `DesktopCopy`
+    /// (`Composed: Copy with GPU GDI`) modes create, render, reuse, and resize cleanly on Vulkan.
+    #[test]
+    fn dcomp_composed_and_desktop_copy_modes_render_and_resize_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        for mode in [DirectMode::DcompComposed, DirectMode::DesktopCopy] {
+            let under = HiddenWindow::new((64, 48));
+            // SAFETY: `under` outlives `window` inside this loop iteration.
+            let mut window = unsafe { DirectWindow::new_with_mode(&device, under.handle(), mode) }
+                .expect("DirectWindow mode creation");
+            for size in [(64, 48), (64, 48), (80, 40)] {
+                window.behind = false;
+                take(&mut window, size);
+                let texture = window.texture().expect("the frame's texture");
+                let drawn = asks::cleared(&window.device, texture, |cb| window.encode_ready(cb))
+                    .expect("a clear");
+                assert_eq!(window.present(&drawn), Present::Taken, "{mode:?} {size:?}");
+                if mode == DirectMode::DesktopCopy {
+                    shown(&window);
+                }
+                let [red, green, blue] = asks::COLOUR;
+                let seen = pixels(&window);
+                assert_eq!(seen.len() as u64, size.0 * size.1);
+                assert!(seen.iter().all(|p| *p == [blue, green, red, 255]));
+            }
+            drop(window);
+        }
+        drop(platform);
+    }
+
+    /// At high refresh rates (`<= 9 ms`, e.g. 160 Hz = 6.25 ms), `DcompComposed` stays smoothly
+    /// pipelined through the 3-picture `Ahead` thread using `encode_ready` completion callbacks
+    /// without oscillating back into render-thread `wait_until_completed()` lockstep, records
+    /// `PresentPacingStats`, and preserves pixel-exact output across 18 frames and a resize.
+    #[test]
+    fn dcomp_composed_high_refresh_pipelines_ahead_with_pacing_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let under = HiddenWindow::new((64, 48));
+        // SAFETY: `under` outlives `window`.
+        let mut window =
+            unsafe { DirectWindow::new_with_mode(&device, under.handle(), DirectMode::DcompComposed) }
+                .expect("DcompComposed creation");
+        window.set_refresh(6_250_000); // 160 Hz
+        let mut slots = Vec::new();
+        for frame in 0..18 {
+            take(&mut window, (64, 48));
+            assert_eq!(window.early, frame > 0, "frame {frame} should pipeline ahead at 160 Hz");
+            slots.push(window.at);
+            let texture = window.texture().expect("frame texture");
+            let drawn = asks::cleared(&window.device, texture, |cb| window.encode_ready(cb))
+                .expect("a clear");
+            assert_eq!(window.present(&drawn), Present::Taken, "frame {frame}");
+        }
+        shown(&window);
+        assert_eq!(slots[..6], [0, 1, 2, 0, 1, 2]);
+        assert!(
+            window.screen.lock().pacing.presents() >= 14,
+            "DirectWindow pacing stats must count presented frames"
+        );
+        let [red, green, blue] = asks::COLOUR;
+        let seen = pixels(&window);
+        assert_eq!(seen.len(), 64 * 48);
+        assert!(seen.iter().all(|p| *p == [blue, green, red, 255]));
+        // Resize cleanly drains `Ahead` and rebuilds swapchain buffers.
+        take(&mut window, (80, 40));
+        assert!(!window.early);
+        let texture = window.texture().expect("resized texture");
+        let drawn = asks::cleared(&window.device, texture, |cb| window.encode_ready(cb))
+            .expect("a clear");
+        assert_eq!(window.present(&drawn), Present::Taken);
+        let seen = pixels(&window);
+        assert_eq!(seen.len(), 80 * 40);
+        assert!(seen.iter().all(|p| *p == [blue, green, red, 255]));
         drop(window);
         drop(platform);
     }
