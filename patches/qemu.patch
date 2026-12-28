@@ -2768,7 +2768,7 @@ index 9f07af581e5f7953b151486bf76243744a21660f..3dd95529849b0e2ee21016d483302df9
                      test_a_pcs_ram_is_taken_once_from_1_mib);
      g_test_add_func("/reims-ram-prefault/floor",
 diff --git a/tests/unit/test-util-sockets.c b/tests/unit/test-util-sockets.c
-index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..c1a4ca0e00d21bae5013839bba5e2cd058542767 100644
+index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..de05a9164e911832b27c2acd7352efb7f0a62e40 100644
 --- a/tests/unit/test-util-sockets.c
 +++ b/tests/unit/test-util-sockets.c
 @@ -20,6 +20,7 @@
@@ -2779,7 +2779,7 @@ index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..c1a4ca0e00d21bae5013839bba5e2cd0
  #include "qemu/sockets.h"
  #include "qapi/error.h"
  #include "socket-helpers.h"
-@@ -50,6 +51,80 @@ static void test_fd_is_socket_good(void)
+@@ -50,6 +51,127 @@ static void test_fd_is_socket_good(void)
      close(fd);
  }
 
@@ -2787,6 +2787,7 @@ index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..c1a4ca0e00d21bae5013839bba5e2cd0
 +typedef struct SocketPoll {
 +    Notifier notifier;
 +    GPollFD fds[2 * FD_SETSIZE + 1];
++    guint count;
 +    guint start;
 +    bool done;
 +} SocketPoll;
@@ -2798,12 +2799,12 @@ index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..c1a4ca0e00d21bae5013839bba5e2cd0
 +
 +    if (poll->state == MAIN_LOOP_POLL_FILL) {
 +        test->start = poll->pollfds->len;
-+        g_array_append_vals(poll->pollfds, test->fds, ARRAY_SIZE(test->fds));
++        g_array_append_vals(poll->pollfds, test->fds, test->count);
 +        return;
 +    }
 +    g_assert_cmpint(poll->state, ==, MAIN_LOOP_POLL_OK);
 +    memcpy(test->fds, &g_array_index(poll->pollfds, GPollFD, test->start),
-+           sizeof(test->fds));
++           test->count * sizeof(test->fds[0]));
 +    test->done = true;
 +}
 +
@@ -2822,6 +2823,7 @@ index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..c1a4ca0e00d21bae5013839bba5e2cd0
 +    struct timeval tv = { .tv_sec = 2 };
 +    fd_set readable;
 +
++    test.count = ARRAY_SIZE(test.fds);
 +    for (unsigned i = 0; i <= last; i++) {
 +        sockets[i] = qemu_socket(AF_INET, SOCK_DGRAM, 0);
 +        g_assert_cmpint(sockets[i], >=, 0);
@@ -2855,17 +2857,64 @@ index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..c1a4ca0e00d21bae5013839bba5e2cd0
 +        close(sockets[i]);
 +    }
 +}
++
++/* The same event mask is used for connecting and backpressured sockets. */
++static void test_socket_connect_result(void)
++{
++    struct sockaddr_in addr = {
++        .sin_family = AF_INET,
++        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++    };
++    struct sockaddr *sa = (struct sockaddr *)&addr;
++    socklen_t len = sizeof(addr);
++    int server = qemu_socket(AF_INET, SOCK_STREAM, 0);
++
++    g_assert_cmpint(server, >=, 0);
++    g_assert_cmpint(bind(server, sa, len), ==, 0);
++    g_assert_cmpint(getsockname(server, sa, &len), ==, 0);
++    for (int listening = 0; listening <= 1; listening++) {
++        SocketPoll test = { .notifier.notify = poll_sockets, .count = 1 };
++        int client = qemu_socket(AF_INET, SOCK_STREAM, 0);
++        WSAEVENT event = WSACreateEvent();
++        int rc;
++
++        g_assert_cmpint(client, >=, 0);
++        g_assert_true(event != WSA_INVALID_EVENT);
++        if (listening) {
++            g_assert_cmpint(listen(server, 1), ==, 0);
++        }
++        qemu_socket_select(client, event, FD_CONNECT, &error_abort);
++        rc = connect(client, sa, len);
++        g_assert_true(rc == 0 || errno == EINPROGRESS);
++        g_assert_cmpint(WaitForSingleObject(event, 10000), ==, WAIT_OBJECT_0);
++        test.fds[0].fd = _get_osfhandle(client);
++        test.fds[0].events = G_IO_OUT | G_IO_ERR;
++        main_loop_poll_add_notifier(&test.notifier);
++        main_loop_wait(true);
++        main_loop_poll_remove_notifier(&test.notifier);
++        g_assert_true(test.done);
++        g_assert_cmpint(test.fds[0].revents, ==,
++                        listening ? G_IO_OUT : G_IO_ERR);
++        g_assert_cmpint(WaitForSingleObject(event, 0), ==, WAIT_OBJECT_0);
++        qemu_socket_unselect(client, &error_abort);
++        WSACloseEvent(event);
++        close(client);
++    }
++    close(server);
++}
 +#endif
 +
  static int mon_fd = -1;
  static const char *mon_fdname;
  __thread Monitor *cur_mon;
-@@ -583,6 +658,8 @@ int main(int argc, char **argv)
+@@ -583,6 +705,10 @@ int main(int argc, char **argv)
                          test_socket_fd_pass_num_bad);
          g_test_add_func("/socket/fd-pass/num/nocli",
                          test_socket_fd_pass_num_nocli);
 +#else
 +        g_test_add_func("/util/socket/poll-batches", test_socket_poll_batches);
++        g_test_add_func("/util/socket/connect-result",
++                        test_socket_connect_result);
  #endif
      }
 
@@ -3048,24 +3097,39 @@ index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770
      g_test_add_func("/whpx-mmio/decode/refused", test_decode_refused);
      g_test_add_func("/whpx-mmio/effective-address", test_effective_address);
 diff --git a/util/main-loop.c b/util/main-loop.c
-index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a084565d43f67fdf57e4591cbd4988bf2aa782d7 100644
+index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a1e8d4ad1ba8517c2fdcb48e3e33e8573749cbf1 100644
 --- a/util/main-loop.c
 +++ b/util/main-loop.c
-@@ -445,53 +445,60 @@ void qemu_del_wait_object(HANDLE handle, WaitObjectFunc *func, void *opaque)
+@@ -445,53 +445,82 @@ void qemu_del_wait_object(HANDLE handle, WaitObjectFunc *func, void *opaque)
      }
  }
 
 -static int pollfds_fill(GArray *pollfds, fd_set *rfds, fd_set *wfds,
 -                        fd_set *xfds)
 +/*
++ * WinSock signals a refused nonblocking connect in exceptfds. A socket
++ * waiting only to write could also be an established connection with
++ * urgent data. Only report a refusal confirmed by FD_CONNECT. Leave
++ * slirp's shared wakeup event alone.
++ */
++static bool connect_refused(SOCKET fd)
+ {
+-    int nfds = -1;
+-    int i;
++    WSANETWORKEVENTS ev;
++
++    return WSAEnumNetworkEvents(fd, NULL, &ev) == 0 &&
++           (ev.lNetworkEvents & FD_CONNECT) &&
++           ev.iErrorCode[FD_CONNECT_BIT] == WSAECONNREFUSED;
++}
++
++/*
 + * Winsock's FD_SET silently ignores further sockets once the set is full.
 + * Every call is a nonblocking probe. Keep the original indices for clients
 + * such as slirp, which can append its UDP sockets after many TCP sockets.
 + */
 +static int pollfds_select(GPollFD *fds, guint count)
- {
--    int nfds = -1;
--    int i;
++{
 +    struct timeval tv0 = { 0 };
 +    fd_set rfds, wfds, xfds;
 +    int ret;
@@ -3092,9 +3156,10 @@ index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a084565d43f67fdf57e4591cbd4988bf
 -            nfds = MAX(nfds, fd);
 +            FD_SET(fd, &wfds);
          }
-         if (events & G_IO_PRI) {
+-        if (events & G_IO_PRI) {
 -            FD_SET(fd, xfds);
 -            nfds = MAX(nfds, fd);
++        if ((events & G_IO_PRI) || events == (G_IO_OUT | G_IO_ERR)) {
 +            FD_SET(fd, &xfds);
          }
      }
@@ -3117,6 +3182,7 @@ index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a084565d43f67fdf57e4591cbd4988bf
 -    for (i = 0; i < pollfds->len; i++) {
 -        GPollFD *pfd = &g_array_index(pollfds, GPollFD, i);
 -        int fd = pfd->fd;
++    ret = 0;
 +    for (guint i = 0; i < count; i++) {
 +        SOCKET fd = fds[i].fd;
          int revents = 0;
@@ -3130,17 +3196,24 @@ index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a084565d43f67fdf57e4591cbd4988bf
              revents |= G_IO_OUT;
          }
 -        if (FD_ISSET(fd, xfds)) {
+-            revents |= G_IO_PRI;
 +        if (FD_ISSET(fd, &xfds)) {
-             revents |= G_IO_PRI;
++            if (fds[i].events & G_IO_PRI) {
++                revents |= G_IO_PRI;
++            } else if (fds[i].events == (G_IO_OUT | G_IO_ERR) &&
++                       connect_refused(fd)) {
++                revents = G_IO_ERR;
++            }
          }
 -        pfd->revents = revents & pfd->events;
 +        fds[i].revents = revents & fds[i].events;
++        ret += fds[i].revents != 0;
      }
 +    return ret;
  }
 
  static int os_host_main_loop_wait(int64_t timeout)
-@@ -504,9 +511,6 @@ static int os_host_main_loop_wait(int64_t timeout)
+@@ -504,9 +533,6 @@ static int os_host_main_loop_wait(int64_t timeout)
      WaitObjects *w = &wait_objects;
      gint poll_timeout;
      int64_t poll_timeout_ns;
@@ -3150,7 +3223,7 @@ index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a084565d43f67fdf57e4591cbd4988bf
 
      g_main_context_acquire(context);
 
-@@ -520,18 +524,19 @@ static int os_host_main_loop_wait(int64_t timeout)
+@@ -520,18 +546,19 @@ static int os_host_main_loop_wait(int64_t timeout)
          return ret;
      }
 
@@ -3181,7 +3254,7 @@ index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a084565d43f67fdf57e4591cbd4988bf
      }
 
      g_main_context_prepare(context, &max_priority);
-@@ -578,7 +583,7 @@ static int os_host_main_loop_wait(int64_t timeout)
+@@ -578,7 +605,7 @@ static int os_host_main_loop_wait(int64_t timeout)
 
      g_main_context_release(context);
 

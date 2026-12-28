@@ -1993,6 +1993,24 @@ received zero of three replies within 330 ms apiece before the change,
 and all three after it. The host sent every reply. This isolates local
 socket delivery from any delay at an external service.
 
+Winsock reports a refused nonblocking TCP connect in the exception set.
+An established socket with urgent data may also appear there. Only a
+recorded `FD_CONNECT` with `WSAECONNREFUSED` gives the write-only poll
+request an error. Reading the network event record with a null event
+handle leaves the shared wakeup signalled. The error goes to libslirp,
+which owns the TCP response. The hold for temporary failures below is
+unchanged.
+
+**Measured** with libslirp 4.9.9 and one bound but non-listening host
+loopback socket. Before the change both guest attempts reached the 7 s
+test timeout. Afterwards the guest received a refusal at 5.99 s in
+both attempts. The host took about 2.04 s per connection. With ECN
+disabled on a single test socket the guest took 2.04 s and there was
+one host connection. With ECN enabled the first pending connection
+disappeared at about 2 s and a second appeared near 4 s for the same
+guest source port. The default also gave two attempts. The VM keeps
+the guest's own policy.
+
 libslirp, the host's own library on every host, answers the guest's DNS
 server, 10.0.2.3, from the first IPv4 `nameserver` of the host's
 `/etc/resolv.conf`, and passes on what that server says, SERVFAIL included.

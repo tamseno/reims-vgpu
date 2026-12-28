@@ -58,6 +58,12 @@ Exercise more than two sets, check the index of the last readable socket
 and repeat with the earlier sets idle. Clear each batch's stale readiness
 even if its probe returns zero. See `/util/socket/poll-batches`.
 
+WinSock can wake for a failed connect without ever reporting writable.
+The exception set also carries urgent data. Check the recorded connect
+result before reporting a refusal, and leave the shared wakeup event
+signalled. See `/util/socket/connect-result`. Count the host attempts for a
+single guest connect before attributing all its elapsed time to the host.
+
 ## The platform and the runtime
 
 - A block that a C client passes as a command buffer handler can have no Objective-C class. Metal on an M4 Pro schedules and completes such a global block. ARC can try to retain the argument on entry, before the first line of the method, and an array of objects sends the block messages too. When a handler fails at registration, check how the method takes the block as well as how it stores it. Use the Blocks runtime for both stages and release each copy after its call. A test that records the destruction of each capture between calls catches an array that holds them all to the end of the stage.
