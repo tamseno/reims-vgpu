@@ -23,6 +23,9 @@
 //! reims-ctl builds no update of its own, and `update` names that command ([`packaged`]), or runs
 //! the system's program that follows the releases, where the file names one.
 
+#[cfg(windows)]
+mod compiled;
+
 use crate::ask::ask;
 use crate::host::Profile;
 use crate::paths;
@@ -326,6 +329,12 @@ fn asked(qemu: &Path, args: &[&str]) -> Option<(bool, String)> {
     let question = (qemu.to_path_buf(), built, args);
     if let Some(answer) = answers.lock().unwrap().get(&question) {
         return answer.clone();
+    }
+    #[cfg(windows)]
+    if let Some(text) = compiled::answer(qemu, built, &question.2) {
+        let answer = Some((true, text));
+        answers.lock().unwrap().insert(question, answer.clone());
+        return answer;
     }
     let answer = ask(std::process::Command::new(qemu).args(&question.2));
     let answer = answer.ok().map(|o| {

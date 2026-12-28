@@ -13,7 +13,8 @@ for jobs in "$REIMS_BUILD_JOBS" "$REIMS_NINJA_JOBS"; do
   fi
 done
 export CARGO_BUILD_JOBS="$REIMS_BUILD_JOBS" REIMS_RUSTC_THREADS=4
-export RUSTFLAGS=-Zthreads=4 RUSTC_WRAPPER=sccache
+export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
+export CARGO_PROFILE_DEV_RUSTFLAGS=-Zthreads=4 CARGO_PROFILE_RELEASE_RUSTFLAGS=-Zthreads=4
 export CC=clang CXX=clang++ AR=llvm-ar PYTHONUTF8=1
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 build="$root/target/qemu-package-windows-x86_64"
@@ -32,5 +33,15 @@ done
 mkdir -p "$build"
 cd "$build"
 export PKG_CONFIG_PATH="$pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-"$root/vendor/qemu/configure" "${opts[@]}"
-nice -n 10 ninja -j "$REIMS_NINJA_JOBS" qemu-system-x86_64.exe qemu-img.exe
+RUSTFLAGS=-Zthreads=4 "$root/vendor/qemu/configure" "${opts[@]}"
+RUSTFLAGS=-Zthreads=4 nice -n 10 ninja -j "$REIMS_NINJA_JOBS" qemu-system-x86_64.exe qemu-img.exe
+
+# stage-runtime.py ships this QEMU stripped. Bind the launcher to the
+# stripped image, keeping the regular deployment ready for hot builds.
+cd "$root"
+python3 -B scripts/windows/qemu-properties.py "$build/qemu-system-x86_64.exe" \
+  "$root/target/ctl-help-package.json" --strip /clang64/bin/llvm-strip.exe
+export REIMS_CTL_BUILT_QEMU_HELP="$(cygpath -m "$root/target/ctl-help-package.json")"
+export CARGO_PROFILE_RELEASE_DEBUG=0 SCCACHE_ALLOW_INCREMENTAL=1 CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+CARGO_TARGET_DIR="$root/target/ctl-target" nice -n 10 cargo build --release --locked \
+  --manifest-path crates/reims-ctl/Cargo.toml

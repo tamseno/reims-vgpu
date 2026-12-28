@@ -323,14 +323,19 @@ echo "    [3/5 elapsed: $((SECONDS - T3))s]"
 # =============================================================================
 CTL_OUT="$TARGET/ctl-target/release/reims-ctl.exe"
 T4=$SECONDS
-if needs_rebuild "$CTL_OUT" \
+# Pin only the static, successful device-property queries. A different
+# executable (including a local rebuild) always falls back to live probing.
+if [[ "$BUILD/qemu-system-x86_64.exe" -nt "$CTL_OUT" ]] ||
+   [[ "$SCRIPT_DIR/qemu-properties.py" -nt "$CTL_OUT" ]] ||
+   needs_rebuild "$CTL_OUT" \
     "$ROOT/crates/reims-ctl" \
     "$ROOT/crates/reims-restore" \
     "$ROOT/guest/prebuilt" \
     "$ROOT/firmware/prebuilt"; then
   echo "=== [4/5] Building reims-ctl.exe ($BUILD_MODE, --locked) ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET/ctl-target" \
+    python3 -B "$SCRIPT_DIR/qemu-properties.py" "$BUILD/qemu-system-x86_64.exe" "$TARGET/ctl-help.json"
+    (cd "$ROOT" && REIMS_CTL_BUILT_QEMU_HELP="$(cygpath -m "$TARGET/ctl-help.json")" CARGO_TARGET_DIR="$TARGET/ctl-target" \
       nice -n 10 cargo build --release --locked --manifest-path crates/reims-ctl/Cargo.toml)
     test -x "$CTL_OUT"
   else

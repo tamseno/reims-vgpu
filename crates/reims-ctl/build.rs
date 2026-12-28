@@ -34,6 +34,18 @@ fn main() {
     stamp();
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets it"));
+    // The packaged Windows build may ship answers for its own QEMU. A plain
+    // Cargo build, including one on another host, uses the live probes.
+    println!("cargo::rerun-if-env-changed=REIMS_CTL_BUILT_QEMU_HELP");
+    let help = match std::env::var_os("REIMS_CTL_BUILT_QEMU_HELP") {
+        Some(name) => {
+            let path = PathBuf::from(name);
+            println!("cargo::rerun-if-changed={}", path.display());
+            std::fs::read(path).expect("read built QEMU property lists")
+        }
+        None => Vec::new(),
+    };
+    std::fs::write(out_dir.join("qemu-help.json"), help).expect("stage QEMU property lists");
     let out = out_dir.join("set.rs");
     let set_arm64e = set_code(
         &crate_dir.join("../../guest/prebuilt-arm64e"),
