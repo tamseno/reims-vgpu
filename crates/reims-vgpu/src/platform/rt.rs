@@ -83,10 +83,9 @@ impl ApiPlatform for RtPlatform {
         device: &<Self as Platform>::Device,
     ) -> Option<Arc<dyn crate::pool::BlockSource>> {
         let known = Box::new(device.known_blocks().clone());
-        Some(Arc::new(crate::pool::RtBlocks::new(
-            device.clone_ref(),
-            known,
-        )))
+        Some(Arc::new(
+            crate::pool::RtBlocks::new(device.clone_ref(), known).for_boot(),
+        ))
     }
 
     /// On Linux, memfds of the process's own imported into `device` as dma-bufs

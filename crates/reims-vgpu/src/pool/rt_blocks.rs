@@ -60,6 +60,8 @@ pub(crate) struct RtBlocks {
     known: Box<dyn Knowing>,
     /// The handle of each block handed out, by its number.
     held: Mutex<HashMap<BlockId, rt::Block>>,
+    /// Private buffer blocks prepared before the first scanout. None is guest-visible yet.
+    initial: Mutex<Vec<rt::Block>>,
 }
 
 impl RtBlocks {
@@ -70,7 +72,44 @@ impl RtBlocks {
             device,
             known,
             held: Mutex::new(HashMap::new()),
+            initial: Mutex::new(Vec::new()),
         }
+    }
+
+    /// On Windows with a large discrete NVIDIA heap, each first 16 MiB buffer in
+    /// a new 64 MiB unit can stall unrelated GPU submissions while the driver
+    /// makes its replacement. Take the first two units before WindowServer starts.
+    /// These are the same buffer-only Private blocks its queues would otherwise
+    /// take during login. A failed reservation leaves normal demand allocation in place.
+    pub(crate) fn for_boot(mut self) -> Self {
+        let facts = self.device.facts();
+        if cfg!(windows)
+            && facts.vendor_id == 0x10de
+            && !facts.unified_memory
+            && facts.device_local >= 10 << 30
+        {
+            self.prepare_buffers(8);
+        }
+        self
+    }
+
+    fn prepare_buffers(&mut self, count: usize) {
+        let initial = self.initial.get_mut();
+        for _ in 0..count {
+            let Ok(block) = self
+                .device
+                .rt()
+                .take_buffer_block(MemoryClass::Private, super::private_blocks::UNIT_LEN)
+            else {
+                break;
+            };
+            initial.push(block);
+        }
+        initial.reverse();
+        log::info!(
+            "pool: prepared {} Private buffer blocks for startup",
+            initial.len()
+        );
     }
 
     /// Hands `block`, of `class`, out: known, its handle kept by its number. Err:
@@ -145,10 +184,24 @@ impl RtBlocks {
                 "Device::take_block",
                 self.device.rt().take_block(class, len),
             ),
-            BlockHolds::Buffers => (
-                "Device::take_buffer_block",
-                self.device.rt().take_buffer_block(class, len),
-            ),
+            BlockHolds::Buffers => {
+                let prepared =
+                    if class == MemoryClass::Private && len == super::private_blocks::UNIT_LEN {
+                        self.initial.lock().pop()
+                    } else {
+                        None
+                    };
+                let taken = match prepared {
+                    Some(block) => {
+                        if started.is_some() {
+                            trace::event("rtreserve", &[len]);
+                        }
+                        Ok(block)
+                    }
+                    None => self.device.rt().take_buffer_block(class, len),
+                };
+                ("Device::take_buffer_block", taken)
+            }
         };
         began.end("pool-take");
         if let Some(started) = started {
@@ -430,6 +483,9 @@ impl RtBlocks {
 impl Drop for RtBlocks {
     /// Gives every block still handed out back to rt, each forgotten first, then the device.
     fn drop(&mut self) {
+        for block in self.initial.get_mut().drain(..) {
+            let _ = self.device.rt().release_block(block);
+        }
         let held = std::mem::take(self.held.get_mut());
         for block in held.into_values() {
             self.known.forget(block.id);
@@ -465,6 +521,38 @@ mod tests {
         fn forget(&self, id: rt::BlockId) {
             self.0.lock().remove(&id.get());
         }
+    }
+
+    #[test]
+    fn on_vulkan_only_private_buffer_units_claim_the_startup_blocks() {
+        let platform = crate::rt_test_end::platform();
+        let device = platform.metal_device(None).expect("rt's device on the GPU");
+        let known = Known::default();
+        let mut blocks = RtBlocks::new(device.clone_ref(), Box::new(known.clone()));
+        let unit = super::super::private_blocks::UNIT_LEN;
+        blocks.prepare_buffers(2);
+        let first = blocks.initial.get_mut().last().unwrap().id.get();
+        assert!(known.0.lock().is_empty());
+        let heap = blocks
+            .take_private_block(unit, BlockHolds::Anything)
+            .unwrap();
+        let small = blocks
+            .take_private_block(unit / 2, BlockHolds::Buffers)
+            .unwrap();
+        assert_eq!(blocks.initial.get_mut().len(), 2);
+        let buffer = blocks
+            .take_private_block(unit, BlockHolds::Buffers)
+            .unwrap();
+        assert_eq!(buffer.id.0, first);
+        assert_eq!(buffer.class, MemoryClass::Private);
+        assert!(buffer.contents.is_none());
+        assert_eq!(blocks.initial.get_mut().len(), 1);
+        assert_eq!(known.0.lock().len(), 3);
+        for block in [heap, small, buffer] {
+            blocks.release_block(block.id).unwrap();
+        }
+        drop(blocks);
+        assert!(known.0.lock().is_empty());
     }
 
     /// A block is taken from rt and given back by its number alone: the map hands rt its handle,
