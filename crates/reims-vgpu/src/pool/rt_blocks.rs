@@ -53,10 +53,15 @@ use crate::Error;
 use crate::refused::Refused;
 use crate::snapshot_bytes::CHUNK;
 
-/// Give startup at most 1/64 of the unused Private heap budget, capped at 128 MiB.
-/// Below 64 MiB of headroom leave the pool entirely to demand.
+/// A burst of application launches can drain several whole allocations before the
+/// driver's work on new allocations stops delaying unrelated submissions. Scale up
+/// only above 8 GiB of unused dedicated memory. At most 1/32 of current headroom,
+/// capped at 384 MiB. Keep the smaller 1/64 allowance on constrained heaps.
 fn startup_budget(room: Option<u64>) -> u64 {
-    let bytes = (room.unwrap_or(0) / 64).min(128 << 20);
+    let room = room.unwrap_or(0);
+    let bytes = (room / 64)
+        .max(room.saturating_sub(6 << 30) / 16)
+        .min(384 << 20);
     if bytes < 64 << 20 { 0 } else { bytes }
 }
 
@@ -557,7 +562,20 @@ mod tests {
         assert_eq!(startup_budget(Some(4096 * MIB - 1)), 0);
         assert_eq!(startup_budget(Some(4096 * MIB)), 64 * MIB);
         assert_eq!(startup_budget(Some(6144 * MIB)), 96 * MIB);
-        assert_eq!(startup_budget(Some(u64::MAX)), 128 * MIB);
+        assert_eq!(startup_budget(Some(8192 * MIB)), 128 * MIB);
+        assert_eq!(startup_budget(Some(10240 * MIB)), 256 * MIB);
+        assert_eq!(startup_budget(Some(12288 * MIB)), 384 * MIB);
+        assert_eq!(startup_budget(Some(u64::MAX)), 384 * MIB);
+        let one_byte_short = startup_budget(Some(12288 * MIB - 1));
+        assert_eq!(startup_blocks(one_byte_short, 64 * MIB), 19);
+        for free in (0..=32768).map(|mib| mib * MIB) {
+            let bytes = startup_budget(Some(free));
+            assert!(bytes <= free / 32);
+            assert!(bytes <= 384 * MIB);
+            if free <= 8192 * MIB {
+                assert!(bytes <= free / 64);
+            }
+        }
     }
 
     #[test]
@@ -572,6 +590,12 @@ mod tests {
             (96, 32, 5),
             (96, 64, 3),
             (128, 64, 7),
+            (192, 64, 11),
+            (192, 128, 7),
+            (192, 256, 0),
+            (320, 64, 19),
+            (384, 64, 23),
+            (384, 128, 23),
         ] {
             let count = startup_blocks(budget * MIB, slab * MIB);
             assert_eq!(count, expected);
