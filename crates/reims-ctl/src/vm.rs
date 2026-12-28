@@ -1,9 +1,10 @@
 //! A VM: its directory, and the settings in its `vm.toml`.
 //!
-//! A VM's directory holds its `vm.toml`, its disks (unless a disk was used in place), its
-//! firmware copies, `qemu.pid` while QEMU runs, the QMP socket where the path is short enough,
-//! and `logs/`. The registry (`vms.toml` in the config directory) lists each VM by its name and
-//! directory, so a VM may live anywhere.
+//! A VM's directory holds its `vm.toml`, its disks (unless a disk was used in place),
+//! `disk.starts` (what the guest's starts read, `crate::runtime::starts`), its firmware copies,
+//! `qemu.pid` while QEMU runs, the QMP socket where the path is short enough, and `logs/`. The
+//! registry (`vms.toml` in the config directory) lists each VM by its name and directory, so a VM
+//! may live anywhere.
 //!
 //! A save writes `vm.toml` over the file as it is ([`Vm::save`]), so settings a newer reims-ctl
 //! added stay, in their place and form, when an older one saves the VM.
@@ -1113,7 +1114,8 @@ pub struct Q35 {
     /// made the VM's image new, as [`crate::opencore::OLD_IMAGE`] or
     /// [`crate::opencore::OLD_QCOW2`] by its format: the one file the next such renewal replaces,
     /// or removes where it keeps an image of the other format, while its bytes are these
-    /// ([`crate::opencore::renew_keeping`]).
+    /// ([`crate::opencore::renew_keeping`]). Two of them, a space between, while a renewal puts
+    /// another image there, and after one that was stopped at it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencore_kept: Option<String>,
     /// OVMF's code and variables (copies in the VM's directory).
@@ -2204,8 +2206,8 @@ impl Registry {
     }
 
     /// Fails where the registry's lock can't be opened, so that no change of it can be made
-    /// ([`changing`]), with what mends that: asked before a create's download, which would
-    /// otherwise end in a VM that is on no list.
+    /// ([`changing`]), with what mends that, or where its disk has no room for a longer list: asked
+    /// before a create's download, which would otherwise end in a VM that is on no list.
     pub fn changeable() -> Result<()> {
         let path = paths::registry_file().with_extension("lock");
         std::fs::create_dir_all(paths::config_dir()).map_err(|e| unopened(&path, e))?;
@@ -2217,7 +2219,17 @@ impl Registry {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(())
+        // A list with one VM more, beside it: a full disk is told of here too.
+        let file = paths::registry_file();
+        let beside = crate::record::beside(&paths::real(&file));
+        let mut more = std::fs::read(&file).unwrap_or_default();
+        more.resize(more.len() + 4096, b'#');
+        let wrote = crate::record::private_file(&beside).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, &more)?;
+            reims_restore::sys::synced(&f)
+        });
+        let _ = reims_restore::sys::steps::remove_file(&beside);
+        wrote.with_context(|| format!("the list of VMs, {}, can't be written", paths::tilde(&file)))
     }
 
     fn change_within<T>(
@@ -3984,6 +3996,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// A list of VMs that can't be written, as one on a full disk can't, is told of before a create
+    /// downloads: the look for it writes a longer one beside it, and leaves nothing.
+    #[test]
+    fn a_list_that_cannot_be_written_is_told_of_at_once() {
+        let env = crate::testenv::Env::new("registry-unwritable");
+        Registry::change(&mut |_| {}, |reg| reg.add("a", &env.root.join("a"))).unwrap();
+        let list = paths::registry_file();
+        let before = std::fs::read(&list).unwrap();
+        let names = || std::fs::read_dir(list.parent().unwrap()).unwrap().count();
+        Registry::changeable().unwrap();
+        let there = names();
+        let mut told = Vec::new();
+        reims_restore::sys::steps::refused_in_turn(
+            |turn| turn.run(Registry::changeable),
+            |answer, step| {
+                assert_eq!(std::fs::read(&list).unwrap(), before, "{step}");
+                if let Err(e) = answer {
+                    let e = format!("{e:#}");
+                    assert!(
+                        e.contains("the list of VMs") && names() == there,
+                        "{step}: {e}"
+                    );
+                    told.push(step.split(' ').next().unwrap().to_string());
+                }
+            },
+        );
+        assert_eq!(told, ["private_file", "sync"]);
+    }
+
     /// A lock that can't be opened for a moment, as where a virus scanner holds it on Windows, ends
     /// no change, also at the end of a wait for another reims-ctl: its time runs from the first open
     /// that failed, not from the wait's start. Here its mode keeps the file from the test's user,
@@ -4383,7 +4424,7 @@ pub(crate) mod tests {
         .unwrap();
 
         // A QEMU that reims-ctl started from the recorded directory, which names its pid file so.
-        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir), 30);
+        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir));
         let reg = Registry::load().unwrap();
         let vm = reg.open("old").unwrap();
         let running = crate::runtime::running(&vm);

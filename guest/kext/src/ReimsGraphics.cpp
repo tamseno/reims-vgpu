@@ -1271,14 +1271,20 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 		// (RgfxVblank); the refresh's time is the stamp in the guest's clock.
 		UInt64 count = size >= 16 ? *reinterpret_cast<const volatile UInt64 *>(payload + 8) : 0;
 		UInt64 now = clockNs(mach_absolute_time());
-		// The host's clock, read between two of ours (RgfxVblankClock::reading): only LO's read
-		// is timed.
-		UInt32 hi = readRegister(RGFX_REG_HOST_TIME_HI);
-		UInt64 before = clockNs(mach_absolute_time());
-		UInt32 lo = readRegister(RGFX_REG_HOST_TIME_LO);
-		UInt64 after = clockNs(mach_absolute_time());
-		UInt32 hiAgain = readRegister(RGFX_REG_HOST_TIME_HI);
-		fb->vblankClock.reading(before, RgfxVblankClock::hostTime(hi, lo, hiAgain), after);
+		const UInt64 stamp =
+		    size >= 24 ? *reinterpret_cast<const volatile UInt64 *>(payload + 16) : 0;
+		// The host's clock, read between two of ours (RgfxVblankClock::reading) where the reading
+		// held no longer does (readingDue), as each register's read is an exit to the host: only
+		// LO's read is timed.
+		UInt64 after = now;
+		if (fb->vblankClock.readingDue(stamp, now)) {
+			UInt32 hi = readRegister(RGFX_REG_HOST_TIME_HI);
+			UInt64 before = clockNs(mach_absolute_time());
+			UInt32 lo = readRegister(RGFX_REG_HOST_TIME_LO);
+			after = clockNs(mach_absolute_time());
+			UInt32 hiAgain = readRegister(RGFX_REG_HOST_TIME_HI);
+			fb->vblankClock.reading(before, RgfxVblankClock::hostTime(hi, lo, hiAgain), after);
+		}
 		// The bundle stamps its command buffers (GUEST_TIMES): the held reading's offset and
 		// bound go in ring 0's header for the host: the offset, then the bound with release,
 		// which the host reads first.
@@ -1289,11 +1295,7 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 			store64(header + kRingGuestClockOffset, static_cast<UInt64>(offset));
 			store32(header + kRingGuestClockBound, RgfxVblankClock::headerBound(bound));
 		}
-		UInt64 time = clockAbsolute(
-		    size >= 24 ? fb->vblankClock.vblank(count,
-		                                        *reinterpret_cast<const volatile UInt64 *>(payload + 16),
-		                                        now)
-		               : now);
+		UInt64 time = clockAbsolute(size >= 24 ? fb->vblankClock.vblank(count, stamp, now) : now);
 		UInt64 next = clockAbsolute(size >= 24 ? fb->vblankClock.next()
 		                                       : now + RgfxVblankClock::kDefaultPeriodNs);
 		for (UInt32 i = 0; i < n; i++) {
@@ -1406,6 +1408,11 @@ void ReimsGraphics::resumed()
 	for (UInt32 i = 0; i < displays; i++)
 		fbs[i]->vblankClock.resumed();
 	releaseDisplays(fbs, displays);
+	// The host's features may be another's (RgfxFeatureWordCopy).
+	if (RgfxAccelerator *accelerator = copyAccelerator()) {
+		accelerator->resumedOnHost();
+		accelerator->release();
+	}
 	if (!gResumedCall)
 		gResumedCall = thread_call_allocate(setClockResumed, nullptr);
 	if (gResumedCall)
@@ -1840,7 +1847,11 @@ void ReimsGraphics::clearBootScreen()
 		return;
 	IOLockLock(stateLock);
 	const UInt64 largest = largestScanout;
+	// A mode that moves the picture blanks it as it ends (layBootPicture).
+	const bool ours = bootPicture.goes();
 	IOLockUnlock(stateLock);
+	if (!ours)
+		return;
 	const UInt64 length = rgfxBootScreenSpan(bootConsole, largest, scanoutLimit());
 	if (length == 0)
 		return;
@@ -1855,6 +1866,65 @@ void ReimsGraphics::clearBootScreen()
 	map->release();
 	IOLog("ReimsGraphics: display %u: the boot screen cleared (%llu bytes of the scanout)\n",
 	      displayId, length);
+}
+
+// The picture out of the scanout, at the size it goes back in, and the scanout black after, so the
+// display shows none of it in the rows of the mode `to` that is about to be set. A scanout that
+// finds no mapping is left as it is.
+void ReimsGraphics::liftBootPicture(const RgfxRows &to, BootPictureMove *move)
+{
+	*move = {};
+	move->to = to;
+	IOLockLock(stateLock);
+	move->from = bootPicture.rows;
+	const bool moves = bootPicture.moves(to);
+	IOLockUnlock(stateLock);
+	if (!moves)
+		return;
+	const UInt64 had = move->from.bytes(), has = to.bytes();
+	move->map = mapRoom(scanoutRoom().offset, had > has ? had : has);
+	if (!move->map) {
+		IOLog("ReimsGraphics: display %u: the boot screen was not moved: no mapping of it\n",
+		      displayId);
+		IOLockLock(stateLock);
+		bootPicture.moved(to, false);
+		IOLockUnlock(stateLock);
+		return;
+	}
+	UInt8 *scanout = reinterpret_cast<UInt8 *>(move->map->getVirtualAddress());
+	const RgfxPictureFit fit = rgfxPictureFit(move->from, to);
+	move->box = rgfxPictureBox(scanout, move->from, fit);
+	if (move->box.bytes())
+		move->kept = static_cast<UInt32 *>(IOMalloc(move->box.bytes()));
+	if (move->kept)
+		rgfxTakePicture(scanout, move->from, fit, move->box, move->kept);
+	bzero(scanout, static_cast<size_t>(had));
+}
+
+// The picture lifted, back into the scanout, whose rows are the new mode's where the host `set` it.
+// Where it did not, the scanout stays black.
+void ReimsGraphics::layBootPicture(bool set, BootPictureMove *move)
+{
+	if (!move->map)
+		return;
+	UInt8 *scanout = reinterpret_cast<UInt8 *>(move->map->getVirtualAddress());
+	const bool lays = set && move->kept;
+	if (lays)
+		rgfxPutPicture(scanout, move->to, move->box, move->kept);
+	const RgfxRows &now = set ? move->to : move->from;
+	IOLockLock(stateLock);
+	const bool blank = bootPicture.moved(now, lays);
+	IOLockUnlock(stateLock);
+	if (blank)
+		bzero(scanout, static_cast<size_t>(now.bytes()));
+	IOLog("ReimsGraphics: display %u: the boot screen moved from %ux%u to %ux%u: %ux%u of it at "
+	      "(%u, %u)%s\n",
+	      displayId, move->from.width, move->from.height, now.width, now.height, move->box.width,
+	      move->box.height, move->box.x, move->box.y, !lays || blank ? ", black" : "");
+	if (move->kept)
+		IOFree(move->kept, move->box.bytes());
+	move->map->release();
+	*move = {};
 }
 
 // The display's whole room, as the VRAM range gives it, through a write-back mapping: the mode
@@ -1929,7 +1999,11 @@ IOReturn ReimsGraphics::setScanout(const Mode &mode)
 	s.height = mode.height;
 	s.stride = stride;
 	s.offset = own.offset;
+	const RgfxRows rows = {mode.width, mode.height, stride};
+	BootPictureMove move;
+	liftBootPicture(rows, &move);
 	IOReturn r = command(RGFX_CMD_SET_SCANOUT, &s, sizeof(s));
+	layBootPicture(r == kIOReturnSuccess, &move);
 	if (r != kIOReturnSuccess)
 		return r;
 	// Where the host took DISPLAY_RATE, it lists each size again at its screen's other rates, and
@@ -2112,6 +2186,7 @@ bool ReimsGraphics::start(IOService *provider)
 	largestScanout = 0;
 	bootScreenSeqno = 0;
 	bootScreenCleared = false;
+	bootPicture = {};
 	modeSet.reset();
 	taken = false;
 	displayColorTaken = false;
@@ -2385,6 +2460,10 @@ bool ReimsGraphics::start(IOService *provider)
 	// The device is ours and its rings are up: contexts may open from here, as the class's start
 	// can register the framebuffer and WindowServer open it before it returns.
 	__atomic_store_n(&started, true, __ATOMIC_RELEASE);
+#if defined(__x86_64__)
+	// The mode IOFramebuffer sets first moves it, where the firmware's was another.
+	bootPicture.boots(bootConsole, scanoutLimit());
+#endif
 	if (super::start(provider)) {
 #if defined(__arm64e__)
 		// A change of the modes since startMobile published them.
@@ -2824,6 +2903,7 @@ bool ReimsGraphics::startHead(IOService *provider)
 	largestScanout = 0;
 	// The boot screen is display 0's alone (clearBootScreen).
 	bootScreenCleared = true;
+	bootPicture = {};
 	IOSimpleLockLock(interruptLock);
 	panelWanted = device->panelWanted;
 	IOSimpleLockUnlock(interruptLock);

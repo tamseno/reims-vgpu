@@ -1786,7 +1786,7 @@ It was built in stages, which the sections are named after:
       VA driver's decoder of the stream's range extensions profile with the
       render targets and surfaces it needs at that size (iHD's). Each picture
       lands in the format the guest's own software decoder gives the stream,
-      which `TDrs` names (`PixelFormat::of`: '420v', 'x420' and 'tv20' at 8, 10
+      which `TDsr` names (`PixelFormat::of`: '420v', 'x420' and 'tv20' at 8, 10
       and 12 bits of 4:2:0, '422v', 'x422' and 'tv22' of 4:2:2, '444v', 'x444'
       and 'tv44' of 4:4:4, and their full-range forms): NVDEC's 4:2:0 and 4:2:2
       (NV16, P216) and VA-API's P012 by a copy, as Main 10's; NVDEC's three
@@ -1805,7 +1805,7 @@ It was built in stages, which the sections are named after:
       without its decoder, radeonsi's, or on an NVIDIA GPU whose caps lack it,
       as the RTX 3090's lack HEVC 4:2:2: the arm's `guest_declines`), is then
       refused at the session's start, not at each tile or frame, and every tile
-      a session takes lands in the format its `TDrs` names. The refusal's
+      a session takes lands in the format its `TDsr` names. The refusal's
       warning names the stream and why: the codec's refusal or the arm's
       decline, its codec, its profile (HEVC's `general_profile_idc`, H.264's
       `profile_idc`, AV1's `seq_profile`), its `chroma_format_idc`, its luma and
@@ -2058,7 +2058,7 @@ only where no negotiation can carry it.
   1, and read back; the kext logs and sets on its service
   `RgfxFeaturesExtOffered` and `RgfxFeaturesExtTaken`. A host before the
   register reads 0 there and ignores the write, so its guest takes nothing.
-  The words at bits 0 to 63 are full; of `FEATURES_EXT`'s 32 bits, 11 to 31 are
+  The words at bits 0 to 63 are full; of `FEATURES_EXT`'s 32 bits, 15 to 31 are
   free. Bit 65, its bit 1, is retired and never reused: hosts built before the
   hold word left the block's header offered the hold there, with the word at
   the header's byte 8, and kexts built before it take it. No host offers it now
@@ -2451,6 +2451,13 @@ only where no negotiation can carry it.
 - Bit 77, `COMMAND_BUFFER_PIECES`: "A command buffer in pieces", below. The
   kexts pass it to the bundle as their feature bit 1 << 30
   `CommandBufferPieces`.
+- Bit 78, `RENDER_BARRIER_RESOURCES`: the kexts pass it to the bundle as their
+  feature bit 1 << 31 `BarrierResources`. Without it the bundle sends a render
+  encoder's `memoryBarrierWithResources:` as a barrier of the resources' kinds,
+  with the render targets named for any texture. The host refuses a draw behind
+  a barrier over what its own pass renders where it reads that through an image
+  the pass's end copies into the planes, so by kinds alone it would refuse one
+  whose barrier is over another texture.
 
 **BAR2: the region.** A 64-bit prefetchable BAR over host memory (1 GiB),
 mapped write-back by the guest. The device places the control rings at fixed
@@ -2876,12 +2883,13 @@ first, and every answer the guest reads (a heap's `usedSize`, a new object's GPU
 address and resource id) is the one a posted destroy would give. A texture over
 an IOSurface goes at once, made and destroyed: a present of the surface, by any
 process, shows the newest live texture the host names it by, and waits for its
-create and its destroy. So do the creates that name a block
-(`BUFFER_OVER_PAGES`, `BUFFER_OVER_SURFACE_PAGES`), which the block's lane
-orders. Where the kext stops taking them (its ring stayed full 5 s, or the
-device stopped), the rest stay held, first: the process's next post retries
-them, under its own post's bound, and is refused only where they are refused
-again, as the full ring refuses it; a commit that finds a buffer still held
+create and its destroy. The host names a surface by no view of its texture, so a
+view's create and destroy are held as any other texture's. The creates that name
+a block (`BUFFER_OVER_PAGES`, `BUFFER_OVER_SURFACE_PAGES`), which the block's
+lane orders, go at once too. Where the kext stops taking them (its ring stayed
+full 5 s, or the device stopped), the rest stay held, first: the process's next
+post retries them, under its own post's bound, and is refused only where they are
+refused again, as the full ring refuses it; a commit that finds a buffer still held
 fails the command buffer, unposted, with `MTLCommandBufferErrorInternal`, as a
 GPU recovery's victim fails, as the buffer may name it; so does any message held
 but a destroy, each of the kinds above (a create the buffer may name, a Managed
@@ -2969,6 +2977,10 @@ and the bundle takes the buffer off its ring unseen (its seqno the next
 buffer's, its completion's handlers dropped) and fails it as above; with only
 destroys left, the bundle publishes the buffer itself. The buffer's posted time
 (`GUEST_TIMES`) is stamped before the call, not just before the producer moves.
+A buffer that writes surfaces, at most six and all in place, hands them over
+with its publish, its seqno and two words each, and the kext names them (selector
+0x10c's naming, "CPU locks") once it has published the buffer, so its commit
+makes no call for them.
 
 **A waiter looks for its answer.** A lifecycle message the kext waits for
 (`postLifecycle`: a heap texture's size, a library's lookup, a surface's pages)
@@ -3405,10 +3417,12 @@ of the host's video) it ends once the draw has finished. The surface's block
 waits for the draw to finish either way (`BLOCK_RELEASE`, below). The kext
 maps each `VBLANK`'s
 host time into the guest's `mach_absolute_time` by the clocks' offset
-(`guest/kext/src/RgfxVblankClock.hpp`): it reads the host's clock at each
+(`guest/kext/src/RgfxVblankClock.hpp`): it reads the host's clock at a
 `VBLANK`, `HOST_TIME_LO` between two reads of its own, and maps by the reading
 whose round trip bounds the offset closest, that bound widening by 50 ppm of
-the reading's age. (Inferred from the `VBLANK`s' delivery alone, the offset
+the reading's age. Each read of a register is an exit to the host, so it reads
+only once the bound has widened past 10 us, some seven times a second, or the
+held reading puts a refresh where it cannot be. (Inferred from the `VBLANK`s' delivery alone, the offset
 moved with it: under Safari's 1080p60 playback the display link's times sat 38
 to 76 us rms off a straight line, measured, against 0 idle.) A
 display pipe transaction completes with the time of the refresh it was
@@ -3565,6 +3579,25 @@ framebuffer the platform expert's console info names as its
 reads whether the firmware gave the OS a framebuffer from the registry, long
 after the kernel's message ring has wrapped: `ioreg -r -c ReimsGraphics -l |
 grep RgfxBootFramebuffer`. A boot with no GOP mode has an `Address` of 0.
+
+**The boot picture through a mode set.** The firmware's framebuffer is the
+scanout's head, in the size the display had as the firmware started. The first
+mode of an x86-64 guest is set as WindowServer opens the framebuffer
+(`enableController`), and has the size the display has by then: another one
+where the window was resized or maximized meanwhile. The display would then read
+the logo and progress bar with rows of another length, as stripes, until the
+first frame of the desktop: IOFramebuffer draws nothing over a black boot's
+picture (read from IOGraphics' open source). So a mode with other rows moves the
+picture (`guest/kext/src/RgfxBootPicture.hpp`): the kext copies it out of the
+scanout, at the size and place the window showed it at (its rule for a boot mode,
+reims-vgpu-window's `geometry::fit`), blanks the scanout, sends `SET_SCANOUT`,
+and copies the picture back. The display reads the picture, black, and the
+picture again. So does a mode WindowServer sets before it draws. Nothing else
+draws meanwhile, as IOFramebuffer has the kernel's console let go of the screen
+before the open, and gives it the new rows after. The first present of a surface
+ends this: the picture under it is blanked (`clearBootScreen`). The option ROM
+can't follow the window instead: macOS takes its one mode and framebuffer before
+the kernel starts. An arm64 guest's kext moves no picture yet.
 
 **QEMU's console.** `reims-graphics-pci`'s QEMU console carries the window's
 input, and shows what the display shows: at each of its updates the device asks
@@ -3841,7 +3874,8 @@ pixels of its mode, and the buttons held):
   the pointer's spot of the display it stayed on (15.6.1 under TCG). A crossing
   that finds the ring held, full or behind answers handed over is posted at the
   next refresh of any display, unless the pointer is over the cursor's display
-  again by then. A reset forgets it all.
+  again by then. One thread at a time posts it, the window's or a refresh's, so
+  the guest is told once. A reset forgets it all.
 - **The image over an edge.** On an arm64 guest a cursor near the edge between
   two displays shows on both: WindowServer gives each display the part of the
   image on it, and the display not holding the hot spot a part whose hot spot is
@@ -4122,16 +4156,27 @@ the time the kexts came. launchd started it again. A login that macOS had begun
 by itself is lost when WindowServer goes under it, whichever way it goes, and
 the guest then stands at the login window.
 
-So under TCG reims-ctl has Ambrosia (0.1.6 or later) mark our three kexts
-`Early`: it names them in the kernel collection's list of kexts, and the kernel
+So reims-ctl has Ambrosia (0.1.6 or later) mark our three kexts `Early`: it
+names them in the kernel collection's list of kexts, and the kernel
 registers them with its own, before user space, from where it has mapped the
 auxiliary collection already. The displays' services and the accelerator are
 then there before WindowServer starts. The three go together: the accelerator
 settles for the boot as WindowServer opens a display, and waits only 5 seconds
 for RgfxGate's pass, so a display that came early with RgfxGate late would
-leave the guest without its GPU. On HVF and KVM, where the checks take a second
-or two, the kexts keep their place. The Wi-Fi card's drivers keep it
-everywhere.
+leave the guest without its GPU. The Wi-Fi card's drivers keep their place.
+
+An early start also keeps Graft clear of the memory it reads. On arm64 the
+kernel frees its collection's `__LINKEDIT`, which holds the symbol names Graft
+copies, before it starts any kext (`OSKextRemoveKextBootstrap`, before
+`StartIOKitMatching`: read in XNU 10063.141.1, 11417.140.69 and 12377.121.6,
+macOS 14's, 15's and 26's). The pages stay mapped, and the kernel takes them
+last of all its free ones, so the names stand until the guest has used up its
+other memory. A kext that starts after user space can lose them: Graft then
+refuses to start, `_IOLog` missing, and the guest has no graphics driver.
+Early, it starts while the kernel matches its own drivers, with nearly all of
+the memory unused: 0.13 s after the kernel's first line and before the first
+process, in six starts of 27.3 under HVF, where without `Early` it started 1.4
+to 1.7 s after WindowServer in three.
 
 Where the kexts do come late, the kext gives WindowServer a second start
 (`RgfxLateDisplays.hpp`, arm64e alone). Before any display's service
@@ -4562,7 +4607,9 @@ the clock its firmware keeps. The resume does the same:
   `system/host-wake.c`, and looks at nothing meanwhile). Whether the guest's
   counter counted that time depends on the host: KVM's guests lose a sleep in
   which the host's TSC began again at zero (ACPI S3), and none of one in which
-  it ran on (s2idle), nor of a stop. The guest is told each time, as it keeps a
+  it ran on (s2idle), nor of a pause; of a stop for a save that was then
+  refused, or for a disk that does not answer, QEMU has it count nothing
+  ([../qemu.md](../qemu.md)). The guest is told each time, as it keeps a
   clock that is right.
 - **arm64 guests** are told nothing: an arm64 kernel's `clock_wakeup_calendar`
   takes the time asleep from the counter itself (read from xnu's source), so
@@ -4897,10 +4944,11 @@ surface's pages hold the host's device cache (Decided 14, "The device cache").
 A command buffer that writes surfaces' shared blocks is named to the kext
 after it is posted and before its commit returns (selector 0x10c: the queue,
 the buffer's seqno, and a pair of the block's offset and the surface's
-IOSurfaceID for each surface), and its completion retires the queue's writes
-up to it once any copy is written back (selector 9). Only a holder of a
-block names it, only for one of its own queues, and the kext keeps a block's
-surface only where the surface's memory holds the block's pages, so no
+IOSurfaceID for each surface), or in the call by which the kext publishes it ("A
+commit behind held messages is one call"), and its completion retires the
+queue's writes up to it once any copy is written back (selector 9). Only a
+holder of a block names it, only for one of its own queues, and the kext keeps a
+block's surface only where the surface's memory holds the block's pages, so no
 process makes another's locks wait (§14, "CPU locks").
 
 **Processes map only their own.** No process maps the region whole: it holds
@@ -5093,24 +5141,32 @@ compositor holds the IOSurface it shows: from the surface's present until the
 display pipe's next present (or the device's reset), and each window draw of
 it until the draw has finished. Command buffers committed later do not hold it
 up. On OK the block goes back to the pool; on a refusal it stays out of use
-until its process's close posts its release again. A release not answered in
-10 s is logged and stays in flight: the host may still run a buffer over the
-block or copy a cached surface's GPU copy into the surface's pages, so the
-block, its wired pages, and a cached surface with its wire are held, never
-handed back to macOS, until the answer comes. A block a create in flight names
-is pinned from the kext's check until the create is answered, and a free of it
-meanwhile fails busy, so no block changes hands between the check and the
-host's carrying out of the message. A context's close is answered under the
-same rule, after its objects are dropped and its queues' threads are past
-their rings, and the kext frees the process's blocks only on that answer. None
-of them is released from the close's post on, and a release the kext took just
-before and posts behind the close waits for the close's buffers on the host
-too. A close not answered in 10 s keeps everything the process held from every
-other process until its answer comes, however late: its blocks with their wired
-pages, its holds of shared blocks, its GPU address units and its resource-id
-chunks, which the host may still use or map to the context's objects. None of
-its blocks is released meanwhile. The late answer lets go of all of it as an
-answer in time does. A close never answered, or refused, keeps it for good.
+until its process's close posts its release again. Once the host's GPU is lost,
+every release and every close is answered `RGFX_STATUS_LOST`: all waits for a
+lost device's work end at once, but the card may still run what was submitted
+before the loss, and nothing says when it no longer does. The kext then keeps
+the block, or all the process held, for good, with its pages wired, so that
+work never writes memory macOS has given to something else. The CPU locks of a
+cached surface and a new block over it, which wait for the release's answer, go
+on, over pages that lack what the GPU wrote last. The guest's wired memory
+grows with each release until the VM restarts. A release not answered in 10 s
+is logged and stays in flight: the host may still run a buffer over the block
+or copy a cached surface's GPU copy into the surface's pages, so the block, its
+wired pages, and a cached surface with its wire are held, never handed back to
+macOS, until the answer comes. A block a create in flight names is pinned from
+the kext's check until the create is answered, and a free of it meanwhile fails
+busy, so no block changes hands between the check and the host's carrying out
+of the message. A context's close is answered under the same rule, after its
+objects are dropped and its queues' threads are past their rings, and the kext
+frees the process's blocks only on that answer. None of them is released from
+the close's post on, and a release the kext took just before and posts behind
+the close waits for the close's buffers on the host too. A close not answered
+in 10 s keeps everything the process held from every other process until its
+answer comes, however late: its blocks with their wired pages, its holds of
+shared blocks, its GPU address units and its resource-id chunks, which the host
+may still use or map to the context's objects. None of its blocks is released
+meanwhile. The late answer lets go of all of it as an answer in time does. A
+close never answered, refused or answered with the GPU lost keeps it for good.
 
 **Handles and addresses.** Every guest Metal object has a 64-bit `ObjId` the
 guest picks, unique per device; the host keeps an `ObjId` → `Platform` handle
@@ -5296,6 +5352,23 @@ that waits for its answer would close it, at the cost the known creates remove.
 
 `*_OVER_HOST_MEMORY` map guest region blocks (Shared) and the host builds a
 placement heap/buffer over them.
+
+**A block is written once its import is made.** A Windows host's import of
+memory by its pointer writes the first byte of each 4 KiB page back as it found
+it, so a write to that byte meanwhile is lost, the CPU's or the GPU's (measured
+on an Intel UHD 630, with Vulkan alone; that Windows' kernel does it, and so
+for every driver, is supposed). Such a host offers no
+`IMPORT_ADDRESSES_LATER`. There:
+- the bundle's creates over the region return once the host has carried them
+  out (`RgfxSerializer::regionImported`, by `PAGES_BUFFER_ADDRESS`), so nothing
+  of the process's writes a surface's copy, an upload chunk, a Managed
+  texture's CPU copy or a heap before. A buffer over bytes of another object's
+  waits for nothing, its import made with that object, and another host is
+  asked nothing;
+- the host imports a block whole, once, for as long as someone holds it, and
+  every buffer and heap over it, in whichever process, is a range of that
+  import (`crates/reims-vgpu/src/graphics/decode/region_stretch.rs`). So no
+  process's create undoes what another, or the GPU, wrote.
 
 **Shared and Managed buffers lie in slabs** (`guest/bundle/src/RgfxSlabs.hpp`).
 A device buffer of either mode takes whole 4 KiB pages of a slab, a region
@@ -5532,10 +5605,35 @@ its kext sets that bit and the device took the feature.
   nothing and keeps no list of blocks: the host holds each against the
   context. The take happens on the thread whose create found no room, and
   only then.
-- **Picks.** The bundle picks an object's address in its blocks as it picks
-  one in its range: next fit through the blocks in address order, each pick
-  holding its span on the 32 KiB granule (its pages and a guard page), a
-  freed span picked again only once the picks wrap round. Free ranges never
+- **What a block holds.** A take says what the context will place in its block,
+  the `PRIVATE_TAKE`'s `holds`: `RGFX_PRIVATE_HOLDS_BUFFERS`, buffers alone, or
+  `RGFX_PRIVATE_HOLDS_ANYTHING`. The bundle takes one kind for its Private
+  buffers and its Managed buffers' GPU copies and the other for its heaps, and
+  picks an object's address only in the blocks of its kind, so a heap and a
+  buffer never share one. A process that makes no heap takes the blocks it would
+  without the two kinds. One that makes both takes more, as its buffers no
+  longer fill what its heaps leave of their blocks: a guest running a test
+  program of heaps of 9 and 40 MiB among buffers of 0.25 to 20 MiB held 549 MiB
+  of blocks at most, and 457 MiB before, where its desktop alone held no more
+  (**measured** on an Iris Xe, a macOS 14.8.10 guest). The word is a promise
+  that lets the host give the buffers' blocks memory that a texture of the GPU's
+  own layout cannot lie in. The textures over a buffer's bytes can: they are
+  linear, or images of their own the host copies the bytes into. A driver may
+  keep the memory of the other blocks compressed, and then read a buffer's bytes
+  there raw through the texture over them. The host keeps the word with the
+  block, a suspended VM's too, and refuses a `HEAP_CREATE` any byte of which
+  lies in a block of the sender's for buffers alone, on every platform, so that
+  a bundle that broke its promise shows on any host. The word has no feature
+  bit: a host that does not know it reads it nowhere and gives a block that
+  holds anything, and 0, what a guest that does not know it sends, asks for one,
+  as does any value the host does not know. The user client's `PrivateTake`
+  carries it as a second input, which a kext that takes it says with its feature
+  bit 1 << 33 `PrivateHolds`. A texture over a buffer placed in a heap keeps the
+  heap's memory.
+- **Picks.** The bundle picks an object's address in its blocks of the object's
+  kind as it picks one in its range: next fit through the blocks in address
+  order, each pick holding its span on the 32 KiB granule (its pages and a
+  guard page), a freed span picked again only once the picks wrap round. Free ranges never
   join across blocks, so no pick spans two of them, side by side as the host
   may give them. A heap's address lies at a multiple of 256 KiB from its
   block's first byte (`kHeapAddressAlign`), not from 0: on metal2vulkan-runtime
@@ -5560,9 +5658,9 @@ its kext sets that bit and the device took the feature.
   buffer or heap again at the address the guest holds, so while one lives a
   suspend is refused and the VM runs on (`decode/record.rs`, `again`).
 - **A give.** When a block's last object goes and the context holds another
-  empty block, the bundle gives the block back (selector 22, `PrivateGive`);
-  the one empty block left is kept for the next picks. A pick's own block
-  goes back with its pick. Every call into the
+  empty block of its kind, the bundle gives the block back (selector 22,
+  `PrivateGive`); the one empty block left of each kind is kept for the next
+  picks. A pick's own block goes back with its pick. Every call into the
   kext first posts the destroys the control ring holds, so the last object's
   destroy goes first. The kext posts `PRIVATE_GIVE` and returns. The host
   refuses it while an object of the context's still lies in the block, answers
@@ -5843,7 +5941,13 @@ kext feature bit of its own), and the bundle reads it from the device's
 features.
 - **The bundle.** A `MANAGED_BUFFER_CREATE` (a slab's Managed buffer over its
   Shared copy, and a Managed no-copy buffer over its Shared buffer over the
-  pages) carries the CPU copy's address as its `gpu_address`, the copy's
+  pages) carries the CPU copy's address as its `gpu_address`, or 0 where the
+  host placed the copy (`IMPORT_ADDRESSES_LATER`), which names the same
+  address and asks nothing of the host. There the app's first read of the
+  buffer's `gpuAddress`, or an argument encoder's write of it, asks it with
+  `PAGES_BUFFER_ADDRESS`, and the host then takes the address as held: where
+  the host's driver gives no import back at its address, a VM is refused its
+  suspend only while something holds one. Elsewhere it is the copy's
   first byte as the copy's create gave it, and the buffer answers that
   `gpuAddress`. The bundle takes no Private block pick and no pick in the
   context's range for it, and gives none back at its destroy: the copy's own
@@ -7187,7 +7291,7 @@ before that:
   and as its message goes on its ring: under the ring's lock, before `producer`
   is published, at `RGFX_GUEST_TIMES_POSTED_OFFSET` (64) of the message, or of
   the block the ring's reference names. The op, 32 bytes, goes first.
-- At each `VBLANK`'s reading of `HOST_TIME` the framebuffer writes ring 0's
+- At each `VBLANK` the framebuffer writes ring 0's
   `guest_clock_offset_ns`, the held reading's offset, then
   `guest_clock_bound_ns`, its bound (half the reading's round trip, widened by
   50 ppm of its age), with release. The host zeroes both at a reset.

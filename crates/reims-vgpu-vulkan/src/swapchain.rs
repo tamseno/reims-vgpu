@@ -20,15 +20,57 @@
 //! with it rt can read a drawable as an input attachment of the pass that renders it, where the
 //! device has no attachment feedback loop, rather than through an image of its own.
 //!
-//! **Present mode.** Never one that tears, and never one that makes the guest wait: MAILBOX
-//! where the surface offers it, with at least four images, so that taking an image rarely waits
-//! for the compositor to give one back; else FIFO ([`present_mode`]), with at least three, or on
-//! Windows two ([`images_for`]). Either way a frame faster than the screen replaces or queues
-//! behind the one before: the window shows up to the screen's rate. FIFO_LATEST_READY
-//! (`VK_EXT_present_mode_fifo_latest_ready`) is not asked for: it would serve only a surface
-//! without MAILBOX, and every surface measured offers MAILBOX (an RTX 5080 Laptop GPU's NVIDIA
-//! driver under KWin). KosmicKrisp's surface on macOS offers FIFO and IMMEDIATE alone, and it
-//! lists no such extension (**read from code**, Mesa 26.3.2).
+//! **Present mode.** Never one that tears, and never one that makes the guest wait: MAILBOX where
+//! the surface offers it, else FIFO_LATEST_READY (`VK_KHR_present_mode_fifo_latest_ready`, or the
+//! `VK_EXT` one before it) where the device and the surface both do, each with at least four
+//! images, so that taking an image rarely waits for the compositor to give one back; else FIFO,
+//! with at least three, or on Windows two ([`present_mode`], [`images_for`]). With the first two the
+//! newest frame that is ready at a refresh is the one shown, and a frame faster than the screen
+//! replaces the one before it; with FIFO it queues behind it. The window shows up to the screen's
+//! rate with each. MAILBOX goes first as it gives a replaced image back at once, where
+//! FIFO_LATEST_READY gives it back at the refresh.
+//!
+//! On Windows no device is opened with FIFO_LATEST_READY for now, so a window there presents with
+//! MAILBOX or FIFO as before: people there report that the desktop lost its smoothness, and until
+//! that is settled and the mode is measured there on an AMD GPU, whose windows alone it would
+//! change by what the drivers offer (below), the presents stay as they were.
+//!
+//! What the drivers offer: NVIDIA's for Linux both to a Wayland window, and to an X11 window
+//! FIFO_LATEST_READY and no MAILBOX (**measured**, an RTX 5080 Laptop GPU, NVIDIA 615.71.09,
+//! KWin's Wayland and Xwayland), and its own for Windows both (read from public reports, not run
+//! here); AMD's own for Windows no MAILBOX, and a mode the reports cannot name beside the
+//! extension (read the same way, its drivers 2.0.395 and 2.0.416); Mesa's MAILBOX in every window
+//! system but macOS's, and never FIFO_LATEST_READY (**read from code**, Mesa 26.3.2); Intel's for a
+//! UHD 630 on Windows neither (**measured**). KosmicKrisp's surface on macOS offers FIFO and
+//! IMMEDIATE alone, and it lists no such extension (**read from code**, Mesa 26.3.2).
+//!
+//! **What FIFO_LATEST_READY gains and costs.** **Measured** 2026-12-27 with a test program that has
+//! this module's images and turns, not with the library, in Wayland windows of compositors with no
+//! screen, on an RTX 5080 Laptop GPU whose host was busy: from the guest's frame to the screen, and
+//! the frames shown a second, medians of 3 runs at 120 Hz and of 6 at 60 Hz, the guest drawing at
+//! the screen's rate:
+//!
+//! | the window presents with | 120 Hz (mutter) | 60 Hz (KWin) |
+//! |---|---|---|
+//! | FIFO_LATEST_READY | 4.3 ms, 120 | 16.7 ms, 47 |
+//! | MAILBOX | 2.9 ms, 119 | 16.8 ms, 40 |
+//! | FIFO, two frames waiting (below) | 25.4 ms, 95 | 33.6 ms, 43 |
+//! | FIFO, one waiting (below) | 11.4 ms, 91 | 21.0 ms, 48 |
+//! | FIFO with two images and no turns, as on Windows without `VK_KHR_present_wait` | 18.6 ms, 97 | 45.0 ms, 46 |
+//!
+//! At 60 Hz the frames a second differ by less than the runs of one mode do. FIFO_LATEST_READY left
+//! out about 5 % of the frames it was given there, two having come in one refresh, as MAILBOX does,
+//! where FIFO left out almost none. When an X11 window's frame reaches the screen is not measured:
+//! the driver's answer to `vkWaitForPresentKHR` comes before that there.
+//!
+//! On a quiet host the two modes show the same at 60 Hz. **Measured** 2026-12-27 with the library
+//! itself, a guest's page that moves at 60 Hz in a borderless X11 window of 3840x2160 (KWin's
+//! Xwayland, no screen), on the same GPU, the host's load under 7, in three rounds of 25 s of each
+//! mode by turns: FIFO showed 58.9 frames a second in each round, with 18, 19 and 16 gaps of more
+//! than 25 ms, and FIFO_LATEST_READY 58.9, 58.8 and 58.9, with 16, 19 and 17. It left out one frame
+//! a round at most. The page gives no more: its box stands still for two or three
+//! frames each time it turns round, every 1.57 s, which makes 58.9 pictures a second and 16 gaps in
+//! 25 s by its own arithmetic.
 //!
 //! **The queue in FIFO.** FIFO shows every frame presented, in order, one a refresh. A window that
 //! draws faster than the screen would keep every image the swapchain has queued, so each frame
@@ -56,8 +98,9 @@
 //! on without it; two in a row have two wait again, as a frame out of step does. One alone is a
 //! frame that was itself drawn late (the first of a surface's, whose pipeline compiles, 15 ms on an
 //! Iris Xe). With two waiting, FIFO shows a frame each refresh, so the frames then tell the
-//! screen's refresh, where it is longer than the one the window was told. With MAILBOX nothing waits
-//! and no present carries a number: the newest frame replaces the one before it.
+//! screen's refresh, where it is longer than the one the window was told. With MAILBOX or
+//! FIFO_LATEST_READY nothing waits and no present carries a number: the newest frame replaces the
+//! one before it.
 //!
 //! A window that is not shown is told of no present. Its wait ends after [`WAIT_NS`], and where two
 //! frames wait by then the draw presents nothing and is tried again, as where no image came: a
@@ -184,8 +227,9 @@ pub(crate) const END_WAIT_NS: u64 = 1_000_000_000;
 /// queue is waited idle (the module doc): each keeps its images until it is destroyed.
 pub(crate) const RETIRED: usize = 4;
 
-/// The images a swapchain asks for at least, by present mode ([`images_for`]).
-const MAILBOX_IMAGES: u32 = 4;
+/// The images a swapchain asks for at least, by present mode ([`images_for`]): with MAILBOX or
+/// FIFO_LATEST_READY.
+const NEWEST_IMAGES: u32 = 4;
 /// With FIFO.
 const FIFO_IMAGES: u32 = 3;
 /// With FIFO on Windows.
@@ -713,19 +757,16 @@ pub(crate) fn takes_turns(mode: vk::PresentModeKHR, waits: bool) -> bool {
     mode == vk::PresentModeKHR::FIFO && waits && crate::os::SHORT_WAITS
 }
 
-/// `VK_PRESENT_MODE_FIFO_LATEST_READY_KHR` / `_EXT` (`1000361000`), which ash 0.38.0+1.3.281
-/// predates. VSync-synchronized FIFO queue that skips stale intermediate ready frames at VBlank
-/// and presents the latest ready frame without tearing.
+/// `VK_PRESENT_MODE_FIFO_LATEST_READY_KHR`, and `_EXT`, which is the same value: ash has neither.
 pub(crate) const FIFO_LATEST_READY: vk::PresentModeKHR =
     vk::PresentModeKHR::from_raw(1_000_361_000);
 
-/// Whether `VK_KHR/EXT_present_mode_fifo_latest_ready` is allowed (`REIMS_VGPU_FIFO_LATEST_READY`,
-/// default ON; set to `0`/`false`/`off`/`no` to disable extension enablement and fall back cleanly
-/// to classic `MAILBOX` / `FIFO`).
-pub(crate) fn fifo_latest_ready_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        fifo_latest_ready_enabled_from(
+/// Explicit override from `REIMS_VGPU_FIFO_LATEST_READY` (`Some(true)` on `1`/`true`/`on`/`yes`,
+/// `Some(false)` on `0`/`false`/`off`/`no`, `None` when unset so platform default applies).
+pub(crate) fn fifo_latest_ready_override() -> Option<bool> {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        parse_fifo_latest_ready_override(
             std::env::var("REIMS_VGPU_FIFO_LATEST_READY")
                 .ok()
                 .as_deref(),
@@ -733,25 +774,43 @@ pub(crate) fn fifo_latest_ready_enabled() -> bool {
     })
 }
 
-/// Pure parser for `REIMS_VGPU_FIFO_LATEST_READY`: defaults to `true`, disabled on
-/// `0`/`false`/`off`/`no` (case-insensitive).
-fn fifo_latest_ready_enabled_from(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        let v = v.trim();
-        v == "0"
-            || v.eq_ignore_ascii_case("false")
-            || v.eq_ignore_ascii_case("off")
-            || v.eq_ignore_ascii_case("no")
-    })
+/// Pure parser for `REIMS_VGPU_FIFO_LATEST_READY` explicit overrides.
+fn parse_fifo_latest_ready_override(value: Option<&str>) -> Option<bool> {
+    let v = value?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("no")
+    {
+        return Some(false);
+    }
+    if v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        return Some(true);
+    }
+    None
 }
 
-/// Whether `mode` supersedes older queued frames with the latest ready frame at VBlank
-/// (`MAILBOX` or `FIFO_LATEST_READY`), benefiting from 4 swapchain images.
-pub(crate) fn is_latest_frame_mode(mode: vk::PresentModeKHR) -> bool {
+/// Pure helper returning whether `FIFO_LATEST_READY` is allowed when defaulting ON (non-Windows).
+#[cfg(test)]
+fn fifo_latest_ready_enabled_from(value: Option<&str>) -> bool {
+    parse_fifo_latest_ready_override(value).unwrap_or(true)
+}
+
+/// Whether a swapchain that presents with `mode` shows the newest frame ready at a refresh, and
+/// leaves out those before it: MAILBOX's and FIFO_LATEST_READY's do.
+pub(crate) fn shows_newest(mode: vk::PresentModeKHR) -> bool {
     mode == vk::PresentModeKHR::MAILBOX || mode == FIFO_LATEST_READY
 }
 
-/// Human-readable Vulkan present mode name for logs (ash's enum omits `Debug`).
+/// The name of one of the modes [`present_mode`] picks, for the log: ash builds its enums without
+/// `Debug`.
 pub(crate) fn present_mode_name(mode: vk::PresentModeKHR) -> &'static str {
     if mode == FIFO_LATEST_READY {
         "FIFO_LATEST_READY"
@@ -763,30 +822,28 @@ pub(crate) fn present_mode_name(mode: vk::PresentModeKHR) -> &'static str {
 }
 
 /// The present mode of a swapchain over a surface offering `modes` (the module doc): MAILBOX
-/// where offered, else FIFO, which every surface offers.
+/// where offered, else FIFO_LATEST_READY where offered on a device that enabled its feature
+/// (`latest_ready`), else FIFO, which every surface offers.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    choose_present_mode_with(modes, false, false, None)
+pub(crate) fn present_mode(modes: &[vk::PresentModeKHR], latest_ready: bool) -> vk::PresentModeKHR {
+    choose_present_mode_with(modes, latest_ready, false, None)
 }
 
 /// Selects a tear-free present mode across all Vulkan drivers:
 /// - Honors optional `REIMS_VGPU_PRESENT_MODE` (`fifo_latest_ready`, `mailbox`, `fifo`) when the
 ///   requested mode is supported by both device and surface.
-/// - On Windows (`prefer_fifo_latest_ready = true`), prefers `FIFO_LATEST_READY` when enabled on
-///   the device and offered by the surface, because it is explicitly VSync-synchronized (so
-///   driver-enforced global VSync does not silently downgrade it to sequential FIFO queue lag
-///   while preserving G-SYNC/VRR and latest-frame semantics), falling back to `MAILBOX` then `FIFO`.
-/// - Elsewhere, prefers `MAILBOX`, then `FIFO_LATEST_READY` (for FIFO-only compositors that
-///   support it), then `FIFO`.
+/// - Otherwise matches [`present_mode`] (or prefers `FIFO_LATEST_READY` when explicitly opted in
+///   with `prefer_fifo_latest_ready`).
 pub(crate) fn choose_present_mode(
     modes: &[vk::PresentModeKHR],
     has_fifo_latest_ready: bool,
     prefer_fifo_latest_ready: bool,
 ) -> vk::PresentModeKHR {
     let override_mode = std::env::var("REIMS_VGPU_PRESENT_MODE").ok();
+    let lr_allowed = has_fifo_latest_ready && fifo_latest_ready_override() != Some(false);
     choose_present_mode_with(
         modes,
-        has_fifo_latest_ready && fifo_latest_ready_enabled(),
+        lr_allowed,
         prefer_fifo_latest_ready,
         override_mode.as_deref(),
     )
@@ -833,7 +890,8 @@ fn choose_present_mode_with(
 }
 
 /// The images to ask for of a surface of `caps`: one past the fewest it takes, so that a take
-/// waits for no image the window system still shows, and at least the present mode's own number.
+/// waits for no image the window system still shows, and at least the present mode's own number,
+/// `newest` telling whether it shows the newest frame ([`shows_newest`]).
 ///
 /// In FIFO on Windows two, or the fewest the surface takes. A window there presents through the
 /// desktop's compositor, which shows its frames in order, so a third image is a frame more in
@@ -850,9 +908,9 @@ fn choose_present_mode_with(
 /// The last case is the one where a spare image could keep a late frame's refresh: 29 of 600
 /// refreshes showed no new frame with three images (27 to 33) and 35 with two (32 to 37), ranges
 /// that overlap. Without such work it is one or none with either.
-pub(crate) fn images_for(caps: &vk::SurfaceCapabilitiesKHR, mailbox: bool, windows: bool) -> u32 {
-    let count = match (mailbox, windows) {
-        (true, _) => (caps.min_image_count.saturating_add(1)).max(MAILBOX_IMAGES),
+pub(crate) fn images_for(caps: &vk::SurfaceCapabilitiesKHR, newest: bool, windows: bool) -> u32 {
+    let count = match (newest, windows) {
+        (true, _) => (caps.min_image_count.saturating_add(1)).max(NEWEST_IMAGES),
         (false, true) => (caps.min_image_count).max(WINDOWS_FIFO_IMAGES),
         (false, false) => (caps.min_image_count.saturating_add(1)).max(FIFO_IMAGES),
     };
@@ -964,13 +1022,22 @@ mod tests {
         assert!(of(&[(F::B8G8R8A8_SRGB, srgb)]).is_none());
     }
 
-    /// MAILBOX where the surface offers it, else FIFO; never a mode that tears
+    /// MAILBOX where the surface offers it, else FIFO_LATEST_READY where the surface offers it and
+    /// the device enabled it, else FIFO; never a mode that tears
     #[test]
-    fn mailbox_is_taken_where_offered_else_fifo() {
+    fn mailbox_is_taken_where_offered_then_fifo_latest_ready_then_fifo() {
         use vk::PresentModeKHR as M;
-        assert!(present_mode(&[M::IMMEDIATE, M::FIFO, M::MAILBOX]) == M::MAILBOX);
-        assert!(present_mode(&[M::FIFO, M::FIFO_RELAXED, M::IMMEDIATE]) == M::FIFO);
-        assert!(present_mode(&[M::FIFO]) == M::FIFO);
+        const LATEST: M = FIFO_LATEST_READY;
+        for latest_ready in [false, true] {
+            let of = |modes: &[M]| present_mode_name(present_mode(modes, latest_ready));
+            assert_eq!(of(&[M::IMMEDIATE, LATEST, M::FIFO, M::MAILBOX]), "MAILBOX");
+            assert_eq!(of(&[M::FIFO, M::FIFO_RELAXED, M::IMMEDIATE]), "FIFO");
+            assert_eq!(of(&[M::FIFO]), "FIFO");
+            let offered = of(&[M::IMMEDIATE, M::FIFO, M::FIFO_RELAXED, LATEST]);
+            let expected = ["FIFO", "FIFO_LATEST_READY"][usize::from(latest_ready)];
+            assert_eq!(offered, expected, "enabled: {latest_ready}");
+        }
+        assert!(shows_newest(M::MAILBOX) && shows_newest(LATEST) && !shows_newest(M::FIFO));
     }
 
     /// `choose_present_mode_with` selects `FIFO_LATEST_READY` only when the device feature is
@@ -1105,13 +1172,13 @@ mod tests {
 
     #[test]
     fn a_fifo_window_on_windows_asks_for_two_images_and_others_for_a_spare() {
-        let asked = |min, max, mailbox, windows| {
+        let asked = |min, max, newest, windows| {
             let caps = vk::SurfaceCapabilitiesKHR {
                 min_image_count: min,
                 max_image_count: max,
                 ..vk::SurfaceCapabilitiesKHR::default()
             };
-            images_for(&caps, mailbox, windows)
+            images_for(&caps, newest, windows)
         };
         assert_eq!(asked(2, 64, false, true), 2, "FIFO on Windows");
         assert_eq!(asked(1, 0, false, true), 2, "one image would tear or stall");
@@ -1119,7 +1186,11 @@ mod tests {
         assert_eq!(asked(2, 0, false, false), 3, "FIFO elsewhere");
         assert_eq!(asked(3, 0, false, false), 4, "a spare past the fewest");
         for windows in [false, true] {
-            assert_eq!(asked(2, 0, true, windows), 4, "MAILBOX");
+            assert_eq!(
+                asked(2, 0, true, windows),
+                4,
+                "MAILBOX and FIFO_LATEST_READY"
+            );
         }
         assert_eq!(asked(2, 3, true, false), 3, "the most the surface takes");
     }
@@ -1158,6 +1229,7 @@ mod tests {
         assert_eq!(takes_turns(fifo, true), !cfg!(target_os = "macos"));
         assert!(!takes_turns(fifo, false));
         assert!(!takes_turns(mailbox, true));
+        assert!(!takes_turns(FIFO_LATEST_READY, true));
     }
 
     /// A refresh of the screens below, in nanoseconds.

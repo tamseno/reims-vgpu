@@ -473,6 +473,20 @@ pub enum Cmd {
     /// Take the installer out of a VM; a running VM need not stop, and drops it at its next
     /// start
     Eject { name: String },
+    /// Give a VM that's shut down another name; its folder keeps the old one
+    Rename {
+        name: String,
+        /// Its new name
+        new_name: String,
+    },
+    /// Make the disk of an x86-64 VM that's shut down larger
+    #[command(after_help = resize_help())]
+    Resize {
+        name: String,
+        /// The disk's new size, such as 256G; it can't be smaller than it is
+        #[arg(value_parser = parse_size_mib)]
+        size: u64,
+    },
     /// Replace a VM's OpenCore image with one the installed reims-util makes, presenting
     /// the same Mac
     #[command(name = "update-opencore", after_help = UPDATE_OPENCORE_HELP)]
@@ -1239,6 +1253,17 @@ Until the last step the VM is only read, so an upgrade that fails or is stopped 
 was. After it, `reims-ctl snapshot list NAME` shows the VM as it was, \"before macOS 27.3.1\", \
 and `reims-ctl snapshot restore` goes back to it.";
 
+/// What `reims-ctl resize --help` ends with.
+fn resize_help() -> String {
+    format!(
+        "The disk takes more of this computer's space only as macOS writes to it. macOS goes on \
+         using the old size until you run these in one window of its Terminal, one at a time:\
+         \n{}\n\nA snapshot keeps the size the disk had: restoring one from before brings the old \
+         size back.",
+        crate::resize::IN_MACOS
+    )
+}
+
 /// What `reims-ctl snapshot --help` ends with.
 const SNAPSHOT_HELP: &str = "\
 A snapshot keeps everything a VM has on disk at one moment: its disks, its firmware's \
@@ -1286,7 +1311,8 @@ impl crate::snapshot::checkpoint::Guest for Here<'_> {
     }
 
     fn refuse(&self) -> Result<()> {
-        crate::suspend::supported(self.vm, self.host)
+        crate::suspend::supported(self.vm, self.host)?;
+        crate::suspend::fits(self.vm)
     }
 
     fn free(&self) -> Result<u64> {
@@ -2071,6 +2097,13 @@ pub fn main(cli: Cli) -> Result<i32> {
             let mut vm = Registry::load()?.open(&name)?;
             println!("{}", set_installer(&mut vm, None, &mut |_| {})?);
         }
+        Cmd::Rename { name, new_name } => {
+            println!("{}", crate::rename::rename(&name, &new_name)?);
+        }
+        Cmd::Resize { name, size } => {
+            let vm = Registry::load()?.open(&name)?;
+            println!("{}", crate::resize::resize(&vm, size)?);
+        }
         Cmd::UpdateOpencore {
             name,
             boot_selection,
@@ -2616,19 +2649,13 @@ pub fn resolve_gpu(arg: &str) -> Result<vm::Gpu> {
     }
 }
 
-fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
+/// The VM that `create`'s arguments ask for.
+fn spec_given(a: &CreateArgs) -> Result<Spec> {
     let name = a
         .name
         .clone()
         .or(a.name_pos.clone())
         .ok_or_else(|| with_create_examples("give the VM a name: reims-ctl create NAME"))?;
-    // Nothing a VM is made from: whatever create says is missing, the examples show the ways.
-    let source = a.macos.is_some()
-        || a.installer.is_some()
-        || a.disk.is_some()
-        || a.opencore.is_some()
-        || a.ipsw.is_some();
-    let arm64 = a.ipsw.is_some() || host.default_profile() == Some(Profile::VmappleArm64);
     let mut s = Spec::new(&name);
     s.dir = a
         .dir
@@ -2682,6 +2709,19 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     s.wireless = given.wireless.unwrap_or(false);
     s.ssh_port = given.ssh_port;
     s.forwards = given.forwards()?.unwrap_or_default();
+    Ok(s)
+}
+
+fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
+    let s = spec_given(&a)?;
+    let name = s.name.clone();
+    // Nothing a VM is made from: whatever create says is missing, the examples show the ways.
+    let source = a.macos.is_some()
+        || a.installer.is_some()
+        || a.disk.is_some()
+        || a.opencore.is_some()
+        || a.ipsw.is_some();
+    let arm64 = a.ipsw.is_some() || host.default_profile() == Some(Profile::VmappleArm64);
     let created = stopping_at_interrupt(arm64, || {
         create::create_at_terminal(s, host, &mut |p| crate::os::say(&format!("{name}: {p}")))
     });
@@ -2881,6 +2921,7 @@ fn offer_usb_rules(devices: Vec<crate::usb::HostDevice>) -> Vec<crate::usb::Host
 
 /// On a terminal, offers to write 0 to MGLRU's thrashing guard, `file`, with sudo; then how to
 /// keep it at 0, or to turn it off where it is not. Without a terminal it only tells.
+#[expect(clippy::disallowed_methods, reason = "a person answers sudo")]
 fn offer_min_ttl_off(file: &Path) -> String {
     use std::io::IsTerminal;
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -2931,6 +2972,9 @@ pub fn delete_vm(name: &str, keep_files: bool) -> Result<String> {
     // Read again: another reims-ctl may have put a VM on the list since.
     let mut notes = String::new();
     Registry::change(&mut |n| notes += &format!("\nnote: {n}"), |reg| {
+        if reg.find(name).is_none_or(|e| e.dir != entry.dir) {
+            bail!("the list of VMs changed meanwhile: try again");
+        }
         Ok(reg.remove(name))
     })?;
     let dir = paths::tilde(&entry.dir);
@@ -4916,6 +4960,9 @@ fn plural(n: usize, what: &str) -> String {
 }
 
 #[cfg(test)]
+mod settings_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testenv::Env;
@@ -5482,7 +5529,7 @@ mod tests {
         let dir = env.root.join("vms/x");
         register("x", &dir, "name = ");
         let pidfile = vm::pidfile_in(&dir);
-        let mut qemu = crate::runtime::test_qemu(&pidfile, 30);
+        let mut qemu = crate::runtime::test_qemu(&pidfile);
         let r = delete_vm("x", false);
         let _ = qemu.kill();
         let _ = qemu.wait();
@@ -6554,7 +6601,7 @@ mod tests {
                     found, so the VM runs on AMD Radeon 780M\n";
         std::fs::write(&log, said).unwrap();
         assert_eq!(gpu(&vm), "NVIDIA GeForce RTX 3090");
-        let mut qemu = runtime::test_qemu(&vm.pidfile(), 30);
+        let mut qemu = runtime::test_qemu(&vm.pidfile());
         assert_eq!(
             gpu(&vm),
             "AMD Radeon 780M, as NVIDIA GeForce RTX 3090 was not found"
@@ -6611,7 +6658,7 @@ mod tests {
             "automatic: NVIDIA RTX 3090 (NV) at its last start"
         );
         assert!(runtime::guest_drivers_warning(&vm).is_empty());
-        let mut qemu = runtime::test_qemu(&vm.pidfile(), 30);
+        let mut qemu = runtime::test_qemu(&vm.pidfile());
         assert_eq!(gpu(&vm), "automatic: NVIDIA RTX 3090 (NV)");
         picks(
             "again",

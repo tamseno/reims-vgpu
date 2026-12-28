@@ -267,6 +267,7 @@ mod views_let_go;
 mod work;
 pub(crate) mod worker;
 
+pub(crate) use video::EncodeEntry;
 #[cfg(windows)]
 pub(crate) use video::LaterCodec;
 pub(crate) use video::RegionMemory;
@@ -300,6 +301,7 @@ use library::{Libraries, LibraryRef};
 pub(crate) use library::{LibraryJob, LibraryStart, MadeLibrary, complete, make_library};
 use managed::{STORAGE_MODE_MANAGED, storage_mode};
 pub(crate) use pipeline_key::PipelineKey;
+pub(crate) use region_stretch::Unit;
 use sequencer::Sequencer;
 pub(crate) use sequencer::Ticket;
 #[cfg(test)]
@@ -1299,7 +1301,7 @@ pub(crate) struct Shared<P: Platform> {
     /// The views of the IOSurfaces whose blocks name their own guest pages ([`surface_pages`]),
     /// under their lock, whose long holds are logged ([`surface_pages::ViewsLock`]).
     surface_views: surface_pages::ViewsLock<P>,
-    /// The region's stretches imported whole ([`region_stretch`]).
+    /// The region's stretches or blocks imported whole ([`region_stretch`]).
     region_stretches: Mutex<region_stretch::Stretches<P>>,
     /// The device's resets so far, the views' count ([`surface_pages::SurfaceViews::resets`]):
     /// raised under the views' lock at the reset, and read without it, Acquire, at a
@@ -1923,6 +1925,9 @@ pub struct GraphicsDecoder<P: Platform> {
     /// its block and once, each held until the buffer's finish marks it dirty
     /// ([`Self::note_shape`]).
     shapes_written: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
+    /// The shapes, by block and id, whose whole extent was already copied into their cache's
+    /// buffer after their last write in the command buffer being walked ([`Self::reconcile_shapes`]).
+    shapes_in_buffer: RefCell<Vec<(u64, u64)>>,
     /// The shapes, each by its block and id, whose views the command buffer being walked named so
     /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
     /// the walk did not see is not taken as one of these, whose access the walk judged
@@ -2295,6 +2300,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             recent: Recent::new(),
             recording: record::Recording::default(),
             shapes_written: RefCell::new(Vec::new()),
+            shapes_in_buffer: RefCell::new(Vec::new()),
             shapes_named: RefCell::new(Vec::new()),
             over_caches: RefCell::new(Vec::new()),
             failed: Cell::new(Failure::None),
@@ -2366,6 +2372,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.shapes_written.replace(pieces.shapes_written.take());
         self.shapes_named.replace(pieces.shapes_named.take());
         self.over_caches.replace(pieces.over_caches.take());
+        (self.shapes_in_buffer).replace(pieces.shapes_in_buffer.take());
         self.failed.set(pieces.failed.get());
         self.told.set(pieces.told.get());
         self.encoder_shapes.replace(pieces.encoder_shapes.take());
@@ -3669,6 +3676,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         // What the host's video devices made of the block's memory goes with its life.
         drop(self.shared.block_lives.lock().remove(&offset));
+        // And so does the platform's import of it, which frees once the GPU's work in it ended.
+        self.region_block_released(offset);
         let worker = Arc::clone(&self.shared.let_go_worker);
         let let_go = Box::new(move |cache| worker.drop_later(offset, offset, cache));
         let region = Arc::clone(&self.shared.region);
@@ -4044,6 +4053,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         let block = ledger.block_of(self.holder(), pin, length)?;
         self.record_pin(pin, length);
         Some(block.get())
+    }
+
+    /// Whether any of the `length` bytes at GPU address `pin` lie in a Private block the current
+    /// context took for buffers alone (`RGFX_PRIVATE_HOLDS_BUFFERS`), or any context did where
+    /// there is none, as for [`Self::pin_block`].
+    fn in_buffers_block(&self, pin: u64, length: u64) -> bool {
+        (self.shared.private.get())
+            .is_some_and(|ledger| ledger.buffers_alone(self.holder(), pin, length))
     }
 
     /// The `count` records of `stride` bytes from region offset `offset`, where they lie in one
@@ -4923,6 +4940,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             .map(|(_, life)| life)
             .collect();
         drop(lives);
+        self.region_context_closed();
         let libraries = self.shared.libraries.lock().ids_of(context);
         for id in libraries {
             if let Err(refusal) = refusals::refusing(|| self.forget_library(id)) {
@@ -5155,6 +5173,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             );
         }
         shared.surface_views.lock().reset();
+        self.region_reset();
         // And every life of a block of the region: the kext grants the blocks afresh, of other
         // sizes at the same offsets, and a life kept across would give a block granted after it
         // the identity of a mapping of another length, for which a device keeps its imports (an
@@ -5551,10 +5570,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // BUFFER_CREATE's is.
                 let pin = (m.gpu_address != 0).then_some(m.gpu_address);
                 let span = (m.region_offset, m.length);
-                let made = self.region_stretch(device, span).and_then(|stretch| {
-                    let options = m.options.into();
+                let options = m.options.into();
+                let whole = self.region_import(device, span, region_stretch::Over::Buffer, options);
+                let made = whole.and_then(|whole| {
                     unkept::Kind::Region
-                        .making(|| self.buffer_over_block(device, span, options, pin, stretch))
+                        .making(|| self.buffer_over_block(device, span, options, pin, whole))
                 });
                 let buffer = match made {
                     Ok(buffer) => buffer,
@@ -5611,6 +5631,12 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // A device-placed heap at a guest-picked GPU address (0 lets the
                 // host choose). Heaps over host memory land with that region's decode.
                 let pin = (m.gpu_address != 0).then_some(m.gpu_address);
+                // The platform may have given a block for buffers alone memory that no heap's
+                // texture can lie in.
+                if pin.is_some_and(|pin| self.in_buffers_block(pin, m.size_bytes)) {
+                    heap_among_buffers(m.obj_id, m.gpu_address, m.size_bytes);
+                    return Err(DecodeError::Refused.into());
+                }
                 let desc = HeapDesc {
                     pin_block: self.pin_block(pin, m.size_bytes),
                     ..heap_desc(m.size_bytes, m.heap_type, m.options, pin)
@@ -5642,7 +5668,23 @@ impl<P: Platform> GraphicsDecoder<P> {
                     )
                 };
                 let (region, span) = (Arc::clone(&self.region), (m.region_offset, length));
-                self.heap_over(device, &m, unkept::Kind::Region, bytes, region, span, None)
+                let options = m.options.into();
+                let whole = self.region_import(device, span, region_stretch::Over::Heap, options);
+                let whole = match whole {
+                    Ok(whole) => whole,
+                    Err(cause) => return Err(DecodeError::refused_for(cause).into()),
+                };
+                let at = whole.as_ref().and_then(|whole| whole.at);
+                let keep = (whole, region);
+                self.heap_over(
+                    device,
+                    &m,
+                    unkept::Kind::Region,
+                    (bytes, at),
+                    keep,
+                    span,
+                    None,
+                )
             }
             RGFX_CMD_HEAP_OVER_POOL => {
                 let m = message_of::<RgfxHeapOverHostMemory>(message)?;
@@ -5671,7 +5713,15 @@ impl<P: Platform> GraphicsDecoder<P> {
                     // it, holds off.
                     let bytes = unsafe { HostRange::new(at, length) };
                     let (span, ram) = ((span, length), Some((at, length)));
-                    self.heap_over(device, &m, unkept::Kind::Pool, bytes, keep, span, ram)
+                    self.heap_over(
+                        device,
+                        &m,
+                        unkept::Kind::Pool,
+                        (bytes, None),
+                        keep,
+                        span,
+                        ram,
+                    )
                 });
                 made.unwrap_or_else(|| Err(DecodeError::BadReference.into()))
             }
@@ -6144,16 +6194,17 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// Makes the heap `m` asks for over `bytes` of the guest's memory, of `kind`, and stores it over
-    /// the `span` they are, at `ram` where they are the guest's RAM ([`Self::heap_made`]). The
-    /// heap's deallocator holds `keep`, which keeps the bytes mapped, until the platform let go of
-    /// its import of them.
+    /// the `span` they are, at `ram` where they are the guest's RAM ([`Self::heap_made`]). Where a
+    /// block the platform knows holds the bytes, `at` is their GPU address in it, and the heap a
+    /// range of it, else at the guest's address where the platform keeps it. The heap's deallocator
+    /// holds `keep`, which keeps the bytes mapped, until the platform let go of its import of them.
     #[allow(clippy::too_many_arguments)] // the two creates' answers to where the bytes lie
     fn heap_over(
         &self,
         device: &P::Device,
         m: &RgfxHeapOverHostMemory,
         kind: unkept::Kind,
-        bytes: HostRange,
+        (bytes, at): (HostRange, Option<u64>),
         keep: impl Send + 'static,
         span: (u64, u64),
         ram: Option<(HostPtr, u64)>,
@@ -6162,6 +6213,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let desc = heap_desc(m.size_bytes, m.heap_type, m.options, pin);
         let made = kind.making(|| {
             let deallocator: NoCopyDeallocator = Box::new(move || drop(keep));
+            let desc = heap_desc(m.size_bytes, m.heap_type, m.options, at.or(pin));
             device.new_heap_over_host_memory(bytes, &desc, Some(deallocator))
         });
         self.heap_made(m.obj_id, &desc, kind, made, Some(span), ram)
@@ -8606,6 +8658,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         {
             noted.push((used.block, used.reference.clone_ref()));
         }
+        self.shapes_in_buffer
+            .borrow_mut()
+            .retain(|&(block, sid)| !(block == used.block && sid == id));
         let mut encoder = self.encoder_shapes.borrow_mut();
         if let Some(at) = encoder.iter().position(|(_, s)| s.id() == id) {
             let again = encoder.remove(at);
@@ -8688,6 +8743,17 @@ fn shared_heap_refused(obj_id: u64, size: u64, heap_type: i32, options: u32) {
         "heap {obj_id:#x} not made: a Shared heap ({size:#x} bytes of type {heap_type}, options \
          {options:#x}), which an x86-64 guest's Mac makes none of: its Metal ends the process at \
          the heap's descriptor (\"Shared storage mode disallowed\"), and the platform is not asked"
+    );
+}
+
+/// Logs a `HEAP_CREATE` refused unmade, as it lies in a Private block its context took for buffers
+/// alone: the guest's bundle keeps its heaps in blocks of their own.
+#[cold]
+#[inline(never)]
+fn heap_among_buffers(obj_id: u64, gpu_address: u64, size: u64) {
+    log::warn!(
+        "heap {obj_id:#x} not made: its {size:#x} bytes at {gpu_address:#x} lie in a Private block \
+         its context took for buffers alone, and the platform is not asked"
     );
 }
 
@@ -16302,6 +16368,7 @@ lacks {part}"
         ledger.take(
             1,
             0x2_0000,
+            crate::pool::BlockHolds::Anything,
             Box::new(move |taken| {
                 let _ = tx.send(taken);
             }),
@@ -16387,6 +16454,69 @@ lacks {part}"
         ] {
             assert_eq!(dec.gpu_address_of(obj_id), Some(pin), "{obj_id:#x}");
         }
+        ledger.close();
+    }
+
+    /// A `HEAP_CREATE` that touches a Private block its context took for buffers alone is refused,
+    /// the platform not asked, and makes nothing, while a buffer there is made; a heap in a block
+    /// for anything is made, and so is another context's at an address in the first block, its own
+    /// pick, which the platform places outside every block of the context's.
+    #[test]
+    fn a_heap_in_a_block_for_buffers_alone_is_refused_unmade() {
+        use crate::pool::BlockHolds;
+        use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxHeapCreate};
+        use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
+        let p = Arc::new(FakePlatform::new());
+        let device = p.device();
+        let mut dec = GraphicsDecoder::<FakePlatform>::new(
+            Arc::clone(&p),
+            Arc::new(Region::new(0x10000).unwrap()),
+        );
+        let ledger = PrivateBlocks::new(None, Box::new(|| MonoTime::from_nanos(0)));
+        dec.set_private_blocks(ledger.clone());
+        let take = |holds| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let answer = Box::new(move |taken| {
+                let _ = tx.send(taken);
+            });
+            ledger.take(1, 0x2_0000, holds, answer);
+            rx.try_recv().expect("answered at once").expect("a block")
+        };
+        let (anything, _) = take(BlockHolds::Anything);
+        let (buffers, len) = take(BlockHolds::Buffers);
+        let obj = |context: u64, n: u64| (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
+        let heap = |obj_id, gpu_address| RgfxHeapCreate {
+            header: RgfxMsgHeader::of(RGFX_CMD_HEAP_CREATE, size_of::<RgfxHeapCreate>(), 0),
+            obj_id,
+            gpu_address,
+            size_bytes: 0x4000,
+            options: 0x20,
+            heap_type: 0,
+        };
+        dec.set_context(Some(1));
+        // At its start, and over its first and its last bytes.
+        for at in [buffers, buffers - 0x2000, buffers + len - 0x2000] {
+            let mark = p.call_log().mark();
+            let refused = dec.decode(&device, heap(obj(1, 1), at).as_bytes()).unwrap();
+            assert_eq!(refused, Err(DecodeError::Refused), "{at:#x}");
+            let asked = p.call_log().sels_since(mark);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(dec.gpu_address_of(obj(1, 1)), None);
+        }
+        let buffer = RgfxBufferCreate {
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
+            obj_id: obj(1, 2),
+            gpu_address: buffers,
+            length: 0x4000,
+            options: 0x20,
+            ..RgfxBufferCreate::default()
+        };
+        assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
+        let made = heap(obj(1, 3), anything);
+        assert_eq!(dec.decode(&device, made.as_bytes()).unwrap(), Ok(()));
+        dec.set_context(Some(2));
+        let other = heap(obj(2, 1), buffers + 0x1_0000);
+        assert_eq!(dec.decode(&device, other.as_bytes()).unwrap(), Ok(()));
         ledger.close();
     }
 

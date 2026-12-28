@@ -24,6 +24,7 @@ mod displays;
 mod equal_creates;
 mod frames;
 mod full_ring;
+mod paravirtual_saves;
 mod prepass;
 #[cfg(not(windows))]
 mod records;
@@ -8342,6 +8343,60 @@ fn a_release_behind_a_close_waits_for_the_close_s_buffers() {
     assert_eq!(device.control.decoder().context_states(), 0);
 }
 
+/// Once the GPU is lost, no release and no close is answered OK, though every command buffer has
+/// ended: the GPU may still run them, and the kext would give the pages they write back to the
+/// guest's system. Neither one asked before the loss, whose buffer the loss ends, nor one asked
+/// after it with nothing in flight, nor one of a block an object lies in, which the kext would
+/// else keep for its release's next try
+#[test]
+fn a_release_and_a_close_after_the_gpu_is_lost_are_answered_lost() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    const SUBMIT: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    const COMPLETE: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x2_0000;
+    const BLOCK: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x10_0000;
+    const SIZE: u64 = 0x1_0000;
+    const RING_DATA: u32 = 0x1_0000;
+    guest.send(&device, block_grant(1, BLOCK, SIZE));
+    guest.send(&device, block_grant(2, BLOCK + SIZE, SIZE));
+    guest.send(&device, block_grant(2, BLOCK + 2 * SIZE, SIZE));
+    assert_eq!(
+        create_queue(&device, &mut guest, 1, 1, (SUBMIT, COMPLETE), RING_DATA, 0),
+        RGFX_STATUS_OK
+    );
+    let mut ring = QueueRing::new(&device, SUBMIT, COMPLETE, u64::from(RING_DATA));
+    ring.send(&device, command_buffer(obj(1, 1), 100));
+    let held = committed(&platform, 1)[0];
+    guest.send(&device, block_release(1, BLOCK, SIZE));
+    let release = guest.seqno;
+    guest.send(&device, context_close(1));
+    let close = guest.seqno;
+    assert!(quiet(&guest), "answered with the buffer in flight");
+
+    let world = platform.world();
+    world.lose();
+    assert!(world.complete(held, CommandBufferStatus::ERROR, None, CompleteOn::Caller));
+    assert_eq!(answer_of(&mut guest, release), RGFX_STATUS_LOST);
+    assert_eq!(answer_of(&mut guest, close), RGFX_STATUS_LOST);
+
+    guest.send(
+        &device,
+        buffer_over_host_memory(obj(2, 1), BLOCK + 2 * SIZE, 0x8000),
+    );
+    for block in [BLOCK + SIZE, BLOCK + 2 * SIZE] {
+        assert_eq!(
+            answered(&device, &mut guest, block_release(2, block, SIZE)),
+            RGFX_STATUS_LOST
+        );
+    }
+    assert_eq!(
+        answered(&device, &mut guest, context_close(2)),
+        RGFX_STATUS_LOST
+    );
+}
+
 /// A pipeline create whose compile its context's close cancelled (a process that quit with a
 /// create it posted without waiting still compiling) ends after the close and stores nothing: it
 /// makes the closed context no state again, as a late buffer or release does not.
@@ -10406,9 +10461,9 @@ fn a_present_the_window_system_holds_is_said_in_the_log() {
     write_writers(&device, BLOCK + WRITERS, &[(obj(1, 1), 5)]);
     guest.send(&device, present_surface(0x77));
     presents_waiting(&device, 1);
-    present_call::say_returned(present_call::begin(false).end());
+    present_call::say_returned(present_call::begin("FIFO").end());
     let began = reims_vgpu_graphics::trip::now_ns();
-    let call = present_call::begin(false);
+    let call = present_call::begin("FIFO_LATEST_READY");
     std::thread::sleep(Duration::from_millis(1000));
     let early = said();
     // Where the host let the test stand meanwhile, a line by now is right.
@@ -10418,7 +10473,7 @@ fn a_present_the_window_system_holds_is_said_in_the_log() {
     );
     assert!(eventually(|| !said().is_empty()), "said while it is held");
     present_call::say_returned(call.end());
-    let call = present_call::begin(true);
+    let call = present_call::begin("MAILBOX");
     std::thread::sleep(Duration::from_millis(2500));
     present_call::say_returned(call.end());
     logging::clear_hook();
@@ -10427,7 +10482,10 @@ fn a_present_the_window_system_holds_is_said_in_the_log() {
     assert!((lines.iter()).all(|(level, _)| *level == log::Level::Info));
     let held = seconds_after(&lines[0].1, "the window system holds a window's frame for ");
     assert!(
-        held >= 2.0 && lines[0].1.contains("vkQueuePresentKHR with FIFO: "),
+        held >= 2.0
+            && lines[0]
+                .1
+                .contains("vkQueuePresentKHR with FIFO_LATEST_READY: "),
         "{lines:?}"
     );
     let took = seconds_after(
@@ -10510,6 +10568,9 @@ fn what_stands_the_vm_still_is_in_the_title() {
     device.disk_full(true);
     assert!(note().contains("the disk is full"));
     device.disk_full(false);
+    device.disk_waits(true);
+    assert!(note().contains("disk does not answer"));
+    device.disk_waits(false);
     assert_eq!(device.quiesce(), Ok(()));
     assert!(note().contains("being saved"));
     device.unquiesce();
@@ -11088,6 +11149,19 @@ fn shown_objects(
     let shown = Arc::clone(texture.obj());
     drop((texture, view, hold));
     Some((shown, made))
+}
+
+/// A shown cached surface's block let go of after the GPU is lost: its release is answered lost
+/// once the copies it waits for have ended, the display's own and its cache's into its pages, so
+/// the guest keeps the surface's pages
+#[test]
+fn a_shown_cached_block_s_release_after_the_gpu_is_lost_is_answered_lost() {
+    let (device, platform, _ram, mut guest, page) = unrefreshed_surface_device();
+    let surface = (obj(1, 2), obj(1, 3));
+    show_cached_surface(&device, &mut guest, page, (surface.0, surface.1, 1));
+    platform.world().lose();
+    let release = release_cached_surface(&device, &mut guest, surface);
+    assert_eq!(answer_of(&mut guest, release), RGFX_STATUS_LOST);
 }
 
 /// A shown cached block's release, on a device whose display runs no refresh and whose guest
@@ -16876,6 +16950,9 @@ fn on_vulkan_a_presented_surface_at_an_odd_width_reads_row_for_row() {
             &device,
             buffer_over_host_memory(obj(1, 10 + 2 * n), at, length),
         );
+        // The buffer's import may write the first byte of a page back as it found it
+        // (`ApiPlatform::imports_write_pages`), so the pixels come after it.
+        carried_out_of(&device, &mut guest, 1);
         // SAFETY: the surface lies in the block just granted, in the device's region.
         unsafe {
             let base = device.region_base().add(at as usize);
@@ -17174,7 +17251,9 @@ fn an_encoder_of_ordinary_h264_lists_a_rate_control() {
 }
 
 /// A codec the video finds after its caps are written is added behind them, once, however often
-/// it is told, and nothing else of the caps changes; past the last slot it is dropped.
+/// it is told, and nothing else of the caps changes; past the last slot it is dropped. Found gone,
+/// the caps are as they were written: a guest that reads them then is told of no encoder, as on a
+/// host that never had one.
 #[test]
 fn a_codec_found_later_is_added_to_the_written_caps() {
     let region = Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap();
@@ -17195,22 +17274,27 @@ fn a_codec_found_later_is_added_to_the_written_caps() {
         rate_controls: 1,
         ..RgfxVideoEncodeCaps::default()
     };
-    add_video_codec(&region, written, &codec, &encode);
+    set_later_codec(&region, written, Some(&(codec, encode)));
     let mut want = written;
     want.codec_count = 2;
     want.codecs[1] = codec;
     want.encode[1] = encode;
     assert_eq!(read(), want);
 
-    // Caps answered since the codec was found list it already.
-    add_video_codec(&region, want, &codec, &encode);
+    set_later_codec(&region, written, None);
+    assert_eq!(read(), written);
+    set_later_codec(&region, written, Some(&(codec, encode)));
+    assert_eq!(read(), want);
+
+    // Caps that list the codec already.
+    set_later_codec(&region, want, Some(&(codec, encode)));
     assert_eq!(read(), want);
 
     let full = RgfxVideoCaps {
         codec_count: RGFX_VIDEO_CAPS_CODECS as u32,
         ..written
     };
-    add_video_codec(&region, full, &codec, &encode);
+    set_later_codec(&region, full, Some(&(codec, encode)));
     assert_eq!(read(), want);
 }
 
@@ -18360,10 +18444,16 @@ fn a_guest_that_took_pool_addresses_is_answered_each_block_s_gpu_address() {
 /// A `PRIVATE_TAKE` by context `context` of `length` bytes, as the kext posts it.
 #[cfg(not(windows))]
 fn private_take(context: u32, length: u64) -> Vec<u8> {
+    private_take_for(context, length, RGFX_PRIVATE_HOLDS_ANYTHING)
+}
+
+/// [`private_take`], of a block for what `holds` says.
+#[cfg(not(windows))]
+fn private_take_for(context: u32, length: u64, holds: u32) -> Vec<u8> {
     RgfxPrivateTake {
         header: RgfxMsgHeader::of(RGFX_CMD_PRIVATE_TAKE, 0, 0),
         context,
-        reserved_14: 0,
+        holds,
         length,
     }
     .as_bytes()
@@ -18498,6 +18588,39 @@ fn a_guest_s_private_block_is_taken_held_by_its_objects_and_given_back() {
     // The control thread carries out the host's side of the reset after `reset` returns.
     device.reset();
     assert!(eventually(|| blocks.held().is_empty()));
+}
+
+/// A `PRIVATE_TAKE`'s word of what its block holds stays with the block: a heap in one for buffers
+/// alone makes nothing, where a buffer is made; a word the device does not know, or none, takes a
+/// block for anything, whose heap is made
+#[cfg(not(windows))]
+#[test]
+fn a_private_take_s_word_keeps_heaps_out_of_a_block_for_buffers() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let device = headless(&raised);
+    device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_PRIVATE_BLOCKS >> 32) as u32,
+    );
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    let words = [
+        (RGFX_PRIVATE_HOLDS_ANYTHING, true),
+        (RGFX_PRIVATE_HOLDS_BUFFERS, false),
+        (RGFX_PRIVATE_HOLDS_BUFFERS + 1, true),
+        (u32::MAX, true),
+    ];
+    for (n, (word, heap_made)) in (1..).step_by(2).zip(words) {
+        guest.send(&device, private_take_for(1, 0x1_0000, word));
+        let (status, block, _) = private_block(&mut guest);
+        assert_eq!(status, RGFX_STATUS_OK);
+        guest.send(&device, private_heap_at(obj(1, n), block, 0x4000));
+        let buffer = obj(1, n + 1);
+        guest.send(&device, private_buffer_at(buffer, block + 0x8000, 0x1000));
+        assert!(eventually(|| device.decoder_gpu_address(buffer).is_some()));
+        let heap = device.decoder_gpu_address(obj(1, n));
+        assert_eq!(heap, heap_made.then_some(block), "word {word}");
+    }
 }
 
 /// A context's give of its Private block asks only whether an object of its own lies in it:
@@ -18825,6 +18948,32 @@ fn a_snapshot_is_refused_while_the_gpu_s_work_does_not_end() {
     };
     assert_eq!(refused("snapshot refused"), 1, "{lines:?}");
     assert_eq!(refused("snapshot load refused"), 1, "{lines:?}");
+}
+
+/// A load has the platform free what it was given back and has yet to free, whose GPU addresses
+/// the snapshot's blocks may need
+#[test]
+fn a_load_has_the_imports_given_back_freed() {
+    use reims_vgpu_vulkan::core::host::HostPtr;
+    use reims_vgpu_vulkan::core::platform::HostRange;
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, _platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let bytes = saved(&device).unwrap();
+
+    let (loader, platform) = headless_on(&raised);
+    platform.world().run_deallocators_late();
+    let mut memory = vec![0u64; 512];
+    let freed = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&freed);
+    // SAFETY: the memory outlives the buffer and its deallocator, which runs below at the latest.
+    let host = unsafe { HostRange::new(HostPtr::from_ptr(memory.as_mut_ptr()), 4096) };
+    let free = Box::new(move || done.store(true, Ordering::SeqCst));
+    let made = (platform.device()).new_buffer_over_host_memory(host, 0, Some(free));
+    drop(made.expect("a buffer over the memory"));
+    assert!(!freed.load(Ordering::SeqCst));
+    assert_eq!(kind(loaded(&loader, &bytes)), Ok(()));
+    assert!(freed.load(Ordering::SeqCst));
 }
 
 /// `device`'s snapshot, whole.

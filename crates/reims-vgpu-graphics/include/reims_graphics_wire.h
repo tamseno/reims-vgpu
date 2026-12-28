@@ -842,6 +842,12 @@
 // `drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:`.
 #define RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT 4190
 
+// Op `MEMORY_BARRIER_WITH_RESOURCES` ([`RgfxOpMemoryBarrierWithResources`] then
+// [`RgfxResourceBinding`] records): `memoryBarrierWithResources:count:afterStages:beforeStages:`,
+// where the host offers
+// [`RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES`](crate::wire::RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES).
+#define RGFX_OP_RENDER_MEMORY_BARRIER_WITH_RESOURCES 4191
+
 // Op `DECODE_H264` ([`RgfxVideoOpDecode`], then its parameter sets): decode one H.264
 // access unit into an IOSurface of two planes, NV12's (`'420v'` or `'420f'`).
 //
@@ -1423,7 +1429,7 @@
 // [`RGFX_OP_GUEST_TIMES`](crate::ops::RGFX_OP_GUEST_TIMES), the guest's clock as the buffer was
 // made, committed and published on its ring, and the kext keeps ring 0's
 // [`RgfxRingHeader::guest_clock_offset_ns`] and [`RgfxRingHeader::guest_clock_bound_ns`], the
-// guest's clock less the host's, from its reading of [`RGFX_REG_HOST_TIME_LO`] at each `VBLANK`.
+// guest's clock less the host's, from its readings of [`RGFX_REG_HOST_TIME_LO`], at each `VBLANK`.
 // The host splits the time from a buffer's making to its take into the guest's encode, the
 // guest's wait to post it, the wait behind the queue's buffer before it and the transport, for
 // its trace and its log; it changes nothing else the device does. Every host offers it.
@@ -1628,9 +1634,10 @@
 // [`RGFX_REG_DRIVER_FEATURES_HI`]: on a GPU that shares the CPU's memory, a `Managed` buffer is
 // its bytes, so its GPU address is its CPU copy's. Where the guest took it, a
 // [`RGFX_CMD_MANAGED_BUFFER_CREATE`]'s `gpu_address` is the address of the first byte of its CPU
-// copy, the `Shared` buffer `cpu_buffer_obj_id`, as that buffer's create gave it, and the guest
-// takes no address of its own for it, in a Private block ([`RGFX_FEATURE_PRIVATE_BLOCKS`]) or in
-// its context's range. The host makes the buffer there, a range of the block the CPU copy lies in;
+// copy, the `Shared` buffer `cpu_buffer_obj_id`, as that buffer's create gave it, or 0 where the
+// host placed that buffer and the guest has not asked where, which names the same address; and the
+// guest takes no address of its own for it, in a Private block ([`RGFX_FEATURE_PRIVATE_BLOCKS`])
+// or in its context's range. The host makes the buffer there, a range of its CPU copy's block;
 // where its platform makes it at another address (a CPU copy in no block it knows), the host keeps
 // the buffer there, as it makes it for a guest that did not take the bit, and counts it, and the
 // create is not refused. A host offers it where its GPU shares the CPU's memory, its platform
@@ -1748,8 +1755,8 @@
 // [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
 // [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
 // [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`],
-// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`] and
-// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`] where the host offers them; 0 from a host older than
+// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`], [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`] and
+// [`RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES`] where the host offers them; 0 from a host older than
 // it, as at any offset a host does not know. A write is ignored. Bit 1 is offered by no host:
 // hosts built before the hold word left the block's header offered `SURFACE_HOLD` there, with the
 // word in the header, and kexts built before it take it; a write of it takes nothing, so such a
@@ -1959,6 +1966,13 @@
 // [`RGFX_CMD_COMMAND_BUFFER_PIECE`]: the first ops of a command buffer its process still encodes,
 // so the host records them before the buffer's commit rather than after it. Every host offers it.
 #define RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES (1 << 13)
+
+// `FEATURES_EXT` bit 14, feature bit 78, `RENDER_BARRIER_RESOURCES`: a render encoder's stream may
+// hold [`RGFX_OP_RENDER_MEMORY_BARRIER_WITH_RESOURCES`](crate::ops::render::RGFX_OP_RENDER_MEMORY_BARRIER_WITH_RESOURCES),
+// which names the resources a barrier is over, so the host tells one over what the pass renders from
+// one over other textures. A guest without it sends a barrier of the resources' kinds as scopes,
+// render targets among them for any texture. Used with no take. Every host offers it.
+#define RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES (1 << 14)
 
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 // and the accelerator registered for it.
@@ -2293,6 +2307,11 @@
 // bytes now say how many it needs ([`RgfxArgumentLayoutReply::needed`]); nothing else was
 // written.
 #define RGFX_STATUS_TOO_SMALL 6
+
+// `COMPLETE`'s status, of a `BLOCK_RELEASE` or a `CONTEXT_CLOSE`: the device's GPU is lost, and its
+// work begun before the loss may still write what the guest lets go of. Nothing tells when it no
+// longer does, so the guest keeps it all from use, its pages wired, until the VM restarts.
+#define RGFX_STATUS_LOST 7
 
 // Scanout pixels: 32-bit BGRA8, `kIO32BGRAPixelFormat`, the one format there is.
 #define RGFX_SCANOUT_BYTES_PER_PIXEL 4
@@ -2842,8 +2861,21 @@
 // `length` of 0 or past [`RGFX_PRIVATE_TAKE_MAX`], and [`RGFX_STATUS_REFUSED`] where the host has
 // no block or address left for it. A buffer made in the block reads zero from its create, as one
 // made at an address of the context's own range does, wherever in the block it lies and whatever
-// lay there before. The answer may come after later messages' answers.
+// lay there before. The answer may come after later messages' answers. The take's `holds` says
+// what the guest will place in the block ([`RGFX_PRIVATE_HOLDS_BUFFERS`]); it needs no feature
+// bit, as a host that does not know it reads it nowhere and gives a block that holds anything.
 #define RGFX_CMD_PRIVATE_TAKE 765
+
+// [`RgfxPrivateTake::holds`]: the block may hold any of the context's Private objects, its heaps
+// among them, whose textures the host lays there as the GPU likes them best. What a guest that
+// says nothing asks for.
+#define RGFX_PRIVATE_HOLDS_ANYTHING 0
+
+// [`RgfxPrivateTake::holds`]: the block holds buffers alone, Private buffers and Managed buffers'
+// GPU copies, and never a heap: the only textures in it are those over its buffers, whose texels
+// are the buffers' bytes as they lie. The host may give it memory that no other texture can lie in,
+// and refuses a [`RGFX_CMD_HEAP_CREATE`] there, on every platform.
+#define RGFX_PRIVATE_HOLDS_BUFFERS 1
 
 // `PRIVATE_GIVE` ([`RgfxPrivateGive`]), on ring 0 from the accelerator kext: context `context`
 // gives back its Private block of `length` bytes at GPU address `gpu_address`. Answered
@@ -5995,7 +6027,9 @@ typedef struct {
   RgfxMsgHeader header;
   // The new buffer's guest-picked id.
   uint64_t obj_id;
-  // The buffer's guest-picked GPU address.
+  // The buffer's guest-picked GPU address. Where the guest took
+  // [`RGFX_FEATURE_MANAGED_AT_COPY`], its CPU copy's, or 0 for that where the guest does not
+  // know it ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`] answers it).
   uint64_t gpu_address;
   // The `Shared` buffer whose first `length` bytes are the CPU copy.
   uint64_t cpu_buffer_obj_id;
@@ -6513,6 +6547,17 @@ typedef struct {
   uint32_t len;
 } RgfxOpHeader;
 
+// `memoryBarrierWithResources:count:afterStages:beforeStages:`. `count`
+// [`RgfxResourceBinding`] records follow at `size_of::<Self>()`.
+typedef struct {
+  // The [`RgfxResourceBinding`] records that follow.
+  uint64_t count;
+  // `MTLRenderStages` the barrier is after.
+  uint64_t after;
+  // `MTLRenderStages` the barrier is before.
+  uint64_t before;
+} RgfxOpMemoryBarrierWithResources;
+
 // `memoryBarrierWithScope:afterStages:beforeStages:`.
 typedef struct {
   // `MTLBarrierScope`.
@@ -7023,14 +7068,16 @@ typedef struct {
   uint64_t length;
 } RgfxPrivateGive;
 
-// `PRIVATE_TAKE`: context `context` asks for a Private block of at least `length` bytes.
+// `PRIVATE_TAKE`: context `context` asks for a Private block of at least `length` bytes, for
+// what `holds` says.
 typedef struct {
   // [`RGFX_CMD_PRIVATE_TAKE`].
   RgfxMsgHeader header;
   // The asking context.
   uint32_t context;
-  // Zero.
-  uint32_t reserved_14;
+  // What the block is to hold: [`RGFX_PRIVATE_HOLDS_BUFFERS`], or
+  // [`RGFX_PRIVATE_HOLDS_ANYTHING`], as which the host takes any other value.
+  uint32_t holds;
   // The bytes asked for.
   uint64_t length;
 } RgfxPrivateTake;

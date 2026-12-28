@@ -490,9 +490,10 @@ pub trait Host: Send + Sync + 'static {
     /// object whose id lies in the context's range (`context << RGFX_CONTEXT_OBJ_ID_SHIFT` and up,
     /// below the next context's), and gives `answer` ([`RGFX_STATUS_OK`]) once every command
     /// buffer of the context it had committed has finished, from any thread: the kext then gives
-    /// the context's blocks out again. Called on the context's lane, in ring order, after the
-    /// context's queues were ended. The default drops nothing and answers at once, for a host with
-    /// no Metal decoder.
+    /// the context's blocks out again. Once the host's GPU is lost it gives
+    /// [`RGFX_STATUS_LOST`] instead, and the kext keeps them. Called on the context's lane, in ring
+    /// order, after the context's queues were ended. The default drops nothing and answers at once,
+    /// for a host with no Metal decoder.
     fn context_closed(&self, context: u32, answer: CompleteAnswer) {
         let _ = context;
         answer.answer(RGFX_STATUS_OK);
@@ -505,8 +506,10 @@ pub trait Host: Send + Sync + 'static {
     /// and, of a shared block, every one each other holder had committed before its
     /// `BLOCK_UNSHARE`, its close, or this release where neither came first, each of which the
     /// device hands the host as an unshare first ([`Host::block_unshared`]), and once the host's
-    /// display no longer reads a surface's texture over the block. The kext gives the block out
-    /// again only on OK, and the memory of a surface's block in place back to the guest's
+    /// display no longer reads a surface's texture over the block. Once the host's GPU is lost it
+    /// gives [`RGFX_STATUS_LOST`] in the place of either: the
+    /// command buffers have ended, but their work may still write the block. The kext gives the
+    /// block out again only on OK, and the memory of a surface's block in place back to the guest's
     /// system. Called on the
     /// context's lane, in ring order, after the lanes of the other contexts that held the block,
     /// and the block's own lane, have carried out what they were handed before it.
@@ -1358,6 +1361,10 @@ pub(crate) struct Shared {
     answers_owed: Arc<AtomicU32>,
     /// Where the host's pointer and the guest's cursor are, for `POINTER_OVER` ([`Pointer`]).
     pointer: Mutex<Pointer>,
+    /// Held by the thread that posts the owed `POINTER_OVER` ([`Shared::post_pointer`]), from its
+    /// look at what is owed until that is no longer, so no other posts the same one again; a
+    /// thread that finds it held leaves it to its holder.
+    pointer_posting: Mutex<()>,
     /// Held by the thread that posts the owed `POINTER_MOTION`s ([`Shared::post_motion`]), so
     /// they go out in their order; a thread that finds it held leaves them to its holder.
     motion_posting: Mutex<()>,
@@ -2722,6 +2729,7 @@ impl Device {
             control_handing: AtomicBool::new(false),
             answers_owed: Arc::default(),
             pointer: Mutex::new(Pointer::default()),
+            pointer_posting: Mutex::new(()),
             motion_posting: Mutex::new(()),
             control_done: AtomicU64::new(0),
             gate: Gate::default(),
@@ -2812,6 +2820,13 @@ impl Device {
         }
         log::info!("the host asked the guest to shut down (STOP_REQUEST)");
         true
+    }
+
+    /// A link that sends the guest's VideoToolbox its host's messages until the next reset, as the
+    /// one each `VT_MESSAGE` comes with does: for the host's sessions that go on from a snapshot,
+    /// whose guest has sent this device none.
+    pub fn vt_link(&self) -> VtLink {
+        (self.shared).vt_link(self.shared.epoch.load(Ordering::Acquire))
     }
 
     /// Tells the guest that time passed which its clock may not have counted
@@ -3885,6 +3900,7 @@ impl Drop for Device {
 
 /// What a post into the completion ring did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
 enum Post {
     /// Published, and the interrupt raised where the guest had armed the ring.
     Done,
@@ -5127,8 +5143,13 @@ impl Shared {
     /// waiting for the ring held elsewhere and for room where `wait`. One that finds answers
     /// handed over before it, or that is not posted, stays owed. One posted while the guest hides
     /// its cursor where no `MOVE_CURSOR` will show it ([`Pointer::crossed_hidden`]) is the
-    /// crossing carried out.
+    /// crossing carried out. Where another thread posts it, it leaves it to that one, so the guest
+    /// is told once; one owed in its place meanwhile goes at the next refresh, which the thread
+    /// that owes it wakes ([`Self::wake_for_pointer`]).
     fn post_pointer(&self, epoch: u64, wait: bool) {
+        let Some(_posting) = self.pointer_posting.try_lock() else {
+            return;
+        };
         let Some(event) = self.pointer.lock().at(epoch).owed else {
             return;
         };

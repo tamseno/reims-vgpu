@@ -149,6 +149,7 @@ pub fn version(bin: &Path) -> Option<String> {
 /// reims-ctl into, building afresh in the cache directory from `repo`, the reims-vgpu checkout,
 /// whose rust-toolchain.toml picks the toolchain. One from another commit or source is replaced,
 /// and one at [`REV`] is left as it is (the module doc).
+#[expect(clippy::disallowed_methods, reason = "a build")]
 pub fn install(repo: &Path) -> Result<()> {
     let cargo = which(CARGO_FILE)
         .or_else(|| {
@@ -466,6 +467,7 @@ fn lang_args(args: &mut Vec<String>, prev_lang: &str) {
 fn make_opencore(image: &Path, args: &[String], progress: &mut dyn FnMut(&str)) -> Result<()> {
     let mut all: Vec<&OsStr> = vec!["opencore".as_ref(), "-o".as_ref(), image.as_os_str()];
     all.extend(args.iter().map(OsStr::new));
+    reims_restore::sys::steps::step("reims-util opencore", image)?;
     let r = run(&all, progress)?;
     if let Ok(o) = serde_json::from_value::<OpencoreResult>(r) {
         progress(&format!(
@@ -565,6 +567,10 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
 }
 
 /// [`run`], with `no_network` telling whether the computer has none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a download, whose own requests have limits"
+)]
 fn run_on(
     args: &[&OsStr],
     progress: &mut dyn FnMut(&str),
@@ -616,8 +622,7 @@ fn run_on(
             Event::Note { message } => {
                 if offline.gives_up(&message, no_network) {
                     // What it has of the file stays, and the next run goes on from there.
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::ask::end_within(&mut child, std::time::Duration::ZERO);
                     let what = if step.is_empty() { "reims-util" } else { &step };
                     bail!("{what}: this computer has no network connection");
                 }
@@ -734,6 +739,7 @@ struct Lock {
     _file: std::fs::File,
 }
 
+#[expect(clippy::disallowed_methods, reason = "told, and a download takes long")]
 fn lock(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Lock> {
     let path = dir.join(".lock");
     let f = std::fs::OpenOptions::new()
@@ -1065,8 +1071,8 @@ mod tests {
         let bin = crate::testenv::program(
             &env.root.join("reims-util"),
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho '{{\"event\":\"done\",\"result\":{{}}}}'\n",
-                log.display()
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+                crate::testenv::sh(&log)
             ),
         );
         env.set("REIMS_CTL_UTIL", &bin);

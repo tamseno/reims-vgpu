@@ -976,6 +976,8 @@ routes() { # ARCHIVE PLATFORM VERSION STAGE
   # staged install skipped them, and the staged install's QEMU, which install-ctl.sh records.
   unset REIMS_VGPU_VERSION
   export REIMS_INSTALL_SKIP_HOST_CHECKS=1 XDG_DATA_HOME CARGO_INSTALL_ROOT XDG_CACHE_HOME
+  # With no SHELL, as a desktop starts a program.
+  unset SHELL
   XDG_DATA_HOME=$(native "$stage/data")
   CARGO_INSTALL_ROOT=$(native "$dir/cargo")
   # install-ctl.sh with a cache of its own, so it builds reims-ctl from nothing.

@@ -460,6 +460,9 @@ impl Shell {
             #[cfg(windows)]
             k if k == SDL_EVENT_WINDOW_MOVED.0 => {
                 os::moved(self);
+                if let Some(sink) = self.window.sink() {
+                    sink.moved();
+                }
                 false
             }
             k if k == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED.0
@@ -622,6 +625,7 @@ impl Shell {
     /// has no screen ([`os::no_screens`]), as while its last one sleeps with its link dropped, the
     /// window keeps the one it was told: the display would tell its guest a shorter list of modes,
     /// and the old one again as the screen wakes, and the guest would lose a rate the person set.
+    /// The display's sink is told of the change too.
     fn tell_screen(&self) {
         if self.closed || os::no_screens() {
             return;
@@ -630,6 +634,9 @@ impl Shell {
             self.window.fills(os::filled_screen(self));
         } else {
             self.window.is_on(os::screen_of(self));
+        }
+        if let Some(sink) = self.window.sink() {
+            sink.screen_changed();
         }
     }
 
@@ -674,120 +681,32 @@ impl Shell {
     /// guest has set one, and while a question is open in the window ([`os::asks`]). SDL's cursor
     /// is the process's, so only the window the pointer is in (SDL's mouse focus) sets it
     /// ([`cursor_step`]).
-    ///
-    /// On Windows, guest cursors are built as static Win32 `HCURSOR` handles (`CreateIconIndirect`,
-    /// 64×64 hardware plane) and served directly by `WM_SETCURSOR` in `native/windows.rs`,
-    /// bypassing SDL3's `ACON` animated cursor wrapper.
     pub(crate) fn refresh_cursor(&mut self) {
         let guest = self.window.guest();
         // SAFETY: SDL's video runs on this thread.
         let has_pointer = unsafe { SDL_GetMouseFocus() } == self.sdl;
         let hidden = !guest.host_cursor_visible() && guest.cursor.is_some();
         let over_image = self.over_image && !os::asks(self);
-        #[cfg(target_os = "windows")]
-        {
-            if super::cursor::native_cursor_enabled() {
-                if self.input.is_locked() {
-                    os::set_native_cursor(self, None, true, has_pointer);
-                    self.cursor.drop_retired();
-                    return;
-                }
-                match cursor_step(has_pointer, over_image, hidden) {
-                    CursorStep::Leave => {
-                        // Clear any cached guest/hidden override when the pointer is not over this
-                        // window so a subsequent `WM_SETCURSOR` before `MOUSE_ENTER` never flashes
-                        // a stale or hidden cursor (`apply_now = false` leaves other windows alone).
-                        os::set_native_cursor(self, None, false, false);
-                        self.cursor.drop_retired();
-                    }
-                    CursorStep::Hide => {
-                        os::set_native_cursor(self, None, true, true);
-                        self.cursor.drop_retired();
-                    }
-                    CursorStep::Guest => {
-                        let mode = guest.mode.unwrap_or((0, 0));
-                        let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
-                        let built =
-                            self.cursor
-                                .cursor(guest.cursor.as_deref(), per_pixel, self.density);
-                        if let Some(handle) = built.and_then(|c| c.native_handle()) {
-                            // Install the new handle BEFORE dropping any retired HCURSOR.
-                            os::set_native_cursor(self, Some(handle), false, true);
-                        } else if let Some(raw) = built.and_then(|c| c.sdl_raw()) {
-                            // `CreateIconIndirect` failed: hand `WM_SETCURSOR` back to SDL and
-                            // activate the fallback SDL cursor cleanly.
-                            os::set_native_cursor(self, None, false, false);
-                            // SAFETY: SDL's video runs on this UI thread; `raw` is live.
-                            unsafe {
-                                SDL_SetCursor(raw);
-                                SDL_ShowCursor();
-                            }
-                        } else {
-                            os::set_native_cursor(self, None, false, true);
-                        }
-                        self.cursor.drop_retired();
-                    }
-                    CursorStep::Arrow => {
-                        os::set_native_cursor(self, None, false, true);
-                        self.cursor.drop_retired();
-                    }
-                }
+        let ours = match cursor_step(has_pointer, over_image, hidden) {
+            CursorStep::Leave => return,
+            CursorStep::Hide => {
+                // SAFETY: SDL's video runs on this thread.
+                unsafe { SDL_HideCursor() };
                 return;
             }
-            // `REIMS_VGPU_NATIVE_CURSOR=0`: keep `WM_SETCURSOR` on pass-through and use SDL.
-            os::set_native_cursor(self, None, false, false);
-            let ours = match cursor_step(has_pointer, over_image, hidden) {
-                CursorStep::Leave => {
-                    self.cursor.drop_retired();
-                    return;
-                }
-                CursorStep::Hide => {
-                    // SAFETY: SDL's video runs on this thread.
-                    unsafe { SDL_HideCursor() };
-                    self.cursor.drop_retired();
-                    return;
-                }
-                CursorStep::Guest => {
-                    let mode = guest.mode.unwrap_or((0, 0));
-                    let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
-                    self.cursor
-                        .cursor(guest.cursor.as_deref(), per_pixel, self.density)
-                        .and_then(|c| c.sdl_raw())
-                }
-                CursorStep::Arrow => None,
-            };
-            // SAFETY: SDL's video runs on this thread; the cursor is one it made, or its default.
-            unsafe {
-                SDL_SetCursor(ours.unwrap_or_else(|| SDL_GetDefaultCursor()));
-                SDL_ShowCursor();
+            CursorStep::Guest => {
+                let mode = guest.mode.unwrap_or((0, 0));
+                let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
+                self.cursor
+                    .cursor(guest.cursor.as_deref(), per_pixel, self.density)
+                    .map(|c| c.raw())
             }
-            self.cursor.drop_retired();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let ours = match cursor_step(has_pointer, over_image, hidden) {
-                CursorStep::Leave => return,
-                CursorStep::Hide => {
-                    // SAFETY: SDL's video runs on this thread.
-                    unsafe { SDL_HideCursor() };
-                    self.cursor.drop_retired();
-                    return;
-                }
-                CursorStep::Guest => {
-                    let mode = guest.mode.unwrap_or((0, 0));
-                    let per_pixel = geometry::cursor_points_per_pixel(self.layout.image, mode);
-                    self.cursor
-                        .cursor(guest.cursor.as_deref(), per_pixel, self.density)
-                        .map(|c| c.raw())
-                }
-                CursorStep::Arrow => None,
-            };
-            // SAFETY: SDL's video runs on this thread; the cursor is one it made, or its default.
-            unsafe {
-                SDL_SetCursor(ours.unwrap_or_else(|| SDL_GetDefaultCursor()));
-                SDL_ShowCursor();
-            }
-            self.cursor.drop_retired();
+            CursorStep::Arrow => None,
+        };
+        // SAFETY: SDL's video runs on this thread; the cursor is one it made, or its default.
+        unsafe {
+            SDL_SetCursor(ours.unwrap_or_else(|| SDL_GetDefaultCursor()));
+            SDL_ShowCursor();
         }
     }
 }

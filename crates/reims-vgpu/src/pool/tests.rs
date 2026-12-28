@@ -1233,17 +1233,20 @@ fn a_take_waits_for_no_write_of_the_log() {
     const ANSWERED: &str = "the take is answered";
     if std::env::var_os(CHILD).is_some() {
         reims_vgpu_vulkan::core::logging::init();
-        // Far past what a pipe holds. Its thread is not waited for: one that wrote it itself would
-        // stand until the parent reads.
+        // Far past what a pipe holds. The log has it once the thread's call returns, which is
+        // waited for but not without end: one that wrote it itself would stand until the parent
+        // reads.
+        let line = format!("{}\n", "x".repeat(4 << 20));
+        let (logged, taken) = std::sync::mpsc::channel();
         #[expect(
             clippy::disallowed_methods,
             reason = "a test's thread, which only logs"
         )]
-        std::thread::spawn(|| {
-            let line = format!("{}\n", "x".repeat(4 << 20));
+        std::thread::spawn(move || {
             reims_vgpu_vulkan::core::logging::write_stderr(&line);
+            let _ = logged.send(());
         });
-        std::thread::sleep(Duration::from_millis(100));
+        let _ = taken.recv_timeout(Duration::from_secs(2));
         let host = Arc::new(Host::default());
         let (pool, _, ledger) = live_pool(&host, LONG);
         let calls = host.calls().len();
@@ -2109,6 +2112,50 @@ fn the_release_gives_a_kept_piece_back_only_once_its_keep_goes() {
     assert_eq!(blocks.counts(), (0, 2));
 }
 
+/// The release has the source's device free what it was given back before it waits for the keeps,
+/// so one whose import only waits to be freed holds the release's end not at all; the clock
+/// stands, so no bound could end it
+#[test]
+fn the_release_has_the_imports_given_back_freed_before_it_waits() {
+    /// Host blocks, with a keep an import given back holds until it is freed.
+    struct Late {
+        blocks: HostBlocks,
+        keep: Mutex<Option<PieceKeep>>,
+    }
+    impl BlockSource for Late {
+        fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
+            self.blocks.take_block(class, len)
+        }
+        fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
+            self.blocks.release_block(block)
+        }
+        fn free_given_back(&self) {
+            drop(self.keep.lock().take());
+        }
+    }
+    let host = Arc::new(Host::default());
+    let late = Arc::new(Late {
+        blocks: HostBlocks::new(),
+        keep: Mutex::new(None),
+    });
+    let source: Arc<dyn BlockSource> = Arc::clone(&late) as _;
+    let clock = Hand::default().clock();
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), LONG, clock, source).unwrap();
+    pool.grow(BLOCK_LEN);
+    host.wait_for(1);
+    pool.added(BASE).unwrap();
+    let ledger = pool.ledger();
+    answer(&take(&ledger, 1, TAKE_ALIGN)).unwrap();
+    let keep = ledger.over_held(1, 0, TAKE_ALIGN, |_, keep| keep);
+    *late.keep.lock() = Some(keep.expect("a keep of the block"));
+    host.wait_for(KEPT_CALLS + 1);
+    drop(pool);
+    let release = std::thread::spawn(move || drop(ledger));
+    spin_until("the release ends", || release.is_finished());
+    release.join().unwrap();
+    assert_eq!(late.blocks.counts().0, 0, "every block back");
+}
+
 /// A keep that never goes, as an import's whose GPU work never completes on a GPU that hung,
 /// holds the release's end no longer than the release's bound: up to it the release waits, and
 /// past it every block no keep is on goes back, the kept one stays out, and the source is
@@ -2566,6 +2613,7 @@ fn a_snapshot_load_that_fails_part_way_gives_its_blocks_back() {
             opaque_buffer_address: 0,
             opaque_memory_address: 0,
             imported: false,
+            buffers_only: false,
         }),
     };
     let snap = PoolSnapshot {
@@ -2616,6 +2664,7 @@ fn a_loads_pieces_are_zeroed_ahead_once_their_bytes_are_read() {
                 opaque_buffer_address: 0,
                 opaque_memory_address: 0,
                 imported: false,
+                buffers_only: false,
             }),
         }],
         carves: Vec::new(),
@@ -2660,6 +2709,7 @@ fn loaded_past_the_headroom() -> (Pool, Arc<Replays>, Arc<Host>, Hand, PoolSnaps
             opaque_buffer_address: 0,
             opaque_memory_address: 0,
             imported: false,
+            buffers_only: false,
         }),
     });
     let snap = PoolSnapshot {

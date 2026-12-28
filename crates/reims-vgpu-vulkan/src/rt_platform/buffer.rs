@@ -789,7 +789,13 @@ impl RtBuffer {
             Some(made) => (Some(made), rt::host_time(), 0),
             None => {
                 let allocated = pool_allocations_here();
-                let block = take(&self.device, DEFERRED_SEL, rt::MemoryClass::Private, length);
+                let block = take(
+                    &self.device,
+                    DEFERRED_SEL,
+                    rt::MemoryClass::Private,
+                    length,
+                    BlockHolds::Buffers,
+                );
                 let taken = rt::host_time();
                 let allocations = pool_allocations_here().wrapping_sub(allocated);
                 // Its cause is the deferred memory's own refusal's (the module's docs, "Deferred
@@ -1277,7 +1283,8 @@ pub fn scratch_of_length(
     let clock = crate::os::OsClock::new();
     let allocated = pool_allocations_here();
     let began = clock.now_mono();
-    let block = take(device, sel, rt::MemoryClass::Shared, length).ok()?;
+    let shared = rt::MemoryClass::Shared;
+    let block = take(device, sel, shared, length, BlockHolds::Buffers).ok()?;
     let taken = clock.now_mono();
     let allocations = pool_allocations_here().wrapping_sub(allocated);
     let made = device.rt().new_buffer(block.id, 0, length, None);
@@ -1516,7 +1523,7 @@ fn made(
 }
 
 /// The buffer's handle, of rt's buffer `rt` answering `options`.
-fn buffer(device: &RtObj<RtDevice>, rt: rt::Buffer, options: u64) -> RtObj<RtBuffer> {
+pub(super) fn buffer(device: &RtObj<RtDevice>, rt: rt::Buffer, options: u64) -> RtObj<RtBuffer> {
     buffer_of(device, rt, options, None, None)
 }
 
@@ -1657,18 +1664,48 @@ pub(super) fn unaddressed(sel: &'static str, block: rt::BlockId) {
     );
 }
 
-/// A block of `class` for `length` bytes, for `sel`; what the nil was for where rt refuses it,
-/// counted. A Private one's take counts rt's Private allocations where they rise past their most
-/// ([`PRIVATE_POOL_MOST_AT_TAKE_CODE`]), and is a read of the Private peak's
-/// (`super::device::note_private_peak`).
+/// What a block of the GPU's own memory is taken to hold, its taker's promise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockHolds {
+    /// Anything a block can hold: heaps, and textures of the GPU's own layout.
+    #[default]
+    Anything,
+    /// Buffers alone, and the textures over their bytes, which are laid out as the bytes are. No
+    /// heap and no other texture is placed there, and rt refuses one
+    /// (`Refusal::BuffersOnlyBlock`), so that rt can take the block of memory whose driver keeps it
+    /// uncompressed (`Device::take_buffer_block`).
+    Buffers,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Each block [`take`] took on this thread, in order: its class, and whether rt says it is for
+    /// buffers alone (`BlockInfo::buffers_only`). A buffer keeps its block's memory once the
+    /// block's last handle goes, but rt then answers nothing of the block by its number, and never
+    /// names a Managed buffer's device copy's (the tests').
+    static TAKEN_HERE: std::cell::RefCell<Vec<(rt::MemoryClass, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A block of `class` for `length` bytes, for `sel`, that `holds` what it says; what the nil was
+/// for where rt refuses it, counted. A Private one's take counts rt's Private allocations where
+/// they rise past their most ([`PRIVATE_POOL_MOST_AT_TAKE_CODE`]), and is a read of the Private
+/// peak's (`super::device::note_private_peak`).
 pub(super) fn take(
     device: &RtObj<RtDevice>,
     sel: &'static str,
     class: rt::MemoryClass,
     length: u64,
+    holds: BlockHolds,
 ) -> Result<rt::Block, NilCause> {
-    match device.rt().take_block(class, length) {
+    let taken = match holds {
+        BlockHolds::Anything => device.rt().take_block(class, length),
+        BlockHolds::Buffers => device.rt().take_buffer_block(class, length),
+    };
+    match taken {
         Ok(block) => {
+            #[cfg(test)]
+            TAKEN_HERE.with_borrow_mut(|taken| taken.push((class, block.buffers_only)));
             if class == rt::MemoryClass::Private {
                 let gauges = device.rt().counters().gauges();
                 note_pool_at_take(&PRIVATE_POOL_MOST_AT_TAKE, gauges.private_allocation_bytes);
@@ -1688,15 +1725,15 @@ fn own(
     class: rt::MemoryClass,
     length: u64,
 ) -> Result<rt::Buffer, NilCause> {
-    let block = take(device, sel, class, length)?;
+    let block = take(device, sel, class, length, BlockHolds::Buffers)?;
     (device.rt().new_buffer(block.id, 0, length, Some(0)))
         .map_err(|error| rt_refused_nil(sel, &error))
 }
 
 /// Takes a device-copy block for a Managed buffer on a discrete GPU: prefers the dedicated
 /// ReBAR (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`) buffer-only slab pool when available
-/// (never touching `MemoryClass::Private` image slabs), falling back cleanly to a standard
-/// `MemoryClass::Private` block.
+/// (never touching `MemoryClass::Private` image slabs), falling back cleanly to an uncompressed
+/// `MemoryClass::Private` buffers-only block (`BlockHolds::Buffers`).
 fn take_managed_copy(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -1704,7 +1741,7 @@ fn take_managed_copy(
 ) -> Result<rt::Block, NilCause> {
     match device.rt().take_rebar_block(length) {
         Ok(Some(block)) => Ok(block),
-        Ok(None) => take(device, sel, rt::MemoryClass::Private, length),
+        Ok(None) => take(device, sel, rt::MemoryClass::Private, length, BlockHolds::Buffers),
         Err(error) => Err(rt_refused_nil(sel, &error)),
     }
 }
@@ -1716,7 +1753,8 @@ fn own_managed(
     sel: &'static str,
     length: u64,
 ) -> Result<rt::Buffer, NilCause> {
-    let bytes = take(device, sel, rt::MemoryClass::Shared, length)?;
+    let shared = rt::MemoryClass::Shared;
+    let bytes = take(device, sel, shared, length, BlockHolds::Buffers)?;
     if let Some(at) = bytes.contents {
         // SAFETY: the block is this call's alone, mapped for its life, and its `len`, the length
         // rounded up, holds the `length` bytes.
@@ -2316,6 +2354,7 @@ fn released(
     let then = Arc::clone(then);
     let live = Live::of(path);
     Box::new(move || {
+        let _running = InRelease::begin();
         let _live = live;
         if !matches!(path, LivePath::Copy) {
             crate::answer::count_measure(IMPORTS_FREED);
@@ -2333,6 +2372,32 @@ fn released(
             then();
         }
     })
+}
+
+thread_local! {
+    /// How many imports' releases run on this thread, one inside another ([`InRelease`]).
+    static IN_RELEASES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// An import's release runs on this thread while it lives ([`released`]).
+struct InRelease;
+
+impl InRelease {
+    fn begin() -> InRelease {
+        IN_RELEASES.set(IN_RELEASES.get() + 1);
+        InRelease
+    }
+}
+
+impl Drop for InRelease {
+    fn drop(&mut self) {
+        IN_RELEASES.set(IN_RELEASES.get() - 1);
+    }
+}
+
+/// Whether an import's release runs on this thread: what a lock no release may take checks.
+pub(super) fn in_a_release() -> bool {
+    IN_RELEASES.get() > 0
 }
 
 /// [`released`] for a dma-buf's import, given the host's mappings it forgets its block from and
@@ -4176,6 +4241,28 @@ mod tests {
         assert_eq!(freed(), (freed_before.0 + 1, freed_before.1 + 3072));
     }
 
+    /// What an import's release runs is known to run in one, on its thread until it returns: a
+    /// lock no release may take is refused there (`RtDevice::tiled_takes`)
+    #[test]
+    fn what_a_release_runs_is_known_to_run_in_one() {
+        let seen = Arc::new(AtomicBool::new(false));
+        let saw = Arc::clone(&seen);
+        let then: Box<dyn FnOnce() + Send> =
+            Box::new(move || saw.store(in_a_release(), Ordering::Relaxed));
+        let release = released(
+            IMPORTS_UNNAMED,
+            &Arc::new(Mutex::new(Some(then))),
+            None,
+            (LivePath::Copy, 4096),
+        );
+        assert!(!in_a_release());
+        // As rt's import, which the release counts off.
+        LIVE_IMPORTS.fetch_add(1, Ordering::Relaxed);
+        release();
+        assert!(seen.load(Ordering::Relaxed));
+        assert!(!in_a_release());
+    }
+
     /// A buffer's options: Shared, Private and Managed, Metal's default hazard tracking answered
     /// tracked, bits 20 and 24 answered without; Metal's refusals refused.
     #[test]
@@ -5108,6 +5195,94 @@ mod tests {
         assert!(known.forget(block.id).is_some());
     }
 
+    /// On the GPU the test holds: every way a Private buffer, or a Managed one's device copy, gets
+    /// its memory is a block for buffers alone, as rt says where the library takes it: a Private
+    /// buffer of its own memory and a deferred one, a Managed one of its own memory, a no-copy
+    /// Managed one whose copy lies in no known block, named or not, and one whose copy lies at its
+    /// pin in the guest's block, taken so, in which rt makes no heap while its handle is held. A
+    /// heap's memory is not such a block.
+    #[test]
+    fn a_buffer_s_card_memory_is_a_block_for_buffers_alone_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let refuses = |block, offset, len| {
+            let heap = rt::HeapRange { block, offset, len };
+            match device.rt().new_heap_buffer(heap, 0, 64) {
+                Ok(_) => false,
+                Err(rt::Error::Refused(rt::Refusal::BuffersOnlyBlock { .. })) => true,
+                Err(error) => panic!("{error}"),
+            }
+        };
+        // The card's blocks the library took since the last ask, each for buffers alone or not.
+        let taken = || {
+            let taken = TAKEN_HERE.take().into_iter();
+            let private = taken.filter(|(class, _)| *class == rt::MemoryClass::Private);
+            private.map(|(_, alone)| alone).collect::<Vec<bool>>()
+        };
+        taken();
+        let own = |options| {
+            let made = device.new_buffer_of_length(DEFERRED_LENGTH, options);
+            made.expect("a buffer")
+        };
+        let _private = own(0x20);
+        assert_eq!(taken(), [true], "a Private buffer's own memory");
+        let late = deferred(&device);
+        assert!(late.make_memory(MemoryFor::Fill));
+        assert_eq!(taken(), [true], "a deferred buffer's memory");
+        let managed = own(MANAGED << 4);
+        let copies = usize::from(managed.gpu_copy_apart());
+        assert_eq!(taken(), vec![true; copies], "a Managed buffer's own copy");
+
+        let guest = device.rt();
+        let guest = guest.take_buffer_block(rt::MemoryClass::Private, 0x10000);
+        let guest = guest.expect("a Private block for buffers");
+        assert!(refuses(guest.id, 0, 0x1000), "the guest's block");
+        let known = device.known_blocks().clone();
+        let guest_at = known.know(guest.clone()).expect("a taken block's address");
+        let (pages, _) = test_pages(&device, 1);
+        // The guest names the block its copy lies in; one that names none, or no address, and one
+        // whose address lies in no known block, get a copy of the library's own.
+        let ways = [
+            (
+                "in the guest's block",
+                Some((guest_at + 0x100, Some(guest.id))),
+            ),
+            ("naming no block", Some((guest_at + 0x100, None))),
+            ("in no known block", Some((1 << 44, Some(guest.id)))),
+            ("at no address", None),
+        ];
+        for (n, (way, pin)) in ways.into_iter().enumerate() {
+            // SAFETY: the test's pages, never freed.
+            let bytes = unsafe { HostRange::new(pages, 64) };
+            let desc = BufferDesc {
+                pinned_gpu_address: pin.map(|(at, _)| at),
+                pin_block: pin.and_then(|(_, block)| block).map(rt::BlockId::get),
+                ..pinned(0, MANAGED << 4, Some(bytes))
+            };
+            let made = device.new_buffer(desc);
+            let made = made.expect("a Managed buffer over the pages");
+            if !made.gpu_copy_apart() {
+                println!("{way}: the GPU reads the pages, and no copy is made");
+                continue;
+            }
+            let at_its_pin = pin.is_some_and(|(at, _)| made.gpu_address() == at);
+            assert_eq!(at_its_pin, n == 0, "{way}");
+            assert_eq!(taken(), vec![true; usize::from(!at_its_pin)], "{way}");
+        }
+
+        let heap = take(
+            &device,
+            "test",
+            rt::MemoryClass::Private,
+            0x10000,
+            BlockHolds::Anything,
+        );
+        let heap = heap.expect("a Private block for anything");
+        assert_eq!(taken(), [false], "a heap's own block");
+        assert!(!refuses(heap.id, 0, 0x1000), "a heap's own block");
+        assert!(known.forget(guest.id).is_some());
+    }
+
     /// On the GPU the test holds: a scratch buffer is a Shared buffer of the length asked,
     /// answering its options, its bytes mapped and none of them zeroed, where
     /// `new_buffer_of_length`'s all read zero, zeroed ([`own`]); a Private one is made as
@@ -5167,7 +5342,8 @@ mod tests {
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let taken = |length| {
             let before = pool_allocations_here();
-            let block = take(&device, "test", rt::MemoryClass::Shared, length);
+            let shared = rt::MemoryClass::Shared;
+            let block = take(&device, "test", shared, length, BlockHolds::Buffers);
             let made = pool_allocations_here() - before;
             (block.expect("a Shared block"), made)
         };

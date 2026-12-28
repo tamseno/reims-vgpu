@@ -148,7 +148,7 @@ frames at its encoder's `vtefrm`.
 A decoder session's `Dpba` asks the guest's output buffers for planes on a page and rows of the
 least of 512, 1024, 2048 and 4096 bytes that makes the luma plane's rows whole pages
 (`output_row_alignment` in `paravirt/decoder.rs`, which says what it costs), and a tile session's
-`TDrs` for planes on a page and rows of 512. So the chroma plane lies whole rows after the luma,
+`TDsr` for planes on a page and rows of 512. So the chroma plane lies whole rows after the luma,
 and radeonsi and iHD write each picture into the buffer in place, by their video processing
 ([vaapi.md](vaapi.md), zero copy). A tile right of the first column in a buffer's bottom row has
 a chroma plane whose whole last row runs past the buffer, though its samples end inside it: where
@@ -286,6 +286,32 @@ macOS gives it only to its own programs. An M3's macOS 27.0.1 lists the same dec
 −12906 to a session that allows no hardware (**measured** 2026-12-23, in x86-64 guests of macOS
 15.8.2 and 26.7.5, potluck job 116527, and on the M3). What an Intel Mac without an AV1 decoder in
 its GPU answers an app's session is not measured.
+
+### How long a guest waits for the host
+
+A guest's VideoToolbox gives up a reply after a time of its own. macOS 14 waits 1 s for each. macOS
+15 and later wait 1.1 s for most and 10 s for one that is answered once a picture is coded: a
+synchronous frame's, a tile's and an encoder's frames' (**read** in 14.8.10, 15.8.5, 26.7.2 and
+27.0). The version in the message that creates a session tells them apart: 3 on macOS 14, 4 on 15.8.5
+and 6 on 26.7.2.
+
+A reply that comes later does more harm than none. The process's reader takes a message it can't
+place for an error, leaves the rest of its queue unread, and is woken only by a message that comes to
+an empty queue. So one late reply ends all that the process hears of the host: the frames it is sent
+and the buffers it is asked for go unanswered, and every video in it stands still for good
+(**measured** on macOS 26.6.2, 2026-12-27, behind a decoder that took 3.3 s to go on after a load).
+
+- The host sends no reply past 0.7 s, or 9 s where the guest waits 10 s.
+- It answers a property's message as it comes, and an asynchronous frame after 0.35 s at the latest,
+  whatever the session's thread is at. The frame itself comes as it is done.
+- It sends a session nothing more once the guest has waited 0.7 s for its end (`dinv`, an encoder's
+  `einv`): the guest forgets the session as it gives that up, and a message for a session it doesn't
+  know stops the reader too (**read** in 14.8.10 and 26.7.2).
+
+What else waits behind a slow picture is not answered, and the guest's own call fails once its wait
+ends. The end of the frames asked for (`dfin`) then returns an error, and the frames still come. A
+new stream's description (`dcan`) counts as not taken, and VideoToolbox makes a new session for it. A
+synchronous frame fails.
 
 ### AV1 on arm64 guests
 
@@ -793,7 +819,7 @@ runtime device's DXGI adapter, from NV12, whatever its vendor
 
 - **It is offered once it is tried.** No document promises that such an encoder does what
   macOS's own rate control asks of one: a QP for each picture, a keyframe where it is asked and
-  nowhere else, and each access unit before the next picture. So as the video opens, a thread of its
+  nowhere else, and each access unit before the next picture. So as the video opens, a process of its
   own asks the encoder which profiles and sizes it takes, then has it code eight pictures of
   1920x1080 at eight QPs, one of them asked to be a keyframe, and reads the slices: each QP, which
   pictures are IDR pictures, that each is a reference, and the profile and the size in the SPS. A
@@ -804,8 +830,34 @@ runtime device's DXGI adapter, from NV12, whatever its vendor
   encoder passes, its entry is added to the caps already in the region (`add_video_codec` in
   `graphics.rs`: the entry first, then the count). The guest's kext reads them once, as its kernel
   starts, so a trial that ended later would leave that boot without the encoder. Nothing waits
-  for the trial but a session a restored guest asks for meanwhile. The log says what was found, or
-  why nothing was, and how long it took.
+  for the trial but a session a restored guest asks for meanwhile, for 10 s at most. The log says
+  what was found, or why nothing was, and how long it took.
+- **The trial's process** is `reims-vgpu-compile`, as the HEVC encoder's above, for 60 s at the
+  longest: the trial shares no instance of the driver with the guest's decodes, and a driver that
+  crashes or hangs in it ends that process alone ([bugs.md](bugs.md), U46). Where the program is not
+  beside the host's executable there is no trial, and the log says so.
+- **An encoder that passed is offered at once from the next start on**, for the same GPU, driver's
+  version and trial: what it was found to do is kept in the library's cache directory, under
+  `device-checks`, as the HEVC encoder's verdict is. The guest's kext reads
+  the caps once, as it starts, 13 to 15 s after the video opens (**measured**, two starts of macOS
+  26.7.2 on a UHD Graphics 630 on a quiet host, 2026-12-25). An encoder that is known later than that
+  is missing until macOS restarts: the kext hides AppleGVA's H.264 encoder, and apps encode H.264 in
+  software (**read**, `publishVideoCodecs`, `guest/kext/src/RgfxAccelerator.cpp`). How long after the
+  video began to open the encoder was known, on the same GPU and a busy host, 14 starts of each kind
+  (**measured**, 2026-12-27):
+
+  | the start | from | to | the middle | past 13.2 s |
+  |---|---|---|---|---|
+  | the trial in the VM's process, as it was | 1.3 s | 17.2 s | 8.9 s | 5 of 14 |
+  | the trial in its own, the first start | 3.4 s | 26.0 s | 7.1 s | 3 of 14 |
+  | a later start, with a kept answer | 0.3 s | 10.2 s | 2.0 s | 0 of 14 |
+
+  The trial runs at each start all the same. One
+  that shows nothing, as where the encoder was too slow on a busy host, leaves an encoder that
+  passed before as it is. Where the driver gives Windows no H.264 encoder any more, the entry is
+  taken out of the caps again and the kept answer with it: in a guest's process that starts after
+  that, the video driver refuses an H.264 encode as it is created, as on a host that never had an
+  encoder, and VideoToolbox codes it in software for a client that allows it.
 - **The entry** lists the profiles that passed and NV12, at a constant QP, for ordinary sessions
   and low-latency ones. A bitrate an app asks reaches the encoder as a QP a picture, which
   AppleGVA's rate control picks from the sizes that came out.
@@ -964,7 +1016,27 @@ whose −12909 the guest gets as the host's VideoToolbox answers it, a failed de
 Before, the host failed such a frame: −12909 (`kVTVideoDecoderBadDataErr`), but VP9's on VA-API
 and a Mac host's −17694, which it failed −12911 (`kVTVideoDecoderMalfunctionErr`).
 
-A Mac's hardware decoders answer such a picture each their own way:
+**A frame whose data never reached its decoder** leaves the decoder without a picture that the
+next one may carry on from. The guest may lend no buffer for it within the wait, as after a pause
+of the VM, or refuse one, or lend one the host can't write, or send a sample that does not read;
+each such frame fails with its status (`paravirt::decoder::feed`; **read**). H.264's and HEVC's
+pictures name what they predict from, so their decoders find a missing one. AV1's and VP9's do
+not: their symbols are coded with probabilities that the frames before left, and a reference is a
+slot, which holds an older frame where the last is missing. Of a 17-frame AV1 stream of ours, 1
+of whose temporal units was left out, dav1d 1.5 gave wrong pictures from there to the end of the
+stream, with "Error parsing OBU data", where a frame that others predict from was missing, and
+only that frame's own picture where none was (**measured** on the CPU, 2026-12-27). So on an arm64
+or x86-64 guest's VideoToolbox session, on every arm:
+- a frame whose data read but whose picture had nowhere to land is handed to the decoder ahead of
+  the next frame, its picture into that frame's buffer, which its own picture then overwrites: the
+  frames after it are as they would have been, for every codec. The first such in a boot is
+  logged at info (`vt-decoder-owed`);
+- where the data can't be handed over (it did not read, or 8 MiB of frames in a row had no
+  buffer), or the decoder's device failed the frame, an AV1 or VP9 decoder lets go of the frames
+  it holds, and each frame before the next key frame is answered as above, with its reference
+  missing.
+
+A Mac's hardware decoders answer a picture whose reference is missing each their own way:
 - H.264: no error, and an image decoded against a reference of zeros, which shows green
   (**measured**, "A Mac's picture of an H.264 stream started at a P picture", in "A decode"
   above);

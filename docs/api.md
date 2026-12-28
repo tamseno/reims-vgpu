@@ -252,11 +252,13 @@ threads' CPU time; `reims-ctl report` calls it twice, 10 s apart.
 `rvg_check_gpu` tells whether the host's GPU and its driver answer right: some thirty small pieces
 of work whose every answer is known, on the platform a device runs on and the GPU the library picks
 for the process. SPIR-V of our own that loops over a load after its own store, kernels with atomics,
-threadgroup memory and two dispatches in order, a noisy and a flat picture in each kind of texture,
-draws with depth, blending and a resolve, half-precision arithmetic of the kinds an app icon's
-drawing is made of, H.264 and HEVC streams of ours through the video decoder a VM takes, each
-picture read back in every way a guest reads one, and a surface through the display's own draw. It
-writes the library's build, the GPU and its driver, then a line a check, on stdout:
+threadgroup memory, two dispatches in order and a store after branches, a noisy and a flat picture
+in each kind of texture, a photo-sized picture written as a buffer and read as the texture over it,
+and the other way round, draws with depth, blending and a resolve, half-precision arithmetic of the
+kinds an app icon's drawing is made of, H.264 and HEVC streams of ours through the video decoder a
+VM takes, each picture read back in every way a guest reads one, and a surface through the display's
+own draw. It writes the library's build, the GPU and its driver, its memory's heaps and types, then
+a line a check, on stdout:
 
 ```
 compute-atomics: right (2 ms)
@@ -264,12 +266,16 @@ texture-bc7: wrong: noise, tiled, copied out: 3 of 16384 words, first at 512: ex
 draw-reads-its-target: not run: the pipeline of add_fragment was refused (0 ms)
 ```
 
-A check's name is written before the check runs, so one that crashes the process or hangs is the last
-name there. No check starts once the ones before it took 20 s, and the first to lose the device ends
-the run. The checks are in `reims-vgpu`'s `graphics::gpu_check`. A host calls it in a process of its
-own, with a limit on its time: QEMU does for `-object reims-gpu-check,id=check`, before it makes a
-machine, and exits (0 where every check that ran was right, else 1). `reims-ctl report` runs the VM's
-QEMU so and puts what it wrote into the zip's gpu-check.txt.
+`texture-over-imported-buffer` only says what it finds, for whoever looks into a wrong
+`texture-over-large-buffer`, and counts neither as right nor as wrong. A check's name is written
+before the check runs, so one that crashes the process or hangs is the last name there. No check
+starts once the ones before it took 20 s, and the first to lose the device ends the run. The
+photo-sized picture's takes 447 MiB of the GPU's memory for its time, and doesn't run where the
+process may hold less than twice that. The checks are in `reims-vgpu`'s `graphics::gpu_check`. A
+host calls it in a process of its own, with a limit on its time: QEMU does for
+`-object reims-gpu-check,id=check`, before it makes a machine, and exits (0 where every check that
+ran was right, else 1). `reims-ctl report` runs the VM's QEMU so and puts what it wrote into the
+zip's gpu-check.txt.
 
 ### The GPU's line
 
@@ -370,7 +376,9 @@ process writes its fatal line in place of the second (section 1, "Deaths").
 
 The Wi-Fi station's guest shares the one connection the host's radio has. The guest is told of it as
 its Wi-Fi comes on and at each change, whoever made it, and a join of the guest's is the host's: the
-host stays on that network after the guest turned its Wi-Fi off or the VM ended.
+host stays on that network after the guest turned its Wi-Fi off or the VM ended. While the host
+has a connection it made itself, a request to join another network fails with
+`RWL_JOIN_FAILED_OTHER`. A request for the current network still succeeds and leaves it with the host.
 
 A join is over for the guest once the network has let the host in, while the host may still wait for
 its own address: the guest has its address from the VM's network at once, and reaches the internet

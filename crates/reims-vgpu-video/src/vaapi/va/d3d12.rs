@@ -1161,8 +1161,8 @@ pub(super) fn default_adapter_device_references() -> u32 {
 }
 
 /// [`default_adapter_device_references`] once they are none, or as they are 5 s on, for a test
-/// whose last release may be made on another thread (a display's `vaTerminate`, ordered behind
-/// its call thread's calls). Tests only.
+/// whose last release may be made on another thread (a display's `vaTerminate`, ordered behind its
+/// call thread's calls; the plane draws' end). Tests only.
 #[cfg(test)]
 pub(super) fn default_adapter_device_references_once_let_go() -> u32 {
     use crate::core::runtime::{Runtime as _, StdRuntime};

@@ -225,6 +225,11 @@ mod tried_hevc;
 mod try_once;
 #[cfg(windows)]
 pub(crate) use tried_hevc::{losses, work_of as try_hevc_encode};
+#[cfg(windows)]
+pub(in crate::graphics) use {
+    tried_hevc::checks_directory,
+    try_once::{Kept, State},
+};
 #[cfg(unix)]
 mod xyuv;
 
@@ -491,19 +496,13 @@ impl<P: Platform> VaapiVideo<P> {
             min_height: av1_surfaces.and_then(|s| s.min_height).unwrap_or(0),
         });
         super::av1::said(NAME, at, av1);
-        // The checks that the device's making waits for go before the encoder's trial, which runs
-        // on a thread of its own, as they would wait for the encoders it makes.
+        // A check the device's making waits for.
         #[cfg(windows)]
+        if capabilities
+            .find(Profile::HEVC_MAIN10, Entrypoint::VLD)
+            .is_some()
         {
-            if capabilities
-                .find(Profile::HEVC_MAIN10, Entrypoint::VLD)
-                .is_some()
-            {
-                display.decodes_main10_at_every_size();
-            }
-            if let Some(encoders) = copies.encoders() {
-                encoders.begin();
-            }
+            display.decodes_main10_at_every_size();
         }
         let imports = Arc::new(GuestWrites::new(&display));
         Ok(Self {
@@ -556,32 +555,16 @@ impl<P: Platform> VaapiVideo<P> {
 }
 
 impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
-    #[cfg(not(windows))]
     fn caps(&self) -> Vec<RgfxVideoCodecCaps> {
         self.caps.clone()
     }
 
-    #[cfg(not(windows))]
     fn encode_caps(&self, codec: &RgfxVideoCodecCaps) -> RgfxVideoEncodeCaps {
         encode::encode_caps(codec, &self.encoders)
     }
 
-    /// The driver's decoders, and Media Foundation's encoder once its trial has passed.
-    #[cfg(windows)]
-    fn caps(&self) -> Vec<RgfxVideoCodecCaps> {
-        let encoder = self.copies.encoders().and_then(|e| e.entry());
-        let encoder = encoder.map(|(codec, _)| codec);
-        self.caps.iter().copied().chain(encoder).collect()
-    }
-
-    #[cfg(windows)]
-    fn encode_caps(&self, codec: &RgfxVideoCodecCaps) -> RgfxVideoEncodeCaps {
-        match self.copies.encoders().and_then(|e| e.entry()) {
-            Some((entry, encode)) if entry == *codec => encode,
-            _ => encode::encode_caps(codec, &self.encoders),
-        }
-    }
-
+    /// Media Foundation's encoder is told of here alone, never in [`Self::caps`], as it can be
+    /// found gone again (`super::media_foundation`).
     #[cfg(windows)]
     fn on_later_codec(&self, found: super::decode::LaterCodec) -> bool {
         (self.copies.encoders()).is_some_and(|encoders| encoders.on_found(found))
@@ -1591,6 +1574,16 @@ impl VaStream {
         }
     }
 
+    /// Lets go of the frames an AV1 or VP9 stream's next ones may predict from.
+    fn forget_pictures(&mut self) {
+        match &mut self.codec {
+            // Each of theirs names what it predicts from.
+            Codec::H264(_) | Codec::Hevc(_) => {}
+            Codec::Av1(decoder) => decoder.reset(),
+            Codec::Vp9(decoder) => decoder.reset(),
+        }
+    }
+
     /// The codec its pictures are decoded into device caches as, where they are.
     fn target_codec(&self) -> Option<TargetCodec> {
         match self.codec {
@@ -1765,6 +1758,10 @@ impl<P: Platform> VaGuestDecoder<P> {
 }
 
 impl<P: Platform> GuestDecoder<P> for VaGuestDecoder<P> {
+    fn forget_pictures(&mut self) {
+        self.stream.forget_pictures();
+    }
+
     /// The decoded picture's crop narrows to a region, which then lands as a whole picture does.
     fn decode(
         &mut self,

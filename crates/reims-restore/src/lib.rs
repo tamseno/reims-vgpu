@@ -3,6 +3,9 @@
 //! decompresses its images as it copies them, asks Apple's TSS for the VM's tickets, and writes
 //! the disk, its auxiliary storage and the VM's ECID itself, on any host.
 
+// Tests rename and wait as they like: nextest ends one that stands still.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod aea;
 mod ahead;
 pub mod anchors;
@@ -22,6 +25,7 @@ pub mod ipsw;
 pub mod kernelcache;
 pub mod manifest;
 pub mod mtree;
+pub mod own_patches;
 pub mod pipeline;
 pub mod plan;
 pub mod policy;

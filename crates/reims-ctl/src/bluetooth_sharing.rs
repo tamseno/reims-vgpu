@@ -429,9 +429,12 @@ impl Files {
         const LISTENS: &str = "00010000";
         let listeners = std::fs::read_to_string(&self.listeners).unwrap_or_default();
         listeners.lines().any(|line| {
-            // Num RefCount Protocol Flags Type St Inode Path
-            let mut fields = line.split_whitespace();
-            fields.nth(3) == Some(LISTENS) && fields.nth(3).map(Path::new) == Some(socket)
+            // Num RefCount Protocol Flags Type St Inode Path, which alone can hold a space
+            let Some(rest) = socket.to_str().and_then(|s| line.strip_suffix(s)) else {
+                return false;
+            };
+            let fields: Vec<_> = rest.split_whitespace().collect();
+            fields.len() == 7 && fields[3] == LISTENS && rest.ends_with(' ')
         })
     }
 
@@ -582,7 +585,9 @@ impl Files {
     }
 
     /// The shell script that takes the services out, as root, those of which something is there.
-    /// The sockets stop first, which would start the services again.
+    /// The sockets stop first, which would start the services again. Their units go last, by which
+    /// reims-ctl knows that there is something to take out ([`Files::is_installed`]): a removal that
+    /// ends half way is ended by the next.
     fn remove_script(&self) -> String {
         let mut services = vec![&self.bluetooth, &self.airdrop];
         services.retain(|s| s.is_there());
@@ -591,23 +596,31 @@ impl Files {
             kept.extend(self.airdrop_kept.iter().map(|p| quoted(p)));
         }
         let files: Vec<_> = (services.iter())
-            .flat_map(|s| [&s.socket_unit, &s.service_unit, &s.program])
+            .flat_map(|s| [&s.program, &s.service_unit])
             .map(|p| quoted(p))
             .collect();
+        let sockets: Vec<_> = services.iter().map(|s| quoted(&s.socket_unit)).collect();
         format!(
             "set -eu\n\
              systemctl disable --now {} || :\n\
              systemctl stop {} || :\n\
-             rm -f -- {}\n\
              rm -rf -- {}\n\
              {}\
-             systemctl daemon-reload\n",
+             rm -f -- {}\n\
+             rm -f -- {}\n\
+             systemctl daemon-reload || :\n",
             units(&services, &["socket"]),
             units(&services, &["service"]),
-            files.join(" "),
             kept.join(" "),
-            services.iter().map(|s| s.leave_run()).collect::<String>()
+            services.iter().map(|s| s.leave_run()).collect::<String>(),
+            files.join(" "),
+            sockets.join(" "),
         )
+    }
+
+    /// Whether there is anything for a removal to take out.
+    fn is_installed(&self) -> bool {
+        self.state() != State::NotInstalled || self.airdrop_there().is_some()
     }
 
     /// AirDrop's service, where any of it is installed.
@@ -808,7 +821,9 @@ fn install_script(parts: &[Part]) -> String {
             )
         }),
         format!("systemctl stop {both}\n"),
-        lines(&|f| format!("if [ -e {f}.old ]; then mv -f {f}.old {f}; else rm -f {f}; fi\n")),
+        lines(&|f| {
+            format!("if [ -e {f}.old ]; then mv -f {f}.old {f} || kept=yes; else rm -f {f}; fi\n")
+        }),
         "systemctl daemon-reload\n".into(),
         own(&|s, unit, both| {
             format!(
@@ -824,11 +839,11 @@ fn install_script(parts: &[Part]) -> String {
         }),
     ]
     .concat();
-    let beside: String = files.iter().map(|f| format!(" {f}.new {f}.old")).collect();
+    let [new, old] = ["new", "old"].map(|x| lines(&|f| format!(" {f}.{x}")));
     let mut script = format!(
         "set -eu\n\
          umask 022\n\
-         begun=\n\
+         copied= begun= kept=\n\
          finish() {{\n\
          r=$?\n\
          trap - EXIT\n\
@@ -836,17 +851,23 @@ fn install_script(parts: &[Part]) -> String {
          set +e\n\
          if [ $r != 0 ] && [ -n \"$begun\" ]; then\n\
          {back}\
+         if [ -n \"$kept\" ]; then\n\
+         echo 'The install failed, and could not put back all that was there before. It is in:' >&2\n\
+         for f in{old}; do [ ! -e \"$f\" ] || echo \"$f\" >&2; done\n\
+         else\n\
          echo 'The install failed, and what was there before is back.' >&2\n\
+         fi\n\
          elif [ $r != 0 ]; then\n\
          echo 'The install failed before it changed anything.' >&2\n\
          fi\n\
-         rm -f {all}{beside}\n\
+         [ -z \"$copied\" ] || [ -n \"$kept\" ] || rm -f{old}\n\
+         rm -f {all}{new}\n\
          exit $r\n\
          }}\n\
          trap finish EXIT\n\
          trap 'exit 1' HUP INT TERM\n\
          mkdir -p {folder}\n\
-         rm -f{beside}\n\
+         rm -f{new}\n\
          cat >{all}\n\
          [ $(wc -c <{all}) -eq {size} ]\n"
     );
@@ -867,7 +888,9 @@ fn install_script(parts: &[Part]) -> String {
         ));
         first += p.size;
     }
-    script.push_str(&format!("rm -f {all}\n"));
+    // The copies that are there may be the last ones of an install that couldn't put them back: they
+    // stay until this one's files are whole beside them.
+    script.push_str(&format!("rm -f {all}\ncopied=yes\nrm -f{old}\n"));
     script.push_str(&lines(&|f| format!("[ ! -e {f} ] || cp -p {f} {f}.old\n")));
     script.push_str("begun=yes\n");
     script.push_str(&own(&|_, unit, both| {
@@ -1200,7 +1223,7 @@ fn put_there(parts: &[Part], programs: &[&Path], asks: Asks) -> Result<()> {
         Asks::Window => by_the_desktop("pkexec".as_ref(), &script, from),
     };
     // It ended as its reader did.
-    let _ = read.wait();
+    crate::ask::end_within(&mut read, std::time::Duration::from_secs(1));
     done
 }
 
@@ -1209,7 +1232,7 @@ pub fn remove(host: Host) -> Result<String> {
     refuse_elsewhere(host)?;
     let files = Files::host();
     let airdrop = files.airdrop_there().is_some();
-    if files.state() == State::NotInstalled && !airdrop {
+    if !files.is_installed() {
         return Ok("The Bluetooth sharing service is not installed".into());
     }
     if airdrop {
@@ -1283,6 +1306,7 @@ const WHAT_FOR: &str = "reims-ctl updates your VMs' services";
 /// Runs the shell script `script` as root by polkit's `pkexec`, with `input` as its standard input:
 /// the desktop asks for the password in a window of its own. pkexec never asks on the terminal this
 /// was started from, which the user need not see.
+#[expect(clippy::disallowed_methods, reason = "a person answers it")]
 fn by_the_desktop(pkexec: &Path, script: &str, input: Stdio) -> Result<()> {
     let mut asked = Command::new(pkexec);
     asked

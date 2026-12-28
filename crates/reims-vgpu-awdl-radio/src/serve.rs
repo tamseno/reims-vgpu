@@ -176,6 +176,40 @@ impl std::fmt::Display for Counts {
     }
 }
 
+/// Frames for this VM that the link's reader could not take. Count the reasons
+/// separately from frames too large to pass to the guest at all.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Unread {
+    header: u64,
+    short: u64,
+    elements: u64,
+    long: u64,
+    protocol: u64,
+}
+
+impl Unread {
+    fn note(&mut self, why: frame::Refused) {
+        let count = match why {
+            frame::Refused::NotTheLinks => &mut self.header,
+            frame::Refused::Short => &mut self.short,
+            frame::Refused::Elements => &mut self.elements,
+            frame::Refused::Long => &mut self.long,
+            frame::Refused::Protocol => &mut self.protocol,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} with another header, {} short, {} with broken elements, {} long, {} with another protocol",
+            self.header, self.short, self.elements, self.long, self.protocol
+        )
+    }
+}
+
 /// A meeting channel of a card's, and the host's connections on that card at the time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Spot {
@@ -224,6 +258,7 @@ struct InUse {
     stopped: u64,
     sent: Sent,
     came: Came,
+    unread: Unread,
     transfers: Transfers,
     /// The frames by which the nodes near find each other.
     presence: Came,
@@ -236,6 +271,7 @@ struct InUse {
 /// that is against the card is another reason.
 fn kept_off(
     driver: &str,
+    mhz: u32,
     bands: &[Band],
     known: Option<Found>,
     uses: &[Use],
@@ -246,7 +282,7 @@ fn kept_off(
     if bad {
         None
     } else if !uses.is_empty() {
-        if shown::keeps(driver, uses) {
+        if shown::beside(driver, uses, mhz) {
             beside.map(|says| Why::Now(says.into()))
         } else {
             Some(Why::InUse(driver.into()))
@@ -261,9 +297,9 @@ fn kept_off(
 
 impl InUse {
     /// Whether the link may stay on the card beside these uses of the host's.
-    fn stays(&self, uses: &[Use]) -> bool {
+    fn stays(&self, uses: &[Use], mhz: u32) -> bool {
         let driver = self.seat.as_ref().map(|seat| &*seat.driver);
-        uses.is_empty() || shown::keeps(driver.unwrap_or_default(), uses)
+        shown::beside(driver.unwrap_or_default(), uses, mhz)
     }
 
     /// Whether the card crashed since it has the link.
@@ -1082,9 +1118,15 @@ impl Service {
             let lately =
                 (self.seen.get(&seat_card)).is_some_and(|at| now.saturating_sub(*at) < QUIET);
             let beside = self.beside(&seat);
-            if let Some(off) =
-                kept_off(&seat.driver, &here.card.bands, known, &uses, lately, beside)
-            {
+            if let Some(off) = kept_off(
+                &seat.driver,
+                here.mhz,
+                &here.card.bands,
+                known,
+                &uses,
+                lately,
+                beside,
+            ) {
                 if !uses.is_empty() {
                     self.seen.insert(seat_card, now);
                 }
@@ -1310,7 +1352,7 @@ impl Service {
     /// where its driver was shown to keep both. Whether it was: another card is not to cost the host a
     /// second one.
     fn is_counted(&mut self, seat: &Seat) -> bool {
-        let shown = !shown::bands(&seat.driver).is_empty();
+        let shown = shown::shares(&seat.driver);
         if shown {
             let (release, start) = (host::release(), host::start());
             let up = host::runs() / 1_000_000;
@@ -1803,6 +1845,14 @@ impl Service {
             });
             let mut radio = self.made(radio, seat.as_ref(), &dumps)?;
             radio.look_around(&there);
+            if seat
+                .as_ref()
+                .is_some_and(|seat| seat.driver == shown::AX200)
+                && let Err(error) = radio.listen_beside(now)
+            {
+                radio.end();
+                return self.made(Err(error), seat.as_ref(), &dumps);
+            }
             let mut follow = match &waits.before {
                 Some(before) => before.back(channel),
                 None => Follow::new(channel),
@@ -1837,6 +1887,7 @@ impl Service {
                 stopped: 0,
                 sent: Sent::default(),
                 came: Came::default(),
+                unread: Unread::default(),
                 transfers: Transfers::default(),
                 presence: Came::default(),
             };
@@ -1972,6 +2023,12 @@ impl Service {
         let Some(to) = may.iter().copied().find(|(c, _)| *c == channel) else {
             return;
         };
+        // A move that can't share the current connection would ask the kernel for
+        // the same list on every turn. Events and the regular look keep it up to date.
+        // Before an allowed move, go() still checks for a join and a new connection.
+        if !used.stays(&card::uses(&used.card, &self.there), to.1) {
+            return;
+        }
         let slots = |channel| used.follow.slots(channel, now).unwrap_or(0);
         let (there, here) = (slots(channel), slots(from));
         // A move holds the card for longer than a look at the events does.
@@ -2013,7 +2070,7 @@ impl Service {
         // What the host does may have changed since the channel was picked. The next look ends a link that
         // is not to be beside that.
         let used = self.radio.as_ref()?;
-        if !used.stays(&card::uses(&used.card, &self.there)) {
+        if !used.stays(&card::uses(&used.card, &self.there), to.1) {
             return None;
         }
         if !card::keeps(&used.card, &self.there, to.1) {
@@ -2259,6 +2316,7 @@ impl Service {
                 flow,
                 sent,
                 came,
+                unread,
                 transfers,
                 presence,
                 ..
@@ -2316,6 +2374,9 @@ impl Service {
                             flow.data(now);
                             came.add(&got);
                             transfers.got(&got, now);
+                        }
+                        Err(why) if got.frame.get(4..10) == Some(&radio.address.0) => {
+                            unread.note(why);
                         }
                         _ => {}
                     }
@@ -2578,13 +2639,22 @@ impl Service {
         }
         let Some(used) = &mut self.radio else { return };
         let Next::Ends(why) = next else {
-            if !used.stays(&card::uses(&used.card, &self.there)) {
+            if !used.stays(&card::uses(&used.card, &self.there), used.radio.at().1) {
                 self.seen.insert(number, now);
                 self.let_go("the host uses the card itself");
                 return;
             }
             if younger {
                 self.steps_aside("another interface came to the card", Vec::new());
+                return;
+            }
+            if used
+                .seat
+                .as_ref()
+                .is_some_and(|seat| seat.driver == shown::AX200)
+                && used.radio.listen_beside(now).is_err()
+            {
+                self.let_go("the card stopped it");
                 return;
             }
             used.radio.count_the_lost(now);
@@ -2620,7 +2690,7 @@ impl Service {
     fn steps_aside(&mut self, why: &str, mut lost: Vec<u64>) {
         let since = self.now();
         let Some(used) = &mut self.radio else { return };
-        let shown = |seat: &Seat| !shown::bands(&seat.driver).is_empty();
+        let shown = |seat: &Seat| shown::shares(&seat.driver);
         if used.lost || !used.channels.moves() || !used.seat.as_ref().is_some_and(shown) {
             self.let_go(why);
             return;
@@ -2707,6 +2777,9 @@ impl Service {
         if used.came.frames > 0 {
             log::info!("data heard for the VM: {}", used.came);
         }
+        if used.unread != Unread::default() {
+            log::info!("unread frames for the VM: {}", used.unread);
+        }
         if used.presence.frames > 0 {
             log::info!("what nodes near said of themselves: {}", used.presence);
         }
@@ -2772,6 +2845,7 @@ mod tests {
         for end in [&ours, &guest] {
             end.set_nonblocking(true).unwrap();
         }
+        packets.set_nonblocking(true).unwrap();
         card.set_nonblocking(true).unwrap();
         let service = Service {
             given: Given {
@@ -2843,6 +2917,7 @@ mod tests {
             stopped: 0,
             sent: Sent::default(),
             came: Came::default(),
+            unread: Unread::default(),
             transfers: Transfers::default(),
             presence: Came::default(),
         }
@@ -2921,6 +2996,31 @@ mod tests {
     }
 
     #[test]
+    fn the_receiver_counts_unread_frames_only_for_its_guest() {
+        let (mut service, _guest, card) = service();
+        service.radio = Some(in_use());
+        let send = |bytes: &[u8]| {
+            let mut heard = vec![0, 0, 8, 0, 0, 0, 0, 0];
+            heard.extend_from_slice(bytes);
+            card.send(&heard).unwrap();
+        };
+        let mut data = frame::write_data(OWN, NODE, 3, &[0x60; 40]);
+        send(&data);
+        send(&data[..34]);
+        data[39] = 0;
+        send(&data);
+        data[4..10].copy_from_slice(&NODE.0);
+        send(&data);
+        service.hear();
+        let used = service.radio.as_ref().unwrap();
+        assert_eq!(used.came.frames, 1);
+        assert_eq!(
+            used.unread.to_string(),
+            "0 with another header, 1 short, 0 with broken elements, 0 long, 1 with another protocol"
+        );
+    }
+
+    #[test]
     fn the_log_says_how_fast_the_link_was_and_by_what() {
         let got = |how, wide, speed, retries| radiotap::Got {
             time: None,
@@ -2956,6 +3056,7 @@ mod tests {
             device: 0,
             on: on.to_vec(),
             parts: Vec::new(),
+            twenty: false,
             network: card::Name(b"home".into()),
         };
         let all: [(u32, u32, &[u32]); 3] = [
@@ -3381,6 +3482,7 @@ mod tests {
                 device: of(device, card),
                 on: Vec::new(),
                 parts: Vec::new(),
+                twenty: false,
                 network: card::Name::default(),
             });
             used.radio.lists().extend([lists(there)]);
@@ -4022,6 +4124,65 @@ mod tests {
         assert!(service.guests[0].has_radio && service.radio.is_some());
     }
 
+    /// With nobody heard on 149 for three seconds, a card that may leave that channel
+    /// looks on 6. The AX200 beside a connection cannot go there. It must not ask the
+    /// kernel about a join on each turn of the service while it waits for a node.
+    #[test]
+    fn the_ax200_waits_on_149_without_polling_the_host_for_a_move_to_six() {
+        let (mut service, _ends, _kernel) = beside_a_good_card();
+        let used = service.radio.as_mut().unwrap();
+        used.seat = Some(Seat::made_up(shown::AX200));
+        used.card = Card::made_up(2, &[2437, 5745]);
+        used.card.number = 7;
+        *used.radio.card() = used.card.clone();
+        used.radio.takes_all(|_| {});
+        assert_eq!(
+            used.radio.go((149, 5745), 0, || false).0.unwrap(),
+            Some(true)
+        );
+        used.first = 5745;
+        used.follow = Follow::new(149);
+        used.channels = Channels::ALL.and_moves();
+        let mut there = connected();
+        for interface in &mut there {
+            interface.on = vec![5745];
+        }
+        there[2].twenty = true;
+        used.radio
+            .lists()
+            .extend((0..6).map(|_| lists(there.clone())));
+        service.joined.push_back(is_in(true));
+        service.joined.push_back(is_in(true));
+        service.look(true);
+        assert_eq!(left(&mut service), Some(5));
+        service.follow();
+        service.start = service.start.checked_sub(Duration::from_secs(4)).unwrap();
+        for _ in 0..2 {
+            service.follow();
+        }
+        assert_eq!(left(&mut service), Some(5));
+        assert_eq!(service.radio.unwrap().radio.at(), (149, 5745));
+    }
+
+    #[test]
+    fn the_ax200_gives_up_the_link_when_the_host_leaves_six_or_widens_it() {
+        for (mhz, twenty) in [(2412, true), (5745, true), (2437, false)] {
+            let (mut service, _ends, _kernel) = beside_a_good_card();
+            let mut there = connected();
+            there[2].twenty = true;
+            let used = service.radio.as_mut().unwrap();
+            used.seat = Some(Seat::made_up(shown::AX200));
+            used.radio.lists().push_back(lists(there.clone()));
+            there[2].on = vec![mhz];
+            there[2].twenty = twenty;
+            used.radio.lists().push_back(lists(there));
+            service.look(true);
+            assert!(service.radio.is_some());
+            service.look(true);
+            assert!(service.radio.is_none(), "{mhz} MHz, twenty {twenty}");
+        }
+    }
+
     /// The driver was shown to keep a connection beside the link on the bands below that.
     #[test]
     fn a_link_goes_nowhere_beside_a_connection_on_a_band_not_shown() {
@@ -4333,12 +4494,13 @@ mod tests {
     #[test]
     fn a_card_that_the_computer_uses_is_kept_off_unless_its_driver_was_shown() {
         let five = [Use {
+            twenty: true,
             connection: true,
             mhz: 5220,
         }];
         let of = |driver, known, used: bool, lately| {
             let uses: &[Use] = if used { &five } else { &[] };
-            kept_off(driver, shown::EVERY, known, uses, lately, None)
+            kept_off(driver, 5220, shown::EVERY, known, uses, lately, None)
         };
         let shown = "mac80211_hwsim";
         for driver in ["iwlmld", ""] {
@@ -4366,11 +4528,11 @@ mod tests {
             }
         }
         // One that was shown on some bands may come back on another, where the card has one.
-        let of = |bands| kept_off(shown::tests::SOME, bands, None, &[], true, None);
+        let of = |bands| kept_off(shown::tests::SOME, 2437, bands, None, &[], true, None);
         assert!(matches!(of(shown::EVERY), Some(Why::Now(_))));
         assert!(of(&[Band::Two, Band::Five]).is_none());
         // What speaks against a connection beside the link holds for that alone.
-        let of = |uses: &[Use]| kept_off(shown, shown::EVERY, None, uses, false, Some("why"));
+        let of = |uses: &[Use]| kept_off(shown, 5220, shown::EVERY, None, uses, false, Some("why"));
         assert!(matches!(of(&five), Some(Why::Now(_))) && of(&[]).is_none());
         let says = |driver: &str| Why::InUse(driver.into()).to_string();
         assert!(says("iwlmld").contains("its driver iwlmld wasn't shown"));

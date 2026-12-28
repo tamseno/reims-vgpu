@@ -28,8 +28,10 @@ through NetworkManager. There's one connection for both, so what you do in the V
 computer's:
 
 - If your computer is on a Wi-Fi network, the VM shows that one.
-- If you join another network in the VM, your computer moves to it too. It saves the network, and may
-  join it by itself later.
+- While your computer is on a network it joined itself, choose a different network on your computer.
+  The VM follows it. Asking to switch in the VM fails, as macOS can ask automatically too.
+- If your computer is off Wi-Fi, you can join a network in the VM and switch to another there.
+  Your computer joins too, saves the network and may join it by itself later.
 - If you type a wrong password in the VM for a network your computer is on, macOS joins it all the
   same, as the VM uses your computer's connection. Your computer also uses the password it has saved
   for a network before the one you type. Neither opens a network your computer couldn't use anyway.
@@ -38,8 +40,8 @@ computer's:
   take up to half a minute when macOS leaves it several times in a row, as after you log in on a slow
   computer.
 - If you turn Wi-Fi off in the VM, your computer stays connected, and the VM stays off its network.
-- When you turn it on again, or restart the VM, the VM is on whatever network your computer is on, and
-  from then on treats it as one your computer joined, even if you had joined it in the VM.
+- When you turn it on again, the VM shows the current network. A network you joined in the VM
+  stays under its control until you quit the VM or your computer takes over the connection.
 
 While the VM is on a Wi-Fi network, its wired network shows as unplugged, and it comes back about
 5 seconds after the VM leaves Wi-Fi. Its SSH port and forwards work on either.
@@ -136,8 +138,9 @@ expect.
 
 Don't give the VM your Bluetooth adapter as a USB device as well: while the VM runs, your computer
 can't use the adapter then, and there is none to share. `reims-ctl show mac` says so, with the
-command that takes it away. The USB device alone is no Wi-Fi: without `--wireless` macOS then has
-Bluetooth and no Wi-Fi card.
+command that takes it away. The USB device alone gives macOS no Wi-Fi without `--wireless`, and newer
+macOS in an Intel Mac VM no Bluetooth either ([known
+issues](known-issues.md#newer-macos-in-an-intel-mac-vm-doesnt-use-a-bluetooth-adapter-given-to-it-as-a-usb-device)).
 
 ```sh
 reims-ctl bluetooth-sharing           # whether the service is installed, and AirDrop's
@@ -151,14 +154,36 @@ On a Linux host, an Intel Mac VM with wireless on has AirDrop too, where your co
 can do it. There's nothing more to turn on. `reims-ctl show mac` says in its AirDrop line whether
 the VM has it, and if not, why.
 
-**AirDrop is off for now while your computer uses its Wi-Fi card itself**, for a connection or a
-hotspot. On one computer, whose Intel card uses the driver `iwlmld`, the card stopped when the VM's
-AirDrop was tried beside the computer's own connection, and the computer was off its Wi-Fi for some
-seconds. So AirDrop comes on beside your connection only once we've shown that a card's driver keeps
-one, also while the computer joins a network, and that's so for no driver yet. Intel's `iwlmvm` has
-passed the first half: on an Intel AX200 with firmware 77 on Linux 7.3.8, connections on 2.4 and
-5 GHz held for the 4 minutes that AirDrop's link was on the card beside them. We haven't tried a join
-beside the link with a real card.
+**On Linux, an Intel AX200 with `iwlmvm` can share one connection on channel 6
+(2.4 GHz) or 149 (5 GHz), at 20 MHz.** Leave the computer connected. The VM's direct
+link stays on the same channel. When the other device divides its time between
+channels, transfers can slow down.
+
+A MacBook sent a 32 MB file by AirDrop to a macOS 26.7.2 VM on each channel.
+Both checksums matched. These are the upload times, excluding discovery and pairing.
+
+| Host connection | Upload | Rate |
+|---|---:|---:|
+| Channel 6 at 20 MHz | 226 s | 1.13 Mbit/s |
+| Channel 149 at 20 MHz | 12.4 s | 20.7 Mbit/s |
+
+On channel 6, another VM ran on the host for part of the test. On 149, the host
+downloaded at 113 Mbit/s before the test, 51 Mbit/s during the upload and 69 Mbit/s
+in the next 15 seconds after the VM stopped. The host was busier at the end.
+It received all 5,590 ping replies. From the offer through the checksum, the
+transfer on 149 took 29 seconds. We haven't tested AirDrop from the VM to a MacBook.
+
+In a separate test on channel 6, a program sent 32 MB over TCP on the direct link in 218 seconds
+from the VM to the MacBook and 211 seconds the other way. Both copies matched the
+originals.
+
+If you already installed the sharing services, run
+`reims-ctl bluetooth-sharing install` again to update them.
+
+If the network changes channel or width, the VM gives up the direct link. A transfer
+can break off. The computer keeps its connection. Sharing on other channels, at
+other widths and beside a hotspot stays off. On an Intel card using `iwlmld`, trying the
+link beside a connection took the computer off Wi-Fi for several seconds.
 
 **With a MediaTek card AirDrop is off for now, whether your computer uses the card or not.** That's
 any card whose driver's name begins with `mt76` or `mt79`, such as `mt7921e` or `mt7925e`, USB
@@ -167,14 +192,15 @@ network while AirDrop's link was on the card. It held up the computer's network 
 work again even after the computer was restarted. We don't know yet why. This doesn't affect Wi-Fi
 and Bluetooth in the VM.
 
-With any other card, do this to use AirDrop:
+If the card needs to be idle, you can use AirDrop when the computer is already on Ethernet
+and the card is free. To set that up manually:
 
 1. Connect your computer to the network by cable.
 2. Disconnect it from Wi-Fi, and turn off its hotspot. Leave Wi-Fi itself switched on.
 3. Wait a minute, then start the VM.
 
 The VM is then online over your computer's cable. Don't join a Wi-Fi network in the VM, as your
-computer's card would connect to it. When your computer connects to Wi-Fi while the VM runs, AirDrop
+computer's card would connect to it. When your computer needs the card for an unsupported connection, AirDrop
 in the VM stops, a file that was under way breaks off, and your connection goes on. Within about
 three minutes after you disconnect again, the VM has AirDrop back by itself.
 
@@ -210,19 +236,21 @@ the Bluetooth one, with one question and one password. If you have the Bluetooth
 from an earlier nightly can cut your computer off its Wi-Fi, so VMs you start no longer use it until
 you've renewed it.
 
-- The service tries your card once, for some seconds, while your computer doesn't use it, and once
-  more after AirDrop's link broke off. It never tries a MediaTek card. If the card can't do it, the
+- The service tries your card once, for some seconds, when it can carry the link, and once
+  more after AirDrop's link breaks off. It never tries a MediaTek card. If the card can't do it, the
   VM has Wi-Fi and Bluetooth without AirDrop.
-- If your card stops, or your computer loses its connection, right as AirDrop begins, the service
-  turns AirDrop off for that card for good, also after a restart or a new kernel. Leaving a network
-  yourself doesn't count. To try the card again, remove the services and install them again.
+- If your card stops when AirDrop begins, the service keeps AirDrop off that card even after
+  a restart or a new kernel. If a shared connection drops twice in an hour just as the link
+  starts, the service stops sharing it. Leaving a network yourself doesn't count. To try the card again, remove the services and install them again.
 - AirDrop needs a card whose Linux driver lets programs listen to other devices. The driver of
   Qualcomm's WCN6855 family, `ath11k`, doesn't, so a VM there has Wi-Fi and Bluetooth without
   AirDrop. We read this in the driver's source and haven't tried such a card.
 - One VM can use AirDrop at a time, so two VMs on one computer can't send to each other.
-- While a file goes to or from the VM, the link moves from channel 6 to where the other device
+- On an idle card the link can move from channel 6 to where the other device
   spends most of its time, channel 44 or 149. A third device that is only on channel 6 finds the VM
   again a few seconds after the transfer.
+- During a transfer the VM shows the networks your computer already knows about. Even a search
+  for a hidden network uses that list. If a network is missing, look again after the transfer.
 - While a file goes over the link, your computer looks for Wi-Fi networks only about every two
   minutes, as each search interrupts the transfer. AirDrop's service stops the searches in between,
   and at times that can be one you've just begun yourself. Joining a network works as always, and
@@ -236,9 +264,8 @@ you've renewed it.
   at the second VM start after you install the Bluetooth service. In a VM you install one of these
   in, or upgrade to it, it begins once you shut the VM down and start it again: a restart inside
   macOS isn't enough.
-- The one real device we've tried AirDrop with is an iPhone. It sent a photo to a macOS 26.7.2 VM over
-  an Intel Wi-Fi card. We haven't sent anything from a VM to a real iPhone, nor used AirDrop with a
-  real Mac.
+- An iPhone sent a photo to a macOS 26.7.2 VM over an Intel Wi-Fi card. We haven't
+  sent a file from a VM to an iPhone.
 - Open the other device's share screen once the VM is set to Everyone. The iPhone's didn't show the
   VM when it had been open before, and did once it was opened again.
 - The service may change your computer's network settings, which it needs to share the card. It

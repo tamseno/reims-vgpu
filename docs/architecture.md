@@ -690,10 +690,10 @@ messages an adapter's firmware causes.
   leave takes a link of the host's own out of the guest, a person's disconnect among them, as
   nothing tells it from macOS's own leaves: the link is back 0.5 s later, and later for each
   further leave in a row, up to 30 s, until one has stood for 30 s. Wi-Fi turned off in the guest
-  keeps it away, and a join of another network takes its place. A leave of a network the guest
-  joined ends that one. An end macOS asked for is told with 802.11's reason 8 on macOS 14 and
-  older; with any other, airportd takes the link for lost and leaves whatever network it is on by
-  then (`rwlnLinkReason`).
+  keeps it away. Only a connection made by the guest can be replaced or ended by the guest,
+  as macOS also asks to join other networks by itself. On macOS 14 and older, an end macOS
+  asked for is told with 802.11's reason 8. With any other, airportd takes the link for lost
+  and leaves whatever network it is on by then (`rwlnLinkReason`).
 - **`RWL_REG_LINK`** says whether macOS has the link. QEMU keeps the wired card's link down only
   while it is 1, so a guest whose Wi-Fi does not start keeps its wired network.
 - **What it counts** is in the registry, on `ReimsWlanInterface`: states, counts and the last event
@@ -734,8 +734,9 @@ The Rust API is owned Rust types over the device, which the C API wraps one to o
   the image on rt's presenting queue, the one queue rt submits all its work on, once the command
   buffer is scheduled. On Windows, where the GPU's Vulkan driver copies a swapchain's frames into
   the window for the desktop to draw once more, the presenter shows them through a Direct3D 11
-  swapchain over the window (`rt_platform/direct_window.rs`); the driver is asked which it does by
-  two small windows beside the screens as the first sink is made.
+  swapchain over the window (`rt_platform/direct_window.rs`) on a screen of 60 Hz or less, and
+  through Vulkan's on a faster one (`rt_platform/screen_rate.rs`); the driver is asked which it
+  does by two small windows beside the screens as the first sink is made.
   The guest's cursor is the host's cursor over the image, shown while the guest shows its cursor.
 - There is no host-object layer: no Metal device, dispatch queue or Objective-C type crosses the
   API as a config, handle or callback a host passes.
@@ -915,9 +916,10 @@ the children of `IODeviceTree:/arm-io` whose `device_type` is `display-subsystem
 and waits up to 30 seconds for as many IOMobileFramebuffer services as it counted; a count of 0
 leaves the process with no display. Our kexts are in the auxiliary kernel collection, whose kexts
 the kernel registers after WindowServer has counted, so the node must be in the device tree before
-the kernel starts. (On an emulated CPU they are registered before user space, by Ambrosia's `Early`, as
-WindowServer's wait would run out: [graphics-kext/design.md](graphics-kext/design.md), "Displays that
-come after WindowServer's wait".) Our
+the kernel starts. (Ambrosia's `Early`, which our configuration sets, has the kernel register them
+before user space, so WindowServer's wait doesn't run out:
+[graphics-kext/design.md](graphics-kext/design.md), "Displays that come after WindowServer's wait".
+A firmware without it is served by the node.) Our
 configuration's `Graphics` > `DisplayNode`, the list `reims-display0` to `reims-display3`, has
 Ambrosia 0.1.3 or later add `/arm-io/reims-display<i>` with only a `name` and that `device_type`
 for each display the module reports (one, display 0's, under Ambrosia's interface revision 1), and
@@ -963,14 +965,16 @@ everything its predecessor passed. [testing.md](testing.md) says how the code is
 Before a branch merges: the paths' check (every path `git ls-files` lists, the reims-ctl and
 reims-restore workspaces' among them, checks out on Windows, with no device name Windows keeps, such
 as `aux.rs`, no character it refuses, no name ending in a dot or a space and no two paths that
-differ only by case), the testkit manifest check (D50), `header --check` (11.2),
+differ only by case), the testkit manifest check (D50), the check that no value with
+a `Drop` is built where a call may not take it (`xtask/src/eager.rs`), `header --check` (11.2),
 the prebuilt records' checks (the option ROM's and the guest's kext set's), `cargo fmt --check`,
 `clippy -D warnings` over every target with every feature, and `cargo nextest run --workspace
 --no-fail-fast` (each test in its own process, in the order `.config/nextest.toml` sets), with the
-testkits, which the crates' dev-dependencies turn on. On a Mac the check also runs clippy for
-`x86_64-unknown-linux-gnu`, which type-checks every Linux file with SDL left unbuilt. On the Mac
-and on Linux it runs clippy for `x86_64-pc-windows-gnullvm` too, the Windows the library ships for,
-which type-checks every Windows file the same way.
+testkits, which the crates' dev-dependencies turn on. On a Mac and on Linux the check also runs
+clippy for the Linux targets that are not the host's own, of `x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu`, which type-checks every Linux file with SDL left unbuilt (C's `char` is
+signed on the first and unsigned on the second), and for `x86_64-pc-windows-gnullvm`, the Windows
+the library ships for, which type-checks every Windows file the same way.
 
 With `--since REV`, clippy and the tests take only the crates the changes since REV reach
 ([development.md](development.md), "Build and test"), and the rest runs as it does without.
@@ -1144,6 +1148,13 @@ taken again at their addresses in another process.
   decode session keeps as it decodes (`reims-vgpu-video`'s `codec/kept.rs`), and not as the
   hardware's pictures. The session made again hands them to its decoder before its next picture
   (`graphics/video_host.rs`, "A session saved"). An encode session refuses the save.
+- **A session of VideoToolbox's paravirtual path** (an arm64 guest's video, and AV1 in an x86-64
+  macOS 14 guest) lives on a thread of its own, which has the guest's messages in turn. As the guest
+  stops, each decoder's session stands still: it ends the message in hand without waiting for the
+  guest, and a frame whose buffer the guest had not lent is carried out from its start later. The save
+  writes the session with its stream since the last key picture, and the load makes it again under the
+  guest's UUID (`reims-vgpu-video`'s `paravirt/decoder.rs`, "A save of the VM"). An encoder's session
+  refuses the save.
 - **An indirect command buffer** is saved as its block's bytes and what the CPU set of its commands
   that no byte holds: each one's own pipeline state, its draw's primitive type, its strides and its
   barrier (`reims-vgpu-vulkan/src/rt_platform/icb.rs`, "What no record holds"). A load sets these
@@ -1171,10 +1182,10 @@ taken again at their addresses in another process.
   suspended on with its state, so an update of the library does not end the way back.
 - **Refused in words:** every reason is a sentence for the user (`refused.rs`, `Refused`), which QEMU
   passes on as its migration's error, and the VM runs on. What refuses a save is a driver that gives
-  no block again at its address, a video encode session, a decode session whose stream has run past
-  its bound (64 MiB) since the last picture a decoder can start at, an object in memory its app gave
-  back since, a command of an indirect command buffer that draws with a pipeline state its app has let
-  go of, and work the guest still waits for.
+  no block again at its address, a video encode session, VideoToolbox's paravirtual path's among them,
+  a decode session whose stream has run past its bound (64 MiB) since the last picture a decoder can
+  start at, an object in memory its app gave back since, a command of an indirect command buffer that
+  draws with a pipeline state its app has let go of, and work the guest still waits for.
 
 15.2 and 15.4 are retired with the paravirtualized device's two-tier lifetimes and device state.
 

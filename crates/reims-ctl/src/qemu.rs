@@ -260,6 +260,9 @@ pub struct Ctx {
     /// ([`crate::gpu::driver_at_start`]); None where it loads every driver, and for a GPU named by
     /// its manifest alone, which its settings name.
     pub gpu_driver: Option<PathBuf>,
+    /// Whether QEMU's loader leaves NVIDIA's own driver out for a VM whose GPU is Automatic
+    /// ([`crate::gpu::without_nvidia`]).
+    pub without_nvidia: bool,
     /// What an arm64 VM boots on; None for an x86-64 VM.
     pub arm64: Option<Arm64Boot>,
     /// The version in the header of the VM's system disk, where it is a qcow2 image
@@ -269,6 +272,9 @@ pub struct Ctx {
     /// Whether the VM's system disk counts its clusters lazily, qcow2's `lazy-refcounts=on`
     /// ([`crate::snapshot::counts_lazily`]).
     pub disk_counts_lazily: bool,
+    /// The file QEMU keeps what the guest's starts read of its system disk in, to read it ahead
+    /// of the guest at the next ([`crate::runtime::starts`]).
+    pub starts: Option<PathBuf>,
     /// The host's Wi-Fi and Bluetooth a VM with wireless on is given at this start
     /// ([`crate::wireless::given`]).
     pub wireless: crate::wireless::Given,
@@ -280,6 +286,14 @@ pub struct Ctx {
     /// Whether the VM uses that adapter's advertising sets
     /// ([`crate::bluetooth_advertising::told`]).
     pub bluetooth_sets: bool,
+}
+
+/// The system disk's device option that has QEMU read what the guest's last start read into the
+/// host's page cache ahead of the guest ([`Ctx::starts`]), or nothing. The page cache holds it as
+/// the disk's drive names no cache mode, so QEMU's default is used, `writeback`.
+fn read_ahead(ctx: &Ctx) -> String {
+    let starts = ctx.starts.as_deref();
+    starts.map_or_else(String::new, |f| format!(",read-ahead={}", optp(f)))
 }
 
 /// Whether the system disk keeps each cluster the guest TRIMs, QEMU's qcow2 `discard-no-unref=on`
@@ -427,6 +441,9 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
             if let Some(id) = c.gpu.device_id {
                 env.push(("VK_LOADER_DEVICE_ID_FILTER".into(), format!("{id:#06x}")));
             }
+        } else if ctx.without_nvidia {
+            let (k, v) = crate::gpu::WITHOUT_NVIDIA;
+            env.push((k.into(), v.into()));
         }
         if let Some(pci) = dri_prime {
             env.push(("DRI_PRIME".into(), pci));
@@ -738,7 +755,10 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
                 "-drive",
                 &drive,
                 "-device",
-                "nvme,drive=disk,serial=reims-ctl,addr=0xa",
+                &format!(
+                    "nvme,drive=disk,serial=reims-ctl,addr=0xa{}",
+                    read_ahead(ctx)
+                ),
             ])
         }
         DiskController::Ahci => push(&[
@@ -765,7 +785,10 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
                 "-drive",
                 &format!("{disk}{trims}"),
                 "-device",
-                "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
+                &format!(
+                    "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6{}",
+                    read_ahead(ctx)
+                ),
             ])
         }
     }
@@ -902,6 +925,9 @@ fn host_disks(vm: &Vm, ctx: &Ctx, push: &mut impl FnMut(&[&str])) -> Result<()> 
     Ok(())
 }
 
+/// The name of the block node of an arm64 VM's qcow2 disk, which the firmware's drive reads through.
+const ROOT_NODE: &str = "root-disk";
+
 /// The arm64 machine's options (the module doc), in the order Ambrosia's boot check gives them,
 /// which is the order QEMU gives the devices their PCI slots in.
 fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
@@ -946,28 +972,46 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     push(&["-bios", &boot.ambrosia.to_string_lossy()]);
     let aux = optp(&vm.aux_trimmed());
     let disk = optp(&vm.disk());
-    let format = c.disk_format.as_str();
+    // The machine has the disk twice: the guest's, and the firmware's, on the second flash drive,
+    // which only reads. A raw file is opened for each. QEMU opens a qcow2 image to write only once
+    // ("Failed to get \"write\" lock"), as each open has its own copy of the image's cluster
+    // tables, so the firmware's drive reads through the guest's ([`ROOT_NODE`]), which comes first.
     // The guest's TRIMs go to a raw disk's file, which QEMU punches the range out of, so the host
-    // gets the space back. A qcow2 disk drops them: the machine opens the disk twice, and the
-    // second open, the firmware's, keeps its own copy of the image's cluster tables, so a cluster
-    // freed and used again would read there as another's data.
-    let trims = match c.disk_format {
-        crate::vm::ImageFormat::Raw => ",discard=unmap",
-        crate::vm::ImageFormat::Qcow2 => "",
+    // gets the space back, and to a qcow2 image that keeps their clusters
+    // ([`keeps_trimmed_clusters`]).
+    let [second, last] = match c.disk_format {
+        crate::vm::ImageFormat::Raw => [
+            format!("file={disk},if=pflash,format=raw"),
+            format!("file={disk},if=none,id=root,format=raw,discard=unmap"),
+        ],
+        crate::vm::ImageFormat::Qcow2 => {
+            let trims = if keeps_trimmed_clusters(c, ctx) {
+                ",discard=unmap,discard-no-unref=on"
+            } else {
+                ""
+            };
+            [
+                format!("file={disk},if=none,id=root,format=qcow2,node-name={ROOT_NODE}{trims}"),
+                format!("if=pflash,format=raw,readonly=on,file.driver=raw,file.file={ROOT_NODE}"),
+            ]
+        }
     };
     push(&[
         "-drive",
         &format!("file={aux},if=pflash,format=raw"),
         "-drive",
-        &format!("file={disk},if=pflash,format={format}"),
+        &second,
         "-drive",
         &format!("file={aux},if=none,id=aux,format=raw"),
         "-drive",
-        &format!("file={disk},if=none,id=root,format={format}{trims}"),
+        &last,
         "-device",
         "vmapple-virtio-blk-pci,variant=aux,drive=aux",
         "-device",
-        "vmapple-virtio-blk-pci,variant=root,drive=root",
+        &format!(
+            "vmapple-virtio-blk-pci,variant=root,drive=root{}",
+            read_ahead(ctx)
+        ),
     ]);
     let card = nic(vm, ctx.wireless.wifi);
     push(&card.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1913,9 +1957,11 @@ pub(crate) mod tests {
             headless: false,
             graphics_rom: "/d/firmware/ReimsGraphics-0123456789abcdef.rom".into(),
             gpu_driver: None,
+            without_nvidia: false,
             arm64: None,
             disk_qcow2_version: Some(3),
             disk_counts_lazily: false,
+            starts: None,
             wireless: Default::default(),
             webcam: None,
             bluetooth_address: None,
@@ -2053,33 +2099,111 @@ pub(crate) mod tests {
         }
     }
 
-    /// An arm64 VM's raw disk, as `create` makes it, gives the host back what the guest TRIMs, on
-    /// every host, by the drive macOS writes to alone: the firmware's open of the same file only
-    /// reads. A qcow2 disk, which the machine opens twice, drops the guest's TRIMs.
+    /// What the guest TRIMs on an arm64 VM's disk, by the drive macOS writes to alone: the
+    /// firmware's only reads. A raw disk, as `create` makes it, gives it back to the host on every
+    /// host, a qcow2 one where the image keeps its clusters ([`keeps_trimmed_clusters`]).
     #[test]
-    fn an_arm64_vms_raw_disk_gives_back_what_the_guest_trims() {
+    fn an_arm64_vms_disk_gives_back_what_the_guest_trims() {
         let host = |os, arch| Host { os, arch };
+        let mac = host(Os::Mac, Arch::Aarch64);
         for host in [
-            host(Os::Mac, Arch::Aarch64),
+            mac,
             host(Os::Linux, Arch::Aarch64),
             linux(),
             host(Os::Windows, Arch::X86_64),
         ] {
-            for (format, trims) in [
-                (ImageFormat::Raw, vec!["root"]),
-                (ImageFormat::Qcow2, vec![]),
+            for (format, version) in [
+                (ImageFormat::Raw, None),
+                (ImageFormat::Qcow2, Some(3)),
+                (ImageFormat::Qcow2, Some(2)),
             ] {
                 let mut vm = arm64_vm();
                 vm.config.disk_format = format;
-                let args = invocation(&vm, &arm64_ctx(host)).unwrap().args;
+                let ctx = Ctx {
+                    disk_qcow2_version: version,
+                    ..arm64_ctx(host)
+                };
+                let args = invocation(&vm, &ctx).unwrap().args;
                 let got: Vec<&str> = (args.iter())
-                    .filter(|a| a.contains("discard="))
-                    .map(|a| {
-                        assert!(a.ends_with(",discard=unmap"), "{a}");
-                        a.split(',').find_map(|o| o.strip_prefix("id=")).unwrap()
+                    .filter_map(|a| a.split_once(",discard="))
+                    .map(|(drive, how)| {
+                        assert!(drive.contains(",id=root,"), "{drive}");
+                        how
                     })
                     .collect();
-                assert_eq!(got, trims, "{host:?}, {format:?}");
+                let want = match version {
+                    None => vec!["unmap"],
+                    Some(3) if host != mac => vec!["unmap,discard-no-unref=on"],
+                    _ => vec![],
+                };
+                assert_eq!(got, want, "{host:?}, {format:?}, {version:?}");
+            }
+        }
+    }
+
+    /// An arm64 VM's qcow2 disk: the guest's drive opens the image, and the firmware's flash drive,
+    /// the machine's second, reads through that drive's node, which QEMU must know before it.
+    #[test]
+    fn an_arm64_vms_firmware_reads_a_qcow2_disk_through_the_guests_drive() {
+        let mut vm = arm64_vm();
+        vm.config.disk = "disk.qcow2".into();
+        vm.config.disk_format = ImageFormat::Qcow2;
+        let mac = Host {
+            os: Os::Mac,
+            arch: Arch::Aarch64,
+        };
+        let args = unix_paths(&invocation(&vm, &arm64_ctx(mac)).unwrap().args);
+        let drives: Vec<&str> = (args.windows(2))
+            .filter(|w| w[0] == "-drive")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(
+            drives,
+            [
+                "file=/vms/t/aux.img.trimmed,if=pflash,format=raw",
+                "file=/vms/t/disk.qcow2,if=none,id=root,format=qcow2,node-name=root-disk",
+                "file=/vms/t/aux.img.trimmed,if=none,id=aux,format=raw",
+                "if=pflash,format=raw,readonly=on,file.driver=raw,file.file=root-disk",
+            ]
+        );
+    }
+
+    /// No command line opens a qcow2 image twice, which QEMU refuses ("Failed to get "write"
+    /// lock"): neither an x86-64 VM's nor an arm64 VM's, on any host it runs on, with its disk in
+    /// either format.
+    #[test]
+    fn no_command_opens_a_qcow2_image_twice() {
+        let host = |os, arch| Host { os, arch };
+        let (mac, linux, windows) = (
+            host(Os::Mac, Arch::Aarch64),
+            linux(),
+            host(Os::Windows, Arch::X86_64),
+        );
+        for (vm, host) in [
+            (q35_vm(), linux),
+            (q35_vm(), windows),
+            (arm64_vm(), mac),
+            (arm64_vm(), linux),
+            (arm64_vm(), windows),
+        ] {
+            for format in [ImageFormat::Raw, ImageFormat::Qcow2] {
+                let mut vm = Vm {
+                    dir: vm.dir.clone(),
+                    config: vm.config.clone(),
+                };
+                vm.config.disk_format = format;
+                let args = invocation(&vm, &arm64_ctx(host)).unwrap().args;
+                let mut opened: Vec<&str> = (args.iter())
+                    .filter(|a| a.split(',').any(|o| o == "format=qcow2"))
+                    .map(|a| a.split(',').find(|o| o.starts_with("file=")).unwrap())
+                    .collect();
+                let all = opened.len();
+                let q35 = vm.config.q35.is_some();
+                let disk = format == ImageFormat::Qcow2;
+                assert_eq!(all, usize::from(q35) + usize::from(disk), "{args:?}");
+                opened.sort_unstable();
+                opened.dedup();
+                assert_eq!(opened.len(), all, "{args:?}");
             }
         }
     }
@@ -4662,6 +4786,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// The system disk's device alone has the list of the guest's starts, on each controller that
+    /// can read ahead and for an arm64 VM, and no drive names a cache mode, as the page cache is
+    /// where the disk is read ahead to. On SATA, and where QEMU can't, no option names it.
+    #[test]
+    fn a_system_disk_is_read_ahead_of_the_guest() {
+        let named = |vm: &Vm, starts: Option<&str>| {
+            let c = Ctx {
+                starts: starts.map(PathBuf::from),
+                ..arm64_ctx(linux())
+            };
+            let a = invocation(vm, &c).unwrap().args;
+            assert!(!a.iter().any(|x| x.contains("cache=")), "{a:?}");
+            let has = a.into_iter().filter(|x| x.contains("read-ahead"));
+            has.collect::<Vec<_>>()
+        };
+        let on = |controller| {
+            let mut vm = q35_vm();
+            vm.config.q35.as_mut().unwrap().disk_controller = Some(controller);
+            vm
+        };
+        let list = Some("/vms/a,b/disk.starts");
+        for (vm, device) in [
+            (
+                on(DiskController::Nvme),
+                "nvme,drive=disk,serial=reims-ctl,addr=0xa",
+            ),
+            (
+                on(DiskController::Virtio),
+                "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
+            ),
+            (arm64_vm(), "vmapple-virtio-blk-pci,variant=root,drive=root"),
+        ] {
+            assert_eq!(
+                named(&vm, list),
+                [format!("{device},read-ahead=/vms/a,,b/disk.starts")]
+            );
+            assert!(named(&vm, None).is_empty(), "{device}");
+        }
+        assert!(named(&on(DiskController::Ahci), list).is_empty());
+    }
+
     /// The system disk keeps the guest's flushes whether the installer is attached or not, on each
     /// controller: macOS's restarts keep the QEMU of its install, so what one dropped would stay
     /// dropped for as long as the VM runs.
@@ -4788,6 +4953,39 @@ pub(crate) mod tests {
         assert!(has(&inv.args, &["-serial", "file:/vms/t/logs/serial.log"]));
         assert!(has(&inv.args, &["-msg", "timestamp=on"]));
         assert!(!inv.unset.contains(&"REIMS_VGPU_LOG".to_string()));
+    }
+
+    /// A VM whose GPU is Automatic loads every driver but NVIDIA's own where the start found the
+    /// host has no GPU for it, and names no GPU then either, so that the library still chooses; one
+    /// whose GPU is picked, by its IDs or its manifest, is not told so.
+    #[test]
+    fn an_automatic_vm_leaves_out_nvidias_driver_where_it_has_no_gpu() {
+        let given = |gpu: Gpu, without_nvidia: bool| -> Vec<(String, String)> {
+            let mut vm = q35_vm();
+            vm.config.gpu = gpu;
+            let ctx = Ctx {
+                without_nvidia,
+                ..ctx(linux())
+            };
+            let env = invocation(&vm, &ctx).unwrap().env.into_iter();
+            let vulkans = ["VK_", "MESA_VK_", "DRI_PRIME"];
+            env.filter(|(k, _)| vulkans.iter().any(|v| k.starts_with(v)))
+                .collect()
+        };
+        let left_out = ("VK_LOADER_DRIVERS_DISABLE".into(), "*nvidia*".into());
+        assert_eq!(given(Gpu::default(), true), std::slice::from_ref(&left_out));
+        assert!(given(Gpu::default(), false).is_empty());
+        let by_ids = Gpu {
+            select: Some("8086:a7a0".into()),
+            ..Gpu::default()
+        };
+        let by_manifest = Gpu {
+            driver_file: Some("/icd/intel.json".into()),
+            ..Gpu::default()
+        };
+        for picked in [by_ids, by_manifest] {
+            assert!(!given(picked, true).contains(&left_out));
+        }
     }
 
     /// On arm64 Linux QEMU's environment turns on the option Honeykrisp, Mesa's driver for Apple's

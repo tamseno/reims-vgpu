@@ -319,17 +319,21 @@ fn unpack(tree: &Tree, archive: &Path, version: &str, work: &Path, host: &Host) 
     room(host, &tree.root, need + need / 32 + SPARE)?;
     std::fs::create_dir_all(&into)?;
     println!("Unpacking it");
-    // The system's own, which on Windows reads a .zip and is not on MSYS2's PATH.
+    // The system's own, which on Windows reads a .zip and is not on MSYS2's PATH. It is given names
+    // in `work` alone: Windows' opens no path that has a letter the PC's code page lacks, as a
+    // person's own folder can.
+    let name = archive.strip_prefix(work).context("the archive's folder")?;
     let tar = match std::env::var_os("SystemRoot") {
         Some(root) if cfg!(windows) => PathBuf::from(root).join(r"System32\tar.exe"),
         _ => "tar".into(),
     };
+    #[expect(clippy::disallowed_methods, reason = "it unpacks the release")]
     let out = Command::new(tar)
         .env_remove("TAR_OPTIONS")
         .args(["--no-same-owner", "-x", "-f"])
-        .arg(archive)
-        .arg("-C")
-        .arg(&into)
+        .arg(name)
+        .args(["-C", "new"])
+        .current_dir(work)
         .stdin(std::process::Stdio::null())
         .output()
         .context("run tar, which unpacks the release")?;
@@ -416,8 +420,6 @@ fn place(new: &Path, root: &Path, version: &str) -> Result<()> {
     for p in programs {
         put_program(&new.join("bin").join(&p), &root.join("bin").join(&p))?;
     }
-    let _ = crate::os::sync_dir(&root.join("bin"));
-    let _ = crate::os::sync_dir(root);
     Ok(())
 }
 
@@ -437,7 +439,7 @@ fn put_program(from: &Path, to: &Path) -> Result<()> {
         .unwrap_or_default();
     move_to(to, &aside)?;
     move_to(from, to).inspect_err(|_| {
-        let _ = std::fs::rename(&aside, to);
+        let _ = reims_restore::sys::rename(&aside, to);
     })
 }
 
@@ -486,7 +488,7 @@ fn remove_unused(tree: &Tree) -> Result<usize> {
         std::fs::create_dir_all(&work)?;
         let gone = work.join(format!("gone-{name}"));
         remove(&gone)?;
-        if std::fs::rename(e.path(), &gone).is_err() {
+        if reims_restore::sys::rename(&e.path(), &gone).is_err() {
             used += 1;
             continue;
         }

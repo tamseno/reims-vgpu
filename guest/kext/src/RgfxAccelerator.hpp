@@ -55,6 +55,7 @@
 #include "RgfxDeferCarry.hpp"
 #include "RgfxDeviceName.hpp"
 #include "RgfxDoorbellPages.hpp"
+#include "RgfxFeatures.hpp"
 #include "RgfxMemorySize.hpp"
 #include "RgfxPoolBlocks.hpp"
 #include "RgfxRegionMapping.hpp"
@@ -91,8 +92,8 @@ enum {
 // the region's write-combined mappings are ordinary memory (RgfxRegionMapping.hpp), SurfaceSeeds,
 // SubmitBatch's publish of a queue's ring, OpenContext's doorbell page, ZeroedBlocks
 // (RgfxBlockZero.hpp), Pool, PoolAddresses and PoolTake's write-combined blocks, which Features
-// leaves out where the device has no pool (poolMemory), PrivateBlocks, ImportAddresses,
-// UnchangingPages, SoleHolderPages, GpuTime, QueueCount and SharedEventTokens. Each bit is set by
+// leaves out where the device has no pool (poolMemory), PrivateBlocks, PrivateHolds,
+// ImportAddresses, UnchangingPages, SoleHolderPages, GpuTime, QueueCount and SharedEventTokens. Each bit is set by
 // the change that lands its call.
 constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePagesChunked |
@@ -109,6 +110,7 @@ constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePoolAddresses |
                                           kRgfxKextFeaturePoolBlockWriteCombined |
                                           kRgfxKextFeaturePrivateBlocks |
+                                          kRgfxKextFeaturePrivateHolds |
                                           kRgfxKextFeatureImportAddresses |
                                           kRgfxKextFeatureUnchangingPages |
                                           kRgfxKextFeatureSoleHolderPages |
@@ -422,12 +424,12 @@ public:
 	IOReturn givePoolBlock(UInt32 context, UInt64 offset, UInt64 length);
 	// Context `context`'s Private blocks (kRgfxAccelMethodPrivateTake, design.md, "Private
 	// blocks"), where the kext took RGFX_FEATURE_PRIVATE_BLOCKS: takePrivateBlock posts its
-	// PRIVATE_TAKE of `length` bytes and waits for the host's answer however long it takes, the
-	// block's GPU address and length in *gpuAddress and *blockLength. kIOReturnUnsupported where
-	// the kext did not take the feature; kIOReturnBadArgument for 0 bytes or past
-	// RGFX_PRIVATE_TAKE_MAX; kIOReturnNoMemory where the host had no block for it.
+	// PRIVATE_TAKE of `length` bytes, for what it `holds` (RGFX_PRIVATE_HOLDS_*), and waits for the
+	// host's answer however long it takes, the block's GPU address and length in *gpuAddress and
+	// *blockLength. kIOReturnUnsupported where the kext did not take the feature;
+	// kIOReturnBadArgument for 0 bytes or past RGFX_PRIVATE_TAKE_MAX; kIOReturnNoMemory where the host had no block for it.
 	// givePrivateBlock posts the block's PRIVATE_GIVE and returns.
-	IOReturn takePrivateBlock(UInt32 context, UInt64 length, UInt64 *gpuAddress,
+	IOReturn takePrivateBlock(UInt32 context, UInt64 length, UInt32 holds, UInt64 *gpuAddress,
 	                          UInt64 *blockLength);
 	IOReturn givePrivateBlock(UInt32 context, UInt64 gpuAddress, UInt64 length);
 	// The region's first `size` bytes from RGFX_DEVICE_INFO_OFFSET (the device info, and the
@@ -705,8 +707,11 @@ public:
 	// `tail` (rgfxQueueTail: the RGFX_QUEUE_* flags sent and the queue's count) follows the
 	// QUEUE_CREATE where it holds a flag; with none, the message has no tail.
 	UInt32 openQueue(const RgfxQueueCreate &create, const RgfxQueueCreateFlags &tail);
-	// The device's feature word (kRgfxAccelMethodFeatures), read from its registers.
+	// The device's feature word (kRgfxAccelMethodFeatures): the copy kept as the first context
+	// opened (RgfxFeatureWordCopy), read from its registers before.
 	uint64_t featureWord() const;
+	// The VM was suspended and has come back: the copy, where one is kept, is read again.
+	void resumedOnHost();
 	// Feature bits 64 to 95 the framebuffer took (DRIVER_FEATURES_EXT), read from the register.
 	uint32_t featureExtTaken() const;
 	// tell of object `objId`'s OBJECT_DESTROY, a queue's among them.
@@ -789,6 +794,9 @@ private:
 	                     OSDictionary *properties, IOUserClient **handler);
 	UInt32 readRegister(UInt32 offset) const;
 	void writeRegister(UInt32 offset, UInt32 value);
+	// The feature word read from the device's registers, and its copy (featureWord).
+	uint64_t readFeatureWord() const;
+	RgfxFeatureWordCopy featureCopy;
 	// Starts the bundle's check (settleBundle); false where it cannot.
 	bool watchBundle();
 	// Tells the host, once a boot, what the settling connection found of the bundle (GUEST_BUNDLE,

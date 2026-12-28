@@ -333,8 +333,9 @@ static void features()
 		kRgfxKextFeatureManagedPlace,
 		kRgfxKextFeaturePipelineAwait,
 		kRgfxKextFeatureCommandBufferPieces,
-		uint64_t(1) << 31, // not used
+		kRgfxKextFeatureBarrierResources,
 		kRgfxKextFeaturePoolWriteCombined,
+		kRgfxKextFeaturePrivateHolds,
 	};
 	for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++)
 		CHECK(bits[i] == uint64_t(1) << i);
@@ -454,10 +455,23 @@ static void callCounts()
 	}
 	// This bundle asks for a chunk's first id alone.
 	CHECK(rgfxAccelCallTakes(kRgfxAccelMethodResourceIds, 0, 1));
+	// A Private take, with what its block is to hold.
+	CHECK(rgfxAccelCallTakes(kRgfxAccelMethodPrivateTake, 2, 2));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodPrivateTake, 2, 1));
 	// The counts between: a queue's flags need their output, a shared create its key.
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodQueueCreate, 7, 1));
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodQueueCreate, 6, 2));
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSubmit, 2, 1));
+	// A publish with the surfaces its buffer writes: its seqno, and two words for each of 1 to 6,
+	// the most scalars a call has.
+	for (unsigned writes = 1; writes <= kRgfxPublishWrites; writes++) {
+		CHECK(rgfxAccelCallTakes(kRgfxAccelMethodSubmitBatch, 4 + 2 * writes, 2));
+		CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSubmitBatch, 5 + 2 * writes, 2));
+		CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSubmitBatch, 4 + 2 * writes, 1));
+	}
+	CHECK(4 + 2 * kRgfxPublishWrites == 16);
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSubmitBatch, 4, 2));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSubmitBatch, 18, 2));
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSurfaceBlock, 5, 4));
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSharedEventTokenExport, 4, 2));
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSharedEventTokenImport, 4, 1));

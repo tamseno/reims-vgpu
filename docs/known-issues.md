@@ -510,6 +510,13 @@ seconds while an app is copied or starts, because macOS waits for its own writes
 The rest of the desktop usually goes on. Put the VM's disk on an SSD in the computer. A window can
 stand still for other reasons too.
 
+If the computer's drive doesn't answer at all, macOS restarts with a kernel panic after 43 seconds
+("nvme: ... Command timeout."). On a Linux or Windows host, the VM waits instead. After 25 seconds it stands
+still, with its clock and its sound, and its window's title and `reims-ctl list` say so. Once the
+drive answers, macOS goes on where it was. A connection to a server can be lost if the server gives
+up first. To turn the VM off while it waits, use `reims-ctl stop NAME --force`, which loses unsaved
+work. On Linux, a kernel of version 5.16 or later is needed.
+
 ## Your Wi-Fi and Bluetooth in a VM have limits
 
 With wireless on, a VM uses your computer's own Wi-Fi and Bluetooth ([Wi-Fi and Bluetooth in a
@@ -536,9 +543,9 @@ VM](wireless.md)):
   Bluetooth adapter when it ended, about 5 minutes after the last VM with wireless was off: your
   Bluetooth settings then show none. `reims-ctl bluetooth-sharing install` renews the service, which
   no longer does that, and brings the adapter back.
-- The VM shares your computer's Wi-Fi connection. When you join another network in the guest, your
-  computer moves to it too, and when you disconnect from it in the guest, your computer does too. A
-  network your computer joined stays when the guest leaves it.
+- The VM shares your computer's Wi-Fi connection. If your computer joined the network, switch
+  networks on your computer. The guest follows it. If the guest joined the network, switching or
+  disconnecting in the guest also switches or disconnects your computer.
 - macOS leaves your computer's network by itself at times: as you log in or wake the guest, when you
   save another network, on a slow VM as you turn Wi-Fi on, and 3 seconds after sound on Bluetooth
   headphones ends. Wi-Fi comes back by
@@ -550,8 +557,6 @@ VM](wireless.md)):
 - When you disconnect from Wi-Fi on your computer, the guest's Wi-Fi disconnects too, and the guest
   can't join any network. Join one on your computer again, or turn Wi-Fi off and on in the guest. A
   connection that was only lost comes back by itself.
-- When you switch your computer to another network, the guest follows. It can't join a different one
-  for about half a minute. If you try sooner, wait half a minute before you try again.
 - Your computer saves a network you join in the guest, and may join it by itself later.
 - Networks that ask for a user name and password aren't in the guest's list. Join one on your
   computer, and the guest uses it too.
@@ -614,11 +619,10 @@ VM](wireless.md)):
   at a time. In macOS 12.7.6, 13.7.8, 14.8.9 and 14.8.10, a VM received files from a macOS 26 VM,
   but couldn't send it any ([AirDrop](wireless.md#airdrop)). `reims-ctl show` says whether a VM has
   it. The guest has to be discoverable by Everyone, unless it has an Apple Account.
-- AirDrop in a VM is off for now while your computer uses its Wi-Fi card itself, for a connection or a
-  hotspot. On one computer, whose Intel card uses the driver `iwlmld`, the card stopped when AirDrop
-  was tried beside the computer's connection, and the computer was off its Wi-Fi for some seconds. To
-  use AirDrop, connect your computer by cable, disconnect it from Wi-Fi, turn off its hotspot, and
-  start the VM a minute later ([AirDrop](wireless.md#airdrop)). Wi-Fi in the VM isn't affected.
+- Sharing a card with the computer's own Wi-Fi connection is limited to the Intel AX200
+  (`iwlmvm`) on channel 6 or 149 at 20 MHz. AirDrop stays off beside other connections and hotspots.
+  Run `reims-ctl bluetooth-sharing install` to renew the services after updating.
+  See [AirDrop](wireless.md#airdrop) for the limits and the setup with Ethernet.
 - With a MediaTek Wi-Fi card, AirDrop and AirPlay in a VM are off for now, whether your computer
   uses the card or not. That's any card whose driver's name begins with `mt76` or `mt79`, such as
   `mt7921e`, USB adapters included. In our test such a card stopped as the computer joined a network
@@ -626,9 +630,9 @@ VM](wireless.md)):
   after the computer was restarted. We don't know yet why. `reims-ctl show` says so for your card. If
   you installed AirDrop's service before, update `reims-ctl`: VMs you start then no longer use the
   earlier service. A VM that runs meanwhile does, so shut it down first.
-- A file that the VM sends or receives by AirDrop breaks off when your computer joins a Wi-Fi network,
-  and AirDrop stays off in the VM while your computer is connected there. Within about three
-  minutes after you disconnect, the VM has AirDrop again, and you can send the file once more.
+- Changing networks can interrupt a transfer. If the new connection can share the card,
+  or the card becomes free again, allow up to three minutes for AirDrop to return and
+  send the file again.
 - If AirDrop's service is from a nightly before 26 December 2026, your computer could lose its Wi-Fi
   as the service was installed and as a VM started. Update `reims-ctl`: VMs you start then no longer
   use that service. A VM that runs meanwhile does, so shut it down, or renew the service with
@@ -1051,17 +1055,24 @@ and asks the guest's GPU driver what each copy holds, which the driver can't tel
 program shows on the screen isn't affected. To get those draws in the capture, encode the indirect
 commands again in the frames you capture.
 
-## Without wireless, Bluetooth's service restarts every 32 seconds on Intel Mac guests
+## macOS 12 and 13 in an Intel Mac VM start their Bluetooth service over and over
 
-An Intel Mac VM has no Bluetooth adapter unless you turn wireless on for it ([Wi-Fi and Bluetooth in
-a VM](wireless.md)), which works on Linux hosts for now. macOS's Bluetooth service, bluetoothd,
-starts anyway. It looks for a controller for about 30 seconds, gives up and quits, and macOS starts
-it again right away. That repeats every 32 seconds for as long as the guest runs, and each round
-starts a process and writes about 1,600 lines to the guest's log, about 50 a second (seen on macOS
-26.7.2). We don't know of a way to turn it off. The guest accepts `sudo launchctl disable
-system/com.apple.bluetoothd`, but once the guest restarts, macOS no longer lists the service as
-disabled and starts it again. Apple silicon guests don't have this problem: their bluetoothd starts
-once and stays running.
+In an Intel Mac VM without wireless, the Bluetooth service of macOS 12 and 13, bluetoothd, looks for
+the chip of the Mac it takes itself to run on. It gives up after about 30 seconds and quits, and
+macOS starts it again, for as long as the guest runs. macOS shows Bluetooth as off. We've seen this on
+macOS 12.7.4 and 13.7.8.
+
+macOS 14, 15 and 26 no longer do it, as we tell their service that it runs in a VM. The service of 12
+and 13 doesn't ask. On macOS 26 the restarts now and then ended in a kernel panic that names
+bluetoothd, and macOS restarted. We know of no such panic on macOS 12 or 13.
+
+## Newer macOS in an Intel Mac VM doesn't use a Bluetooth adapter given to it as a USB device
+
+macOS in an Intel Mac VM has Bluetooth where you turn wireless on for the VM ([Wi-Fi and Bluetooth in
+a VM](wireless.md)), which works on Linux hosts for now. Given a Bluetooth adapter as a USB device
+instead, macOS 13.7.8, 14.8.9, 15.7.9 and 26.7.2 don't use it. macOS 11.7.10 does. `reims-ctl usb
+NAME --remove` takes the adapter away. We've tried it with the adapter QEMU emulates, not with one
+from a shop, and not on macOS 12.
 
 ## The GPU has stopped
 
@@ -1198,7 +1209,9 @@ you update, and suspend it only then. New VMs have their disk on NVMe, which thi
 
 A suspended VM comes back only on the GPU and graphics driver it was suspended on, so start it again
 before you update the driver. On an Intel GPU, another build of the same driver version can count as
-an update too.
+an update too. The driver that decodes video is often a package of its own (VA-API's): if you remove
+it, or one takes its place that can't decode what an app has open, the VM doesn't come back until you
+put it back.
 
 While a VM is suspended, its files have to stay as they are. If another of your VMs uses the same
 disk, OpenCore image or firmware variables, reims-ctl won't start that VM, or take, restore or

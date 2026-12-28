@@ -107,6 +107,35 @@ kernel void chain_step(const device uint *in [[buffer(0)]], device uint *out [[b
     out[i] = in[(i * 17 + 1) % count] * 3 + i;
 }
 
+struct Pattern {
+    uint pitch;
+    uint kind;
+};
+
+static uint3 pattern_color(uint kind, uint2 at) {
+    if (kind == 0) {
+        return uint3(at.x * 3, at.y * 5, at.x ^ at.y) & 255;
+    }
+    return uint3(10, 20, 30);
+}
+
+static uint pattern_texel(uint kind, uint2 at) {
+    if (kind == 3) {
+        return (at.x * 0x9e3779b1u ^ at.y) * 0x85ebca77u;
+    }
+    uint3 c = pattern_color(kind, at);
+    return c.r | c.g << 8 | c.b << 16 | 0xff000000u;
+}
+
+// One store of a word that one of three branches works out: mixed bits of the place for kind 3, a
+// colour for the others. The returns inside the branches are what a compiler can lose the store
+// over, so they stay as they are.
+kernel void store_after_branches(device uint *texels [[buffer(0)]],
+                                 constant Pattern &of [[buffer(1)]],
+                                 uint2 at [[thread_position_in_grid]]) {
+    texels[at.y * of.pitch + at.x] = pattern_texel(of.kind, at);
+}
+
 // a * b + c by SIMD-group matrices, and the same with a scaled identity for b.
 kernel void simdgroup_matrices(const device float *fa [[buffer(0)]],
                                const device float *fb [[buffer(1)]],
@@ -160,6 +189,125 @@ vertex Whole whole_vertex(uint v [[vertex_id]]) {
 fragment uint2 texture_codes_drawn(Whole in [[stage_in]], texture2d<float> image [[texture(0)]],
                                    constant Codes &codes [[buffer(1)]]) {
     return codes_of(image.sample(nearest_texel, in.position.xy, level(0)), codes.scale);
+}
+
+// MARK: One memory as a buffer and as a texture
+
+// A picture of RGBA8 texels in a buffer (gpu_check's one_memory.rs).
+struct OneMemory {
+    // The texels from one row's first to the next's.
+    uint pitch;
+    // 0: colours that change slowly, as a photo's sky; 1: one colour; 2: the first, blurred.
+    uint picture;
+    // Its width in texels.
+    uint width;
+};
+
+static uint3 slow_colors(uint2 at) {
+    return uint3(at.x >> 6, at.y >> 6, (at.x + 2 * at.y) >> 7) & 255;
+}
+
+// The column `by` to the right of `x`, less 2, as far as the row goes.
+static uint blurred_column(uint x, uint by, uint width) {
+    return min(max(x + by, 2u) - 2, width - 1);
+}
+
+// The texel at `at`, red in the lowest byte.
+static uint one_memory_texel(constant OneMemory &of, uint2 at) {
+    uint3 color = uint3(0xcc, 0x66, 0x33);
+    if (of.picture == 0) {
+        color = slow_colors(at);
+    } else if (of.picture == 2) {
+        color = 0;
+        for (uint by = 0; by < 5; by++) {
+            color += slow_colors(uint2(blurred_column(at.x, by, of.width), at.y));
+        }
+        // The nearest code; a fifth is never half way between two.
+        color = (color + 2) / 5;
+    }
+    return color.r | color.g << 8 | color.b << 16 | 0xff000000u;
+}
+
+kernel void one_memory_write_buffer(device uint *bytes [[buffer(0)]],
+                                    constant OneMemory &of [[buffer(1)]],
+                                    uint2 at [[thread_position_in_grid]]) {
+    bytes[at.y * of.pitch + at.x] = one_memory_texel(of, at);
+}
+
+kernel void one_memory_write_texture(texture2d<float, access::write> image [[texture(0)]],
+                                     constant OneMemory &of [[buffer(1)]],
+                                     uint2 at [[thread_position_in_grid]]) {
+    image.write(unpack_unorm4x8_to_float(one_memory_texel(of, at)), at);
+}
+
+// Noise, which no driver compresses and nothing reads.
+kernel void one_memory_write_elsewhere(device uint *bytes [[buffer(0)]],
+                                       constant OneMemory &of [[buffer(1)]],
+                                       uint2 at [[thread_position_in_grid]]) {
+    uint word = at.y * of.pitch + at.x;
+    uint noise = (word ^ word >> 15) * 0x2c1b3c6du;
+    bytes[word] = noise ^ noise >> 12;
+}
+
+// Each texel the mean of the five around it in its row.
+kernel void one_memory_blur(texture2d<float> from [[texture(0)]],
+                            texture2d<float, access::write> to [[texture(1)]],
+                            constant OneMemory &of [[buffer(1)]],
+                            uint2 at [[thread_position_in_grid]]) {
+    float4 sum = 0;
+    for (uint by = 0; by < 5; by++) {
+        sum += rint(from.read(uint2(blurred_column(at.x, by, of.width), at.y)) * 255.0f);
+    }
+    to.write(rint(sum / 5.0f) / 255.0f, at);
+}
+
+// A wrong texel: its place in the buffer in texels, what it must be, and what was read.
+struct WrongTexel {
+    uint place;
+    uint expected;
+    uint got;
+};
+
+// The wrong texels of a picture.
+struct OneMemoryWrong {
+    atomic_uint count;
+    // The first one's place in the buffer, in texels, and the last one's.
+    atomic_uint first;
+    atomic_uint last;
+    // How many lie in each 64 bytes of 256.
+    atomic_uint pieces[4];
+    // Eight of them, in no order.
+    WrongTexel some[8];
+};
+
+static void one_memory_look(uint got, constant OneMemory &of, device OneMemoryWrong &wrong,
+                            uint2 at) {
+    uint expected = one_memory_texel(of, at);
+    if (got == expected) {
+        return;
+    }
+    uint place = at.y * of.pitch + at.x;
+    uint ticket = atomic_fetch_add_explicit(&wrong.count, 1, memory_order_relaxed);
+    atomic_fetch_min_explicit(&wrong.first, place, memory_order_relaxed);
+    atomic_fetch_max_explicit(&wrong.last, place, memory_order_relaxed);
+    atomic_fetch_add_explicit(&wrong.pieces[(place >> 4) & 3], 1, memory_order_relaxed);
+    if (ticket < 8) {
+        wrong.some[ticket] = {place, expected, got};
+    }
+}
+
+kernel void one_memory_read_buffer(const device uint *bytes [[buffer(0)]],
+                                   constant OneMemory &of [[buffer(1)]],
+                                   device OneMemoryWrong &wrong [[buffer(2)]],
+                                   uint2 at [[thread_position_in_grid]]) {
+    one_memory_look(bytes[at.y * of.pitch + at.x], of, wrong, at);
+}
+
+kernel void one_memory_read_texture(texture2d<float> image [[texture(0)]],
+                                    constant OneMemory &of [[buffer(1)]],
+                                    device OneMemoryWrong &wrong [[buffer(2)]],
+                                    uint2 at [[thread_position_in_grid]]) {
+    one_memory_look(pack_float_to_unorm4x8(image.read(at)), of, wrong, at);
 }
 
 // MARK: Draws

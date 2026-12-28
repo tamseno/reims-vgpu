@@ -1077,8 +1077,15 @@ runtime's own device. The switches above apply, and `resolution=` too.
   system, once a present (an RTX 3090 on PCIe 3.0 x4 spends 16.4 ms of its
   link on a 3648 × 2039 present; reims-vgpu-vulkan's `swapchain`). `manual`
 - On a Windows host whose GPU driver copies a Vulkan window's frames into
-  the window (Intel's does), the frames go through Direct3D 11 instead: the
-  desktop then shows them with no draw of its own, a refresh sooner. The
+  the window (Intel's does), the frames go through Direct3D 11 instead on a
+  screen of 60 Hz or less: the desktop then shows them with no draw of its
+  own, a refresh sooner (measured on one Intel GPU at 60 Hz). On a faster
+  screen, and on one whose rate Windows does not tell, the window stays with
+  Vulkan's swapchain on every GPU, as nothing is measured there and people
+  with a fast screen said that the pointer and a still desktop were less
+  smooth through Direct3D; why is inferred, not proven. A window that goes to
+  a screen of the other kind, or whose screen changes its rate, changes its
+  way with it, once. The
   driver is asked once a process, as the first window opens, by two windows
   of 64 pixels left of every screen, which take no focus and no place in
   the taskbar; the window shows through Vulkan until the answer, and where
@@ -1088,8 +1095,12 @@ runtime's own device. The switches above apply, and `resolution=` too.
   each time the window is shown again, gets the keyboard or changes its
   size: in a Remote Desktop session too, where the answer may never be
   readable, and the window then stays with Vulkan. The log says which way
-  the frames go.
+  the frames go, with the screen's rate where that decides.
   `manual`,
+  `test: reims-vgpu-vulkan::rt_platform::screen_rate::a_window_goes_through_direct3d_on_a_screen_of_60_hz_or_less_alone`,
+  `test: reims-vgpu-vulkan::rt_platform::screen_rate::a_window_follows_its_screen_with_no_ask_at_a_draw`,
+  `test: reims-vgpu-vulkan::rt_platform::direct_window::a_window_s_frames_end_as_its_screen_s_way_changes_on_vulkan`,
+  `test: native::sdl_thread::ui::a_window_keeps_its_screen_and_layout_while_the_host_has_none`,
   `test: reims-vgpu-vulkan::rt_platform::direct_window::asks::a_driver_that_could_not_be_read_is_asked_again_as_the_screen_wakes_on_vulkan`,
   `test: reims-vgpu-vulkan::rt_platform::direct_window::a_window_s_frames_go_through_direct3d_on_vulkan`,
   `test: reims-vgpu-vulkan::rt_platform::direct_window::a_failed_present_sends_the_windows_back_to_the_swapchain_on_vulkan`,
@@ -1103,9 +1114,11 @@ runtime's own device. The switches above apply, and `resolution=` too.
   changed, it is drawn that often whether or not the guest changed it.
   `test: reims-vgpu-graphics::device::tests::redraws::a_host_that_cannot_tell_has_the_scanout_redrawn_60_times_a_second`
 - It never tears and never makes the guest wait: MAILBOX with at least four
-  images where the compositor offers it, else FIFO; the render thread alone
-  waits for an image, and a window the compositor stops showing slows only
-  its own drawing. With FIFO, where the GPU's driver tells when a present
+  images where the compositor offers it, else FIFO_LATEST_READY with as many
+  where the GPU's driver and the compositor both have it (not on Windows for
+  now), else FIFO; the
+  render thread alone waits for an image, and a window the compositor stops
+  showing slows only its own drawing. With FIFO, where the GPU's driver tells when a present
   shows, two frames at most wait behind the one on the screen, and one once
   the screen has shown 16 s of frames in step; a frame shown late has two
   wait again. While the screen shows none of them, no more are presented,
@@ -1117,6 +1130,9 @@ runtime's own device. The switches above apply, and `resolution=` too.
   turn, so that the window shows every frame the guest makes there.
   `manual`,
   `test: reims-vgpu-vulkan::rt_platform::direct_window::a_frame_drawn_ahead_of_its_turn_has_the_other_texture_on_vulkan`,
+  `test: reims-vgpu-vulkan::swapchain::mailbox_is_taken_where_offered_then_fifo_latest_ready_then_fifo`,
+  `test: reims-vgpu-vulkan::rt_platform::swapchain::a_window_presents_with_fifo_latest_ready_on_vulkan`,
+  `test: reims-vgpu-vulkan::rt_platform::device::no_device_on_windows_is_opened_with_fifo_latest_ready`,
   `test: reims-vgpu-vulkan::swapchain::a_window_s_draws_take_turns_with_fifo_and_not_on_macos`,
   `test: reims-vgpu-vulkan::swapchain::a_fifo_window_draws_its_next_frame_as_the_last_one_shows`,
   `test: reims-vgpu-vulkan::swapchain::a_fifo_window_keeps_two_frames_waiting_where_one_shows_late`,
@@ -1620,8 +1636,11 @@ runtime's own device. The switches above apply, and `resolution=` too.
   pixel to a screen pixel has its cursor at its own pixels, not half as
   large again); its pixels its own at a whole scale up, and averaged by area
   at any other, so no row or column of it is dropped or drawn wider than the
-  next; hidden when the guest hides its own; the host's arrow over the bars
-  and the title bar. Where the guest's
+  next; without its clear margins on Windows, X11 and a Wayland screen at 100%,
+  so macOS' arrow for a 2x screen, an image of 56 x 80 pixels, is at most 64 a
+  side, as much as some displays show themselves with no wait for the
+  compositor; an enlarged pointer keeps its size; hidden when the guest hides
+  its own; the host's arrow over the bars and the title bar. Where the guest's
   cursor position changes with no pointer move of the window's in the second
   before, the window draws the cursor into the image where the guest puts it,
   and hides the host's over the image, as on macOS, its changes alone at most
@@ -1631,6 +1650,7 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: sdl::cursor::a_glyph_at_a_whole_scale_keeps_its_pixels`,
   `test: sdl::cursor::a_glyph_between_whole_scales_is_averaged_by_area`,
   `test: sdl::cursor::a_short_or_empty_glyph`,
+  `test: sdl::cursor::a_cursor_s_clear_margins_go`,
   `test: handle::a_cursor_the_guest_moves_on_its_own_is_the_window_s_to_draw`,
   `test: reims-vgpu::graphics::tests::the_window_draws_the_cursor_the_guest_moves_on_its_own`,
   `test: reims-vgpu::graphics::sink::on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`,
@@ -1790,6 +1810,12 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: native::sdl_thread::question::a_full_disk_s_question_offers_resume_and_turn_off`,
   `manual` (a boot with the VM's disk on a small file system, filled from the host: the title and the
   dialog, then room, Resume, and the title back)
+- A VM that stands still because this computer's disk has not answered it for 25 s: the title gains
+  " - this computer's disk does not answer, the VM waits", on every host OS, and loses it as the VM
+  runs again, which it does by itself. No dialog comes, and Turn Off in a close's cuts the VM's power
+  meanwhile: QEMU gives the disk 10 s more, and ends without it.
+  `test: close::a_vm_that_waits_for_the_disk_is_told_in_the_title`,
+  `test: reims-vgpu::graphics::tests::what_stands_the_vm_still_is_in_the_title`
 - A VM the hypervisor gave up on (QEMU's `internal-error`): nothing resumes it, and the window keeps
   its last frame. The title gains " - the VM has stopped", and the dialog a close asks in comes by
   itself, "The VM has stopped": that this computer's hypervisor could not go on with it, and to turn

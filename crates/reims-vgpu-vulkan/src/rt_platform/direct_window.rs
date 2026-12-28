@@ -20,7 +20,10 @@
 //!
 //! **Which windows take it** is the driver's answer, never its name ([`route`], [`asks`]): the
 //! driver imports the window's texture, and presents a Vulkan swapchain by a copy. A driver that
-//! flips keeps Vulkan's swapchain, which this route's copy and wait would only make slower.
+//! flips keeps Vulkan's swapchain, which this route's copy and wait would only make slower. Of a
+//! driver that copies, the windows on a screen of 60 Hz or less take it, as the figures above are
+//! of 60 Hz alone; one on a faster screen stays with Vulkan's swapchain, and one that goes to
+//! another screen goes to that one's way (`super::screen_rate`, which says why).
 //!
 //! **Over the window, not in it.** The swapchain is shown by a DirectComposition target over the
 //! window (`IDCompositionDevice::CreateTargetForHwnd`), not made of the window: a window that a
@@ -217,6 +220,16 @@ fn parse_display_path(raw: Option<&str>, legacy_copy: bool) -> DisplayPath {
 }
 
 impl DisplayPath {
+    /// Whether the user explicitly requested a Direct3D / DirectComposition presentation path via
+    /// `REIMS_VGPU_DISPLAY_PATH` (or legacy `REIMS_VGPU_DESKTOP_COPY=1`), bypassing the automatic
+    /// 60 Hz screen-rate cap in `super::screen_rate`.
+    pub(crate) fn is_explicit_direct(self) -> bool {
+        matches!(
+            self,
+            DisplayPath::Dcomp | DisplayPath::DcompFlip | DisplayPath::Copy
+        )
+    }
+
     fn direct_mode(self) -> DirectMode {
         match self {
             DisplayPath::Dcomp => DirectMode::DcompComposed,
@@ -260,7 +273,8 @@ pub enum Route {
     Asking = 1,
     /// Vulkan's swapchain (`super::swapchain`).
     Vulkan = 2,
-    /// Direct3D's ([`DirectWindow`]).
+    /// Direct3D's ([`DirectWindow`]), for the windows on a screen of 60 Hz or less
+    /// (`super::screen_rate`).
     Direct = 3,
     /// The driver was asked, and what it did could not be read ([`asks`], "Asked again"): Vulkan's
     /// swapchain meanwhile.
@@ -307,8 +321,9 @@ pub fn fail_next_present() {
     FAIL_NEXT.store(true, Ordering::Release);
 }
 
-/// The process's windows show through Direct3D from now on, whatever the driver answered, for a
-/// test of a window whose way changes while it is open.
+/// The process's windows show through Direct3D from now on, whatever the driver answered, where
+/// their screens refresh at 60 Hz or less (`super::screen_rate`), for a test of a window whose way
+/// changes while it is open.
 #[cfg(any(test, feature = "testkit"))]
 pub fn go_direct() {
     set_route(Route::Direct);
@@ -1102,6 +1117,43 @@ mod tests {
             window,
             frames.expect("a window's frames through Direct3D"),
         )
+    }
+
+    /// A window's frames through Direct3D end once its screen is a fast one, and those through
+    /// Vulkan's swapchain once its screen is not, each as long as the driver's answer stands: where
+    /// Direct3D failed, its frames end by themselves, and nothing takes them up again.
+    #[test]
+    fn a_window_s_frames_end_as_its_screen_s_way_changes_on_vulkan() {
+        use ash::khr;
+
+        use crate::rt_platform::swapchain::RtSwapchain;
+        use crate::rt_platform::window_frames::WindowFrames;
+
+        let (platform, _under, window) = over_hidden();
+        let device = window.device.clone_ref();
+        let direct = WindowFrames::Direct(Box::new(window));
+        set_route(Route::Direct);
+        assert!(!direct.outdated(true));
+        assert!(direct.outdated(false), "on a fast screen");
+        set_route(Route::Vulkan);
+        assert!(!direct.outdated(false), "Direct3D failed");
+        drop(direct);
+        let under = HiddenWindow::new((64, 48));
+        // SAFETY: a surface of a live window, made on the instance given, for this value alone.
+        let vulkan = unsafe {
+            RtSwapchain::over(&device, |_, _| {
+                let (entry, instance) = device.instance().raw();
+                let made = khr::win32_surface::Instance::new(entry, instance);
+                (made.create_win32_surface(&under.surface_info(), None)).ok()
+            })
+        };
+        let vulkan = vulkan.expect("a swapchain over the hidden window");
+        let vulkan = WindowFrames::Swapchain(Box::new(vulkan));
+        assert!(!vulkan.outdated(false));
+        assert!(vulkan.outdated(true), "on a screen of 60 Hz");
+        drop(vulkan);
+        drop(device);
+        drop(platform);
     }
 
     /// A window's frames through Direct3D on the GPU the test holds: each is drawn by rt into the

@@ -542,9 +542,10 @@ pub fn sound_answers(backend: &str, host: &crate::os::SoundHost) -> bool {
 
 /// Whether a server answers on the Unix socket at `path`: a connect to it succeeds, and is closed
 /// at once. A socket that systemd holds for a server it starts on demand takes it, and starts the
-/// server.
+/// server. A server that stands still, with as many clients waiting as its socket has room for,
+/// does not answer: on Linux a connect would wait for it without end.
 fn connects(path: &Path) -> bool {
-    crate::os::UnixStream::connect(path).is_ok()
+    crate::os::connect_within(path, std::time::Duration::from_secs(2)).is_ok()
 }
 
 /// Whether `dir`, ALSA's device nodes, holds a playback device, a `pcmC<card>D<device>p` node,
@@ -1402,7 +1403,7 @@ pub(crate) mod tests {
     fn one_run_answers_every_smbios_question() {
         let env = crate::testenv::Env::new("smbios-once");
         let runs = env.root.join("runs");
-        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", runs.display());
+        let script = format!("#!/bin/sh\necho \"$*\" >> {}\n", crate::testenv::sh(&runs));
         let qemu = crate::testenv::program(&env.root.join("qemu"), &script);
         assert!(smbios_takes_memory_type(&qemu));
         assert!(smbios_takes_error_correction(&qemu));
@@ -1879,8 +1880,8 @@ pub(crate) mod tests {
             std::fs::create_dir_all(d.join("bin")).unwrap();
             for program in ["reims-ctl", "reims-ctl-gui"] {
                 let old = format!(
-                    "#!/bin/sh\necho \"old {program} $1\" >>'{0}/log'\n",
-                    d.display()
+                    "#!/bin/sh\necho \"old {program} $1\" >>{0}/log\n",
+                    crate::testenv::sh(d)
                 );
                 crate::testenv::program(&d.join("bin").join(program), &old);
             }
@@ -1888,23 +1889,23 @@ pub(crate) mod tests {
                 r#"#!/bin/sh
 for last; do :; done
 did="$1 $(basename "${{last%/Cargo.toml}}")"
-echo "$did" >>'{0}/log'
+echo "$did" >>{0}/log
 [ "$did" != '{stops}' ] || exit 101
 [ "$1" = install ] || exit 0
 program=$(basename "$last")
-printf '#!/bin/sh\necho "new %s $1 $5" >>"%s"\n' "$program" '{0}/log' >'{0}/bin/'"$program"
-chmod +x '{0}/bin/'"$program"
+printf '#!/bin/sh\necho "new %s $1 $5" >>"%s"\n' "$program" {0}/log >{0}/bin/"$program"
+chmod +x {0}/bin/"$program"
 "#,
-                d.display()
+                crate::testenv::sh(d)
             );
             std::fs::create_dir_all(d.join("path")).unwrap();
             crate::testenv::program(&d.join("path/cargo"), &cargo);
             let body = format!(
-                "set -euo pipefail\nPATH='{0}/path':$PATH CARGO_INSTALL_ROOT='{0}' ROOT='{0}'\n\
-                 CACHE='{0}' BUILDS='{0}' DATA='{0}' QEMU_DIR='{0}/qemu/new' COMMIT=c\n\
+                "set -euo pipefail\nPATH={0}/path:$PATH CARGO_INSTALL_ROOT={0} ROOT={0}\n\
+                 CACHE={0} BUILDS={0} DATA={0} QEMU_DIR={0}/qemu/new COMMIT=c\n\
                  WINDOWS=0 EXE=\nsay() {{ :; }}\nshown() {{ echo \"$1\"; }}\ndie() {{ exit 1; }}\n\
                  letters_fit() {{ :; }}\n{functions}{installs}",
-                d.display()
+                crate::testenv::sh(d)
             );
             let out = bash().args(["-c", &body]).output().unwrap();
             let log = std::fs::read_to_string(d.join("log")).unwrap();
@@ -2252,7 +2253,7 @@ chmod +x '{0}/bin/'"$program"
         let text =
             std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
         let function = script_function(&text, "qemu_moved");
-        let d = std::env::temp_dir().join(format!("reims-ctl-moved-{}", std::process::id()));
+        let d = crate::testenv::git_dir().join(format!("reims-ctl-moved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let (qemu, repo) = (d.join("qemu"), d.join("repo"));
         for r in [&qemu, &repo] {
@@ -2503,7 +2504,7 @@ chmod +x '{0}/bin/'"$program"
             std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
         assert!(text.contains("vendor/qemu/configure\" ]] || qemu_half_fetched; then"));
         let functions = ["qemu_half_fetched", "fetch_qemu"].map(|n| script_function(&text, n));
-        let d = std::env::temp_dir().join(format!("reims-ctl-half-{}", std::process::id()));
+        let d = crate::testenv::git_dir().join(format!("reims-ctl-half-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let (qemu, repo) = (d.join("qemu"), d.join("repo"));
         for r in [&qemu, &repo] {
@@ -2715,7 +2716,7 @@ chmod +x '{0}/bin/'"$program"
             .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
         let text =
             std::fs::read_to_string(Path::new(&dir).join("../../scripts/install.ps1")).unwrap();
-        let d = std::env::temp_dir().join(format!("reims-ctl-ps1-{}", std::process::id()));
+        let d = crate::testenv::git_dir().join(format!("reims-ctl-ps1-{}", std::process::id()));
         let (origin, clone, named, other) = scratch_clone(&d);
         let driver = d.join("run.ps1");
         std::fs::write(
@@ -2924,7 +2925,7 @@ chmod +x '{0}/bin/'"$program"
         ignore = "runs install.ps1, which reads Windows' registry"
     )]
     fn the_installers_dry_run_updates_only_a_clone_it_does_not_run_from() {
-        let d = std::env::temp_dir().join(format!("reims-ctl-ps1-dry-{}", std::process::id()));
+        let d = crate::testenv::git_dir().join(format!("reims-ctl-ps1-dry-{}", std::process::id()));
         let (origin, clone, _, _) = scratch_clone(&d);
         let first = scratch_git(&clone, &["rev-parse", "HEAD"]);
         let second = scratch_commit(&origin, "file", "two");
@@ -2936,6 +2937,8 @@ chmod +x '{0}/bin/'"$program"
             let out = cmd
                 .env("REIMS_INSTALL_SKIP_HOST_CHECKS", "1")
                 .env("PROCESSOR_ARCHITECTURE", "AMD64")
+                // Not in a home with an apostrophe, where the script builds nothing, and says so.
+                .env("XDG_CACHE_HOME", d.join("cache"))
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -2946,11 +2949,14 @@ chmod +x '{0}/bin/'"$program"
             );
             text
         };
+        // As PowerShell has an apostrophe in a word in single quotes.
+        let word = |p: &Path| p.to_string_lossy().replace('\'', "''");
         let command = format!(
-            "& ([scriptblock]::Create([IO.File]::ReadAllText('{}'))) -DryRun -Checkout '{c}' \
+            "& ([scriptblock]::Create([IO.File]::ReadAllText('{}'))) -DryRun -Checkout '{}' \
              -Msys2 '{}'",
-            ps1.display(),
-            msys2.display()
+            word(&ps1),
+            word(&clone),
+            word(&msys2)
         );
         let mut one_line = powershell();
         one_line.arg("-Command").arg(command);
@@ -3003,7 +3009,7 @@ chmod +x '{0}/bin/'"$program"
             .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
         let text =
             std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
-        let functions: String = ["shown", "check_note"]
+        let functions: String = ["shown", "typed", "check_note"]
             .iter()
             .map(|f| script_function(&text, f))
             .collect();
@@ -3081,13 +3087,16 @@ chmod +x '{0}/bin/'"$program"
         {
             let root = std::env::temp_dir().join(format!("reims-ctl-path-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
+            let root = root.join("Łuk's");
             std::fs::create_dir_all(root.join("bin")).unwrap();
             let ctl = crate::testenv::program(&root.join("bin/reims-ctl"), "#!/bin/sh\n");
             let (root_s, ctl_s) = (root.to_str().unwrap(), ctl.to_str().unwrap());
             let first = format!("{root_s}/bin:{start}");
             let said = note(false, &[("CARGO_INSTALL_ROOT", root_s)], ctl_s, &first);
-            let _ = std::fs::remove_dir_all(&root);
-            assert_eq!(said, (checked(ctl_s), String::new()));
+            let _ = std::fs::remove_dir_all(root.parent().unwrap());
+            // Quoted, as its letters are not all a shell's.
+            let typed = format!("'{}'", ctl_s.replace('\'', r"'\''"));
+            assert_eq!(said, (checked(&typed), String::new()));
         }
 
         let window = "Check this host, in a new PowerShell or Windows Terminal window:\n";
@@ -3419,6 +3428,33 @@ echo installed
     fn left_behind(path: &Path) {
         drop(std::os::unix::net::UnixDatagram::bind(path).unwrap());
         assert!(path.exists());
+    }
+
+    /// A sound server that stands still, its socket's room for clients taken, is passed over: the
+    /// start of a VM goes on with the next. On Linux a connect to it waits for room.
+    #[cfg(unix)]
+    #[test]
+    fn a_sound_server_that_stands_still_holds_no_start() {
+        use std::os::fd::AsRawFd;
+        let dir = crate::testenv::SocketDir::new("snd-still");
+        let host = sound_host(&dir.0);
+        let sock = host.runtime_dir.clone().unwrap().join("pipewire-0");
+        let server = crate::os::UnixListener::bind(&sock).unwrap();
+        // SAFETY: the socket is open.
+        assert_eq!(unsafe { libc::listen(server.as_raw_fd(), 1) }, 0);
+        // Each that is taken takes room until the server accepts it, which it never does.
+        let wait = std::time::Duration::from_millis(200);
+        let mut taken = Vec::new();
+        while let Ok(client) = crate::os::connect_within(&sock, wait) {
+            taken.push(client);
+            assert!(taken.len() < 1000, "room without end");
+        }
+        std::fs::write(host.alsa_dir.join("pcmC0D3p"), "").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let all = names(&["none", "alsa", "pipewire"]);
+        std::thread::spawn(move || tx.send(default_audio_backend(&all, &host)));
+        let picked = rx.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(picked.expect("it still waits after 30 s"), "alsa");
     }
 
     /// The default backend is the first this QEMU has whose server or device answers: PipeWire's

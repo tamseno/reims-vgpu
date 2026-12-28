@@ -102,6 +102,8 @@ reims-ctl list                  # the VMs and whether they run
 reims-ctl suspend mac           # save it to disk with its open apps and end it; start brings it back
 reims-ctl resume mac            # free space first: a VM pauses when this host's disk fills up
 reims-ctl set mac --memory 12G --resolution 1920x1080   # applies at the next start
+reims-ctl resize mac 256G       # make its disk larger, below
+reims-ctl rename mac work       # give it another name; it has to be shut down
 reims-ctl update-opencore mac --sip off   # turn off System Integrity Protection, below
 reims-ctl command mac           # a script that starts it as start does, with the QEMU command it runs; on Windows add -o mac.cmd
 reims-ctl screenshot mac        # save what its screen shows as a PNG
@@ -111,6 +113,13 @@ reims-ctl update                # see install.md, "Update"
 ```
 
 `reims-ctl help` lists every command; every option takes `--name value` or `--name=value`.
+
+Where your computer doesn't have a VM's disk in its memory, as after a restart of the computer, a
+start reads it from the drive ahead of macOS. For that, reims-ctl keeps a small file, `disk.starts`,
+in the VM's directory, which names what macOS read in the first minute of its last start. So the
+first start of a VM only makes the file, as does the first start of a VM you already had, and later
+starts gain from it. A macOS 26 VM on a laptop with an NVMe drive came to its login window in
+10.5 s in place of 12.1.
 
 `csrutil disable` in Recovery lasts only until an x86-64 VM's next start.
 `reims-ctl update-opencore mac --sip off` turns System Integrity Protection off for good, and
@@ -168,6 +177,39 @@ mac --discard-suspended` boots the VM fresh, and what was unsaved in its open ap
 update of reims-vgpu alone doesn't matter: the VM keeps the version it was suspended with until its
 next boot. On Reims OS, `reims-ctl update` updates the graphics driver too, so it names the suspended
 VMs and asks before it goes on.
+
+### Make a VM's disk larger
+
+`reims-ctl resize` makes the disk of an x86-64 VM larger while the VM is shut down. A disk can't be
+made smaller again, except by going back to a snapshot from before, which has the old size.
+
+```sh
+reims-ctl resize mac 256G
+```
+
+macOS goes on using the old size until you tell it about the new one. Start the VM, open Terminal in
+macOS and run these three commands in one window, one at a time:
+
+```sh
+D=$(diskutil info / | awk '/Physical Store/ {print $NF}'); echo $D
+diskutil repairDisk ${D%s*}
+diskutil apfs resizeContainer $D 0
+```
+
+1. The first finds the partition macOS is on and prints it, such as `disk0s2`. The number can change
+   each time the VM starts.
+2. The second fits the disk's partition map to the new size. It warns that it might erase a small
+   partition, such as `disk0s1`, which the VM doesn't start from. Type `y` and press Return. In our
+   test nothing on that partition changed.
+3. The third gives macOS all the space. It checks the disk first, and ends with "Finished APFS
+   operation".
+
+`diskutil list` then shows the partition at its new size, and you don't need to restart macOS. Without
+the second command, the third says it finished but changes nothing. The disk's file on your computer
+grows only as macOS writes to it.
+
+We tried this with macOS 26.7.2, from 128 to 200 GB. The files on the disk were unchanged, and
+`diskutil verifyVolume` found nothing wrong.
 
 ## The window takes your keyboard shortcuts
 

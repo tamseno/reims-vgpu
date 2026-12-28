@@ -107,6 +107,10 @@ enum {
 	// ring after them and rings its doorbell as the bundle's own publish would; the second output
 	// says whether it did (0 where any message was not posted, or the queue is not one whose ring
 	// header the kext keeps: the bundle then publishes the buffer itself, or fails it).
+	// With a fourth and two more for each of at most kRgfxPublishWrites surfaces: the buffer's
+	// seqno, then each surface it writes, its shared block's region offset and its IOSurfaceID,
+	// named as kRgfxAccelMethodSurfaceWrites names them once the kext has published the buffer;
+	// none is named where it did not.
 	kRgfxAccelMethodSubmitBatch = 5,
 	// The answers to the client's deferred creates and awaits (Submit's kRgfxSubmitDeferred) the
 	// device has given (kRgfxKextFeatureDeferredAnswers): in the seqno of one to wait for first
@@ -178,7 +182,9 @@ enum {
 	// kIOReturnNotFound where the client holds no block at that offset.
 	kRgfxAccelMethodPoolGive = 17,
 	// A Private block for the client's context (kRgfxKextFeaturePrivateBlocks; the device's
-	// RGFX_FEATURE_PRIVATE_BLOCKS, design.md, "Private blocks"): in the bytes asked for; out the
+	// RGFX_FEATURE_PRIVATE_BLOCKS, design.md, "Private blocks"): in the bytes asked for, and, where
+	// the kext's word holds kRgfxKextFeaturePrivateHolds, what the process will place in the block
+	// (RGFX_PRIVATE_HOLDS_*, which the kext passes to the device as it is; anything without); out the
 	// block's GPU address and its length, at least the bytes asked for rounded up to
 	// RGFX_PRIVATE_BLOCK_ALIGN. A block is a range of GPU addresses with no memory the process
 	// maps: the process places its Private buffers, its heaps that are not Shared and its Managed
@@ -582,9 +588,17 @@ enum {
 	// RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES in DRIVER_FEATURES_EXT (rgfxPiecesKextWord,
 	// RgfxSurfaceHold.hpp); the x86-64 and arm64e kexts.
 	kRgfxKextFeatureCommandBufferPieces = 1 << 30,
+	// A render encoder's RGFX_OP_RENDER_MEMORY_BARRIER_WITH_RESOURCES, which the bundle writes for a
+	// barrier over resources; set only where the device offers
+	// RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES in FEATURES_EXT (rgfxBarrierKextWord,
+	// RgfxSubmitGate.hpp); the x86-64 and arm64e kexts.
+	kRgfxKextFeatureBarrierResources = 1ull << 31,
 	// PoolTake's (16) second input, kRgfxPoolTakeWriteCombined: the block mapped write-combined;
 	// the x86-64 kext (RgfxRegionMapping.hpp).
 	kRgfxKextFeaturePoolWriteCombined = 1ull << 32,
+	// PrivateTake's (18) second input, what the block is to hold (RGFX_PRIVATE_HOLDS_*); the x86-64
+	// and arm64e kexts.
+	kRgfxKextFeaturePrivateHolds = 1ull << 33,
 };
 
 // PoolTake's flags.
@@ -606,6 +620,10 @@ enum {
 	kRgfxSurfaceCpuGenOffset = 16,
 	kRgfxSurfaceWritersOffset = 32,
 };
+
+// The most surfaces a queue's publish names (SubmitBatch's): the scalars one call has room for,
+// 16, less the publish's three and the buffer's seqno, two a surface.
+enum { kRgfxPublishWrites = 6 };
 
 // Whether the kext's context methods take a call of `selector` with `ins` scalars in and `outs`
 // out: the counts this bundle calls it with, and those of the released bundles a process may still
@@ -639,7 +657,9 @@ static inline int rgfxAccelCallTakes(unsigned selector, unsigned ins, unsigned o
 	case kRgfxAccelMethodSubmit:
 		return ins <= 1 ? outs == 1 : ins == 1 + kRgfxSubmitKeyWords && outs == 2;
 	case kRgfxAccelMethodSubmitBatch:
-		return ins == 0 ? outs == 1 : ins == 3 && outs == 2;
+		return ins == 0 ? outs == 1
+		                : outs == 2 && (ins == 3 || (ins >= 6 && ins <= 4 + 2 * kRgfxPublishWrites &&
+		                                             ins % 2 == 0));
 	case kRgfxAccelMethodTakeAnswers:
 		return ins == 1 && outs == 1;
 	case kRgfxAccelMethodWaitCompletions:
@@ -651,8 +671,9 @@ static inline int rgfxAccelCallTakes(unsigned selector, unsigned ins, unsigned o
 	case kRgfxAccelMethodPagesChunked:
 		return ins == 1 && outs == 3;
 	case kRgfxAccelMethodSurfaceSeeds:
-	case kRgfxAccelMethodPrivateTake:
 		return ins == 1 && outs == 2;
+	case kRgfxAccelMethodPrivateTake:
+		return (ins == 1 || ins == 2) && outs == 2;
 	case kRgfxAccelMethodPoolTake:
 		return (ins == 1 || ins == 2) && (outs == 3 || outs == 4);
 	case kRgfxAccelMethodSharedTextureExport:

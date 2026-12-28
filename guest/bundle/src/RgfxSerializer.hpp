@@ -432,7 +432,9 @@ public:
 	/// Whether the process's buffers over its pages blocks lie at the host's address, asked where
 	/// it is read (createBufferOverPagesLater, pagesBufferAddress): the host took
 	/// RGFX_FEATURE_IMPORT_ADDRESSES_LATER beside IMPORT_ADDRESSES, so it answers a block before
-	/// the block's view has an address. Set once, before the first buffer; off by default.
+	/// the block's view has an address. The host offers it only where its import of memory writes
+	/// none of it, so where it is off, a create over the region waits for the import
+	/// (regionImported). Set once, before the first buffer; off by default.
 	void setPagesLater(bool later) { m_pagesLater = later; }
 	bool pagesLater() const { return m_pagesLater; }
 	/// Names shared event `event` for other processes: its port, 0 where none was given.
@@ -479,7 +481,8 @@ public:
 	RgfxCreated createHeap(uint64_t size_bytes, uint32_t options, int32_t heap_type,
 	                       uint64_t align = kDefaultAddressAlign);
 
-	/// A Shared heap over the region block at `region_offset`.
+	/// A Shared heap over the region block at `region_offset`, whose memory the process may write
+	/// once this returns (regionImported).
 	RgfxCreated createHeapOverHostMemory(uint64_t size_bytes, uint32_t options, int32_t heap_type,
 	                                     uint64_t region_offset,
 	                                     uint64_t align = kDefaultAddressAlign);
@@ -521,10 +524,17 @@ public:
 	RgfxCreated createBuffer(uint64_t length, uint32_t options,
 	                         uint64_t align = kDefaultAddressAlign);
 
-	/// A Shared buffer over the region block at `region_offset`.
+	/// A Shared buffer over the region block at `region_offset`, whose memory the process may write
+	/// once this returns (regionImported).
 	RgfxCreated createBufferOverHostMemory(uint64_t length, uint32_t options,
 	                                       uint64_t region_offset,
 	                                       uint64_t align = kDefaultAddressAlign);
+
+	/// As createBufferOverHostMemory, over bytes an object over the region answered the app as its
+	/// `contents`: the block they lie in was imported with that object, for as long as the process
+	/// holds the block, so this imports nothing and waits for nothing.
+	RgfxCreated createBufferOverImportedMemory(uint64_t length, uint32_t options,
+	                                           uint64_t region_offset);
 
 	/// As createBufferOverHostMemory, with no GPU address of the context's: the message names 0,
 	/// and the host makes the buffer at an address of its own, which the host's own ranges keep
@@ -609,6 +619,15 @@ public:
 	RgfxCreated createManagedBuffer(RgfxObjId cpu_buffer, uint64_t length, uint32_t options,
 	                                uint64_t zeroFrom, uint64_t align = kDefaultAddressAlign,
 	                                uint64_t offset = 0, uint64_t copy_address = 0);
+
+	/// createManagedBuffer where the host makes Managed buffers at their copies (managedAtCopy) and
+	/// placed `cpu_buffer` itself (createBufferOverPagesLater), whose address the process has not
+	/// asked: its message names `gpu_address` 0, which the host places at the copy. The answer's
+	/// `gpu_address` is 0; the buffer's is asked of the host where the app reads it
+	/// (pagesBufferAddress), and until then the host knows that no one holds it, so a suspended VM
+	/// can come back on a GPU whose driver gives the pages another address.
+	RgfxCreated createManagedBufferLater(RgfxObjId cpu_buffer, uint64_t length, uint32_t options,
+	                                     uint64_t zeroFrom);
 
 	/// The process wrote `length` bytes at `location` of Managed buffer `buffer`'s CPU copy
 	/// (`didModifyRange:`): every command buffer committed after it sees them. Held where the
@@ -1049,6 +1068,17 @@ private:
 	// its id destroyed, its pick and resource id given back. `*answer` is the host's
 	// (askAddress), its type 0 where none came.
 	RgfxCreated madeOrNone(const RgfxCreated &created, RgfxPagesAnswer *answer);
+	// `created`, a buffer or heap over a block of the region, once the block's memory may be
+	// written. A Windows host's import of memory writes the first byte of each of its pages back as
+	// it found it there, so a byte the process writes meanwhile is lost: where the host does not
+	// say that its imports write nothing (setPagesLater), this waits until it has carried the create
+	// out (madeOrNone). Every create that is a block's first object ends here, before its caller has
+	// the object, so no caller writes too early.
+	RgfxCreated regionImported(const RgfxCreated &created);
+	// Posts a BUFFER_OVER_HOST_MEMORY at a pick of the process's: createBufferOverHostMemory
+	// before its wait.
+	RgfxCreated postBufferOverHostMemory(uint64_t length, uint32_t options, uint64_t region_offset,
+	                                     uint64_t align);
 	// `created`, a texture of `bytes` whose memory is its own. The host refuses one it has no
 	// memory for, which it can only where the device has little left (setMemoryRoom): this asks
 	// whether the texture was made (madeOrNone) once the process's textures since its last ask
@@ -1076,6 +1106,10 @@ private:
 	// (createBufferOverPages, createBufferOverPagesAt), its posting and seqno into `out`.
 	void postBufferOverPages(RgfxCreated &out, uint64_t length, uint32_t options,
 	                         uint64_t block_offset, uint64_t block_size, uint64_t offset);
+	// Posts the MANAGED_BUFFER_CREATE of a new id at `gpu_address` (createManagedBuffer,
+	// createManagedBufferLater), its id, posting and seqno into `out`.
+	void postManagedBuffer(RgfxCreated *out, RgfxObjId cpu_buffer, uint64_t length, uint32_t options,
+	                       uint64_t zeroFrom, uint64_t gpu_address);
 
 	// heapTextureSizeAndAlign's answers, by the shape's bytes, under m_sizesLock.
 	typedef std::array<uint8_t, sizeof(RgfxTextureDescriptor)> SizeKey;

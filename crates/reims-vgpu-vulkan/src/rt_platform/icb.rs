@@ -18,13 +18,15 @@
 //!   answers nil, counted under its kind (`rt-refused-gap` for `Gap::IndirectCommandBuffers`, its
 //!   kind named in the boot diagnostics, `IndirectCommandBuffers-<kind>`, and in the first line of
 //!   each kind): `Extension` where rt runs no commands on the device at all, `CommandTypes` for no
-//!   type, a type past the four draws' and the two dispatches' (mesh draws) or draws beside
-//!   dispatches, its lines naming the
-//!   descriptor's types in hex (`command types 0x80`; `super::diag::TypedCause`),
+//!   type, a type past Metal's or dispatches beside draws, its lines naming the descriptor's types
+//!   in hex (`command types 0x21`; `super::diag::TypedCause`), `DrawsAndMeshDraws` for mesh draws
+//!   beside other draws, `MeshStages` for mesh draws on a device without the mesh stages,
 //!   `TessellationStages` for patch draws alone on a device whose executions do not run the
 //!   tessellation stages (a buffer of other draws too is refused at an execution of patches there),
 //!   `BindCount` past 31 vertex, fragment or kernel buffers, and `Capacity` for more commands than the
-//!   device runs in one execution. A buffer of no commands is made, as Metal makes one. A
+//!   device runs in one execution. A buffer of mesh draws alone is made, as every Mac measured makes
+//!   one, and stays without a draw: the guest's device makes no mesh pipeline state for one
+//!   (docs/accuracy-ledger.md). A buffer of no commands is made, as Metal makes one. A
 //!   descriptor of a resource index (`setResourceIndex:`) is unbuilt ([`Unbuilt::Icb`]): nil,
 //!   counted.
 //! - **Its memory.** Its records lie in a block the host took for them where a VM can be suspended
@@ -108,10 +110,13 @@
 //! - **Its commands' own pipeline states.** An execution of a buffer made without
 //!   `inheritPipelineState` needs no state of the encoder's and leaves it the one it has. rt runs
 //!   it as one execution for each run of neighbouring commands of one state, where Metal runs one.
-//!   A function that copies render commands (`copy_command`) runs in no draw or dispatch while such
-//!   a buffer, or one that ever held a barrier or a draw of another type than triangles, lives on
-//!   the device, as rt can't know which command's state it copies: rt's gap
-//!   (`IndirectCommandBuffers-CommandCopies`), nothing encoded.
+//!   Where a function copies render commands (`copy_command`), rt gives the buffers its encoder
+//!   declares written what the commands of every buffer it declares hold: their states, barriers and
+//!   primitive types. An execution of commands that may so be of several pipeline states, or of a
+//!   copied draw of an indexed strip, is rt's gap (`IndirectCommandBuffers-CommandCopies`), and so
+//!   is the function's draw or dispatch where its encoder declares no buffer of draws written while
+//!   a buffer lives whose commands set their states or ever held a barrier or a draw of another type
+//!   than triangles (`IndirectCommandBuffers-UndeclaredCommands`); nothing is encoded of either.
 //! - **The commands' slots.** Where the device generates the commands
 //!   (`VK_EXT_device_generated_commands`), an execution of a pipeline state carries each buffer
 //!   slot its vertex and fragment functions read below the buffer's bind counts as a slot word of

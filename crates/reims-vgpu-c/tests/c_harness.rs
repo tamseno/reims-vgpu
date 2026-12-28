@@ -150,10 +150,9 @@ fn run(h: &Harness, args: &[&str]) -> Output {
     if args.first() == Some(&"die-null") {
         no_core_at_spawn(&mut command);
     }
-    // Its test reads why the create was refused, which the library logs.
-    if args.first() == Some(&"refused-create") {
-        command.env("REIMS_VGPU_LOG", "warn");
-    }
+    // Why a create was refused, which one test reads, or what still held a GPU device that its
+    // release could not let go of: a failing test shows it.
+    command.env("REIMS_VGPU_LOG", "warn");
     command.args(args);
     if cfg!(windows) {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -179,7 +178,7 @@ fn c_harness_passes() {
     // Shown where the test fails: the library's lines on stderr name what was still running where
     // the quiesce answers false.
     println!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", out.status);
     assert!(stdout.contains("harness: ok"));
     // By lines, which end in "\r\n" where the harness, a C program, writes its stdout on Windows.
     let answered = "harness: quiesce answered true";
@@ -188,8 +187,8 @@ fn c_harness_passes() {
 
 /// A process opens and lets go of device after device, as no VM does and a host with several might:
 /// at each open the GPU's video driver is asked and checked, beside what the device before left
-/// running, its driver's trials and its display's end among them. A process that did so ended once
-/// in a crash of Intel's video driver on Windows (docs/video/vaapi.md, "One order for the process").
+/// running, its driver's trials and its display's end among them. Processes that did so ended in
+/// crashes of Intel's video driver on Windows (docs/video/bugs.md, U46).
 #[test]
 fn a_process_opens_many_devices_one_after_another() {
     let h = harness("many-opens");
@@ -312,7 +311,7 @@ fn c_harness_calls_every_function() {
     // A function with a form of each OS's (Windows's under `#if defined(_WIN32)`, the others'
     // under `#if !defined(_WIN32)`) is declared once per form, one after the other.
     declared.dedup();
-    assert_eq!(declared.len(), 55, "{declared:?}");
+    assert_eq!(declared.len(), 56, "{declared:?}");
     let missing: Vec<&str> = declared
         .iter()
         .copied()

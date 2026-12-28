@@ -130,6 +130,22 @@
 //! host (car 12, `submit_probe`), 0.26 ms of it from the take (11-03). Any other buffer gets it at
 //! its commit, behind an order on the GPU ([`Line`]), or at its scheduling.
 //!
+//! **At the platform's scheduling, not its submission.** The runtime can also run a handler as a
+//! buffer is submitted, on its submit thread (`add_submitted_handler`), about 13,600 instructions
+//! and one context switch cheaper a buffer (counted by metal2vulkan on a Radeon 780M). At 1,000
+//! buffers a second that is well under 1% of a core, and the records stay where they are, as the
+//! two points differ. The runtime runs a scheduled handler even while it holds the buffer back
+//! because its queue has no room; it submits that buffer only once an earlier one completes.
+//! - A buffer that waits for an event or a compile, and one behind it, would let its queue go, and
+//!   post the `CB_SUBMITTED` its process waits for, up to a completion late. The stand-in of one
+//!   that waits holds its queue too.
+//! - One with a scheduled handler or waiter (`SCHEDULED_WANTED`, a present's handler among them)
+//!   would run it as late.
+//! - Any other could post there, but an app that reads its status would find it `Committed` for
+//!   longer, and a queue's records, posted from two threads, would need an order between them.
+//!
+//! The runtime also drops a submitted handler unrun where the buffer ends before its submission.
+//!
 //! **Two kinds of failure.** A message or op that will not parse structurally — a
 //! short message, a bad `len`, an op body too short for a header — is a protocol
 //! error, reported as a [`DecodeError`] and the work abandoned. A structurally
@@ -664,17 +680,18 @@ impl Line {
 
     /// Posts, in commit order, the records of every buffer up to and including `last` (one
     /// [`Self::committed`] noted), each `CB_SUBMITTED` ahead of its `CB_SCHEDULED`, and lets them
-    /// leave. Posted at most once each, whoever posts them.
+    /// leave. Posted at most once each, whoever posts them. Nothing where `last` left already: its
+    /// record and those before it are posted, and those behind it may wait for an event.
     fn post_through(&self, last: &Arc<Scheduled>) {
         let mut line = self.line.lock();
-        while let Some((submitted, scheduled)) = line.pop_front() {
+        let Some(at) = (line.iter()).position(|(_, scheduled)| Arc::ptr_eq(scheduled, last)) else {
+            return;
+        };
+        for (submitted, scheduled) in line.drain(..=at) {
             if let Some(submitted) = &submitted {
                 submitted.post();
             }
             scheduled.post();
-            if Arc::ptr_eq(&scheduled, last) {
-                break;
-            }
         }
     }
 }
@@ -911,6 +928,9 @@ struct Walked<P: Platform> {
     outcome: RaiseResult<Result<(), DecodeError>>,
     /// The shapes the walk saw written ([`GraphicsDecoder::note_shape`]).
     shapes: Vec<(u64, ShapeRef)>,
+    /// The shapes, by block and id, whose whole extent was already copied into their cache's
+    /// buffer after their last write in this chunk ([`GraphicsDecoder::reconcile_shapes`]).
+    shapes_in_buffer: Vec<(u64, u64)>,
     /// The shapes, by block and id, whose views the walk named ([`GraphicsDecoder::note_named`]).
     named: Vec<(u64, u64)>,
     /// The blocks whose caches' buffers the walk named an object over
@@ -3042,6 +3062,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             // blocks whose caches' buffers it named objects over told first.
             Some(mut uses) => {
                 uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
+                uses.saw_shapes_in_buffer(self.shapes_in_buffer.borrow_mut().drain(..));
                 uses.saw_named(self.shapes_named.borrow_mut().drain(..));
                 uses.saw_over_cache(self.over_caches.borrow_mut().drain(..));
                 self.surface_caches
@@ -4047,6 +4068,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         (self.shared.walks_begun).fetch_add(1, Ordering::Relaxed);
         self.find_named(ops);
         self.shapes_written.borrow_mut().clear();
+        self.shapes_in_buffer.borrow_mut().clear();
         self.shapes_named.borrow_mut().clear();
         self.over_caches.borrow_mut().clear();
         self.failed.set(Failure::None);
@@ -4303,6 +4325,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             cb,
             outcome,
             shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
+            shapes_in_buffer: std::mem::take(&mut *self.shapes_in_buffer.borrow_mut()),
             named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
             over: std::mem::take(&mut *self.over_caches.borrow_mut()),
             failure: self.failed.take(),
@@ -4410,6 +4433,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 cb: walked_into,
                 outcome,
                 shapes,
+                shapes_in_buffer,
                 named,
                 over,
                 failure,
@@ -4430,6 +4454,12 @@ impl<P: Platform> GraphicsDecoder<P> {
             if let Some(names) = self.work_names.borrow().as_ref() {
                 names.note_firsts(compute, render);
             }
+            merge_in_buffer(
+                &mut self.shapes_in_buffer.borrow_mut(),
+                &ids(&self.shapes_written.borrow()),
+                &ids(&shapes),
+                &shapes_in_buffer,
+            );
             self.shapes_written.borrow_mut().extend(shapes);
             let mut seen = self.shapes_named.borrow_mut();
             for shape in named {
@@ -4663,7 +4693,16 @@ impl<P: Platform> GraphicsDecoder<P> {
         if written.is_empty() && over.is_empty() {
             return;
         }
-        self.fail(self.surface_caches.reconcile_shapes(cb, &written, &over));
+        let (failure, in_buffer) = self.surface_caches.reconcile_shapes(cb, &written, &over);
+        self.fail(failure);
+        if !in_buffer.is_empty() {
+            let mut noted = self.shapes_in_buffer.borrow_mut();
+            for pair in in_buffer {
+                if !noted.contains(&pair) {
+                    noted.push(pair);
+                }
+            }
+        }
     }
 
     /// [`Self::walk_ops`]'s walk, `encoder` the one it holds open, `split` where it may commit
@@ -5657,6 +5696,31 @@ fn helper_chunks(chunks: &[Range<usize>]) -> Vec<bool> {
     helper
 }
 
+/// The shapes `shapes`, each by its block and id.
+fn ids(shapes: &[(u64, ShapeRef)]) -> Vec<(u64, u64)> {
+    (shapes.iter().map(|(block, shape)| (*block, shape.id()))).collect()
+}
+
+/// Takes a dealt chunk's shapes into `held`, the shapes, by block and id, whose last write their
+/// cache's buffer holds whole: `written` the chunk wrote, `whole` those whose write it copied into
+/// the buffer, `before` those the chunks taken before it wrote. A shape is held only where every
+/// chunk that wrote it copied it: this thread's chunk also carries what earlier ones of its own
+/// noted, so its word is no answer to a helper's chunk between them that copied nothing.
+fn merge_in_buffer(
+    held: &mut Vec<(u64, u64)>,
+    before: &[(u64, u64)],
+    written: &[(u64, u64)],
+    whole: &[(u64, u64)],
+) {
+    for shape in written {
+        if !whole.contains(shape) {
+            held.retain(|h| h != shape);
+        } else if !before.contains(shape) && !held.contains(shape) {
+            held.push(*shape);
+        }
+    }
+}
+
 /// What the trace's `cenc` counts of a command buffer's op stream `ops`, read only while the
 /// trace is on: its ops, its encoders (their ends), its dispatches ([`compute::dispatches`]), and
 /// its fence updates and fence waits, of every encoder kind.
@@ -5990,6 +6054,29 @@ pub(super) mod tests {
     use super::*;
     use crate::platform::counted;
     use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+
+    /// A dealt command buffer's shapes count as whole in their cache's buffer only where every chunk
+    /// that wrote one copied it there: this thread's third chunk, which carries its first one's
+    /// word, does not answer for a helper's second that wrote the shape and copied nothing.
+    #[test]
+    fn a_dealt_shape_is_whole_in_the_buffer_only_where_every_chunk_copied_it() {
+        const A: (u64, u64) = (1, 7);
+        const B: (u64, u64) = (1, 8);
+        type Chunk<'a> = (&'a [(u64, u64)], &'a [(u64, u64)]);
+        let merged = |chunks: &[Chunk<'_>]| {
+            let (mut held, mut before) = (Vec::new(), Vec::new());
+            for (written, whole) in chunks {
+                merge_in_buffer(&mut held, &before, written, whole);
+                before.extend_from_slice(written);
+            }
+            held
+        };
+        assert_eq!(merged(&[(&[A], &[A]), (&[B], &[B])]), [A, B]);
+        assert_eq!(merged(&[(&[A], &[A]), (&[A], &[A])]), [A]);
+        assert_eq!(merged(&[(&[A], &[A]), (&[A], &[])]), []);
+        // The first chunk's shapes were taken into this thread's own third.
+        assert_eq!(merged(&[(&[A], &[]), (&[A, B], &[A, B])]), [B]);
+    }
 
     /// One op: its header then its body, `len` the whole op.
     pub(in crate::graphics::decode) fn op(tag: u16, body: &[u8]) -> Vec<u8> {
@@ -7152,7 +7239,7 @@ pub(super) mod tests {
         drop(plain);
         let (device, mut dec, before) = made(true);
         let session = dec.require_video_session(40).unwrap();
-        session.session().restore(&[7, 9]);
+        assert!(session.session().restore(&[7, 9]));
         let values = dec.export_live_values(&device, &[]).unwrap();
         assert_eq!(values.video_sessions, [(40, vec![7, 9])]);
         assert_eq!(dec.decode(&device, encode().as_bytes()).unwrap(), Ok(()));
@@ -8677,6 +8764,47 @@ pub(super) mod tests {
         assert!(drained.load(Ordering::SeqCst));
         assert_eq!(in_flight(&r), 0);
         assert!(!r.dec.shared.completed_ahead.holds(BLOCK));
+    }
+
+    /// A decode told of as done once a later buffer of its queue is committed, its own
+    /// `CB_SCHEDULED` posted before that, posts its `CB_COMPLETE` alone: the later buffer waits for
+    /// an event, and its `CB_SUBMITTED` and `CB_SCHEDULED` go at its scheduling, not at the decode
+    #[test]
+    fn a_completion_at_a_decode_leaves_a_waiting_buffers_records_to_its_scheduling() {
+        const SUB: u32 = RGFX_EVT_CB_SUBMITTED;
+        const SCHED: u32 = RGFX_EVT_CB_SCHEDULED;
+        let (mut r, seen, records, _) = video_posting();
+        let event = RgfxSharedEventCreate {
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_SHARED_EVENT_CREATE,
+                size_of::<RgfxSharedEventCreate>(),
+                0,
+            ),
+            obj_id: 50,
+            initial_value: 0,
+        };
+        assert_eq!(r.dec.decode(&r.device, event.as_bytes()).unwrap(), Ok(()));
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&before);
+        (r.dec).set_submitted_sink(Arc::new(move |m| sink.lock().push((SUB, m.cb_obj_id))));
+        let sink = Arc::clone(&before);
+        (r.dec).set_scheduled_sink(Arc::new(move |m| sink.lock().push((SCHED, m.cb_obj_id))));
+        let decode = writes_cached_video(101, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &decode).unwrap(), Ok(()));
+        assert_eq!(*before.lock(), [(SCHED, 101)], "as it is committed");
+        r.p.world().hold_submissions();
+        let mut waits = event_op(RGFX_OP_WAIT_EVENT, 50, 1);
+        waits.extend(op(RGFX_OP_SUBMITTED, &[]));
+        let waits = command_buffer_message(102, 2, &waits);
+        assert_eq!(r.dec.decode(&r.device, &waits).unwrap(), Ok(()));
+
+        let landed = Arc::clone(&seen.landings.lock()[0]);
+        landed.decoded();
+        assert_eq!(posted(&records), [(101, RGFX_CB_OK, 0, 0)]);
+        assert_eq!(before.lock().len(), 1, "buffer 102 still waits");
+        r.p.world().release_submissions();
+        assert_eq!(before.lock()[1..], [(SUB, 102), (SCHED, 102)]);
+        r.p.world().complete_all(CompleteOn::Caller);
     }
 
     /// A command buffer of a decode alone whose fill the platform refused at its begin, the CPU
@@ -14135,6 +14263,7 @@ pub(super) mod tests {
         ledger.take(
             1,
             0x2_0000,
+            crate::pool::BlockHolds::Anything,
             Box::new(move |taken| {
                 let _ = tx.send(taken);
             }),

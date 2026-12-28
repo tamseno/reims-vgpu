@@ -41,7 +41,21 @@ starts none.
 - **After the push, GitHub's CI** runs what the landing left to it
   ([development.md](development.md), "CI"). Read its run when it ends. A red one
   is mended forward at once, before the next landing: `--push` refuses while
-  master's newest ended run is red, but with `--fixes-ci`, for the mend.
+  master's newest ended run is red, but with `--fixes-ci`, for the mend. Once
+  the mend has landed, that run stops no push, and nothing waits for the mend's
+  own run: the newest tip's run covers both.
+- **The Windows host's tests run behind the push**, and nothing waits for them, so
+  a red one is easily missed. The landing keeps a record that it owes them until
+  they end green. The next push is refused while such a run ended red, or never
+  ended, and nobody said why: read it, then name it with `--behind TIP=WHY`, what
+  it found and who mends it. The mend need not be in yet, so it holds nothing up.
+  Each later landing prints the reason, until such a run ends green.
+- **Whoever lands renews the Windows host's base build** after each green run of
+  those tests, so that the next build compiles only what changed. In a job in that
+  run's workspace, `scripts/internal/mini-base.sh publish` names it as the base;
+  then the workspace is held for 24 hours (`potluck hold`) and the one before it
+  released. A base nobody holds is gone after a day, and nothing fails: the build's
+  log says `no base is published`, and it takes 15 to 45 minutes.
 - **The disk is tidied after each push.** `land.py` runs
   `scripts/internal/tidy_disk.py`, which removes what is ours and over: cargo's
   checkouts of metal2vulkan that nothing names, our potluck workspaces whose
