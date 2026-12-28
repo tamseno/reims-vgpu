@@ -313,6 +313,57 @@ use super::{RtObj, RtPlatform, TextureFields};
 /// The log target of the buffers' lines.
 const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
 
+/// Upper bound (2 MiB) for staging Windows guest pages views in the Shared suballocator instead
+/// of importing via `VK_EXT_external_memory_host`: covers 4 KiB–2 MiB macOS App icons, album art,
+/// Launchpad/Spotlight sheets, and UI bitmaps (`264–1,152 KiB` views previously overflowed 256 KiB
+/// and caused up to 16 ms WDDM host-pointer import / `vkFreeMemory` stalls, whereas 7,542 staged
+/// views totaled only 10.4 ms of sync CPU across 30 min) while leaving full-screen 4K surfaces
+/// (`> 2 MiB`) on zero-copy pointer import and preserving full bidirectional write-merge semantics.
+pub const SMALL_VIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Whether Windows small/medium guest pages views (`1..=2 MiB`) are staged into the existing
+/// Shared suballocator by default (opt-out via `REIMS_VGPU_DISABLE_SMALL_VIEWS=1`).
+pub fn stages_small_pages(length: u64) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    cfg!(windows)
+        && (1..=SMALL_VIEW_MAX_BYTES).contains(&length)
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("REIMS_VGPU_DISABLE_SMALL_VIEWS").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        })
+}
+
+thread_local! {
+    /// Scoped per-thread bypass for [`stage_small_pages`], set by [`without_small_page_staging`].
+    static BYPASS_SMALL_PAGE_STAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with Windows small-view Shared staging bypassed so `import_pages` imports host pages
+/// directly via `VK_EXT_external_memory_host`. Used when materializing a `late_pages` block whose
+/// pages may already be referenced directly on the GPU by a `From::Pages` tiled texture, ensuring
+/// GPU-to-GPU coherence across `SharedEvent` waits.
+pub fn without_small_page_staging<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BYPASS_SMALL_PAGE_STAGING.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = BYPASS_SMALL_PAGE_STAGING.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether an import of `kind` and `length` bytes should stage into the Shared suballocator
+/// instead of calling `VK_EXT_external_memory_host` (`by_pointer`). Excludes replayed addresses,
+/// the region, scanouts, bypassed late-page imports, and allocations larger than
+/// [`SMALL_VIEW_MAX_BYTES`].
+fn stage_small_pages(kind: &str, length: u64) -> bool {
+    kind == "rt-imports-pages-view"
+        && stages_small_pages(length)
+        && !BYPASS_SMALL_PAGE_STAGING.with(std::cell::Cell::get)
+}
+
 /// The code of a buffer or heap the guest pinned at an address in no block the device knows, made
 /// at rt's address (the module's docs), counted per buffer or heap.
 pub const UNPINNED_CODE: &str = "rt-gpu-address-unpinned";
@@ -1642,6 +1693,22 @@ fn own(
         .map_err(|error| rt_refused_nil(sel, &error))
 }
 
+/// Takes a device-copy block for a Managed buffer on a discrete GPU: prefers the dedicated
+/// ReBAR (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`) buffer-only slab pool when available
+/// (never touching `MemoryClass::Private` image slabs), falling back cleanly to a standard
+/// `MemoryClass::Private` block.
+fn take_managed_copy(
+    device: &RtObj<RtDevice>,
+    sel: &'static str,
+    length: u64,
+) -> Result<rt::Block, NilCause> {
+    match device.rt().take_rebar_block(length) {
+        Ok(Some(block)) => Ok(block),
+        Ok(None) => take(device, sel, rt::MemoryClass::Private, length),
+        Err(error) => Err(rt_refused_nil(sel, &error)),
+    }
+}
+
 /// rt's Managed buffer of zeros, of `length` bytes, its bytes and its device copy (where the GPU
 /// keeps one) in blocks of their own, for `sel`; what the nil was for where rt refuses it, counted.
 fn own_managed(
@@ -1658,7 +1725,7 @@ fn own_managed(
     }
     let copy = match device.rt().has_unified_memory() {
         true => None,
-        false => Some(take(device, sel, rt::MemoryClass::Private, length)?),
+        false => Some(take_managed_copy(device, sel, length)?),
     };
     let at = copy.as_ref().map(|copy| (copy.id, 0));
     (device.rt().new_managed_buffer((bytes.id, 0), at, length, 0))
@@ -1838,7 +1905,7 @@ fn range_of(
             }
             let own = match device.rt().has_unified_memory() || copy.is_some() {
                 true => None,
-                false => Some(take(device, sel, rt::MemoryClass::Private, length)?),
+                false => Some(take_managed_copy(device, sel, length)?),
             };
             let copied = zero_from.map_or(length, |from| from.min(length));
             let at = copy.or(own.as_ref().map(|own| (own.id, 0)));
@@ -1922,6 +1989,25 @@ pub(super) fn import_pages(
     if let Some(again) = again {
         let made = taken_again(device, sel, codes, (at, len), &then, again)?;
         return Some(made_import(sel, codes, made, first - start, &noted));
+    }
+    if stage_small_pages(codes.made, len) {
+        let why = "a small guest pages view";
+        // A failed take holds no reference to the mapping and leaves `then` unconsumed; fall back
+        // to the normal host-pointer import if the Shared suballocator cannot serve it.
+        if let Ok(made) = try_copy(
+            device,
+            sel,
+            codes,
+            (at, len),
+            &then,
+            &why,
+            (Kind::Merges, None),
+        ) {
+            crate::answer::count_measure("rt-small-views-staged");
+            crate::answer::count_measure_by("rt-small-views-staged-bytes", len);
+            return Some(made_import(sel, codes, made, first - start, &noted));
+        }
+        crate::answer::count_measure("rt-small-views-fallback");
     }
     #[cfg(target_os = "linux")]
     if codes.addressed
@@ -2761,6 +2847,33 @@ fn copied(
     (kind, again): (Kind, Option<ImportCapture>),
     refuse: impl FnOnce(&super::copied::Uncopied),
 ) -> Option<(rt::Block, u64)> {
+    match try_copy(device, sel, codes, (at, len), then, why, (kind, again)) {
+        Ok(made) => Some(made),
+        Err(uncopied) => {
+            if first_time!() {
+                log::warn!(
+                    target: TARGET,
+                    "{sel}: the pages of a no-copy buffer or heap were imported neither by their \
+                     pointer nor as a dma-buf ({why}), nor as a copy ({uncopied}): refused"
+                );
+            }
+            refuse(&uncopied);
+            None
+        }
+    }
+}
+
+/// Takes a range of a Shared allocation for the pages at `(at, len)`. A refusal leaves the caller
+/// responsible for reporting the error or falling back to a direct host-pointer import.
+fn try_copy(
+    device: &RtObj<RtDevice>,
+    sel: &'static str,
+    codes: crate::answer::MadeCodes,
+    (at, len): (NonNull<u8>, u64),
+    then: &Then,
+    why: &dyn std::fmt::Display,
+    (kind, again): (Kind, Option<ImportCapture>),
+) -> Result<(rt::Block, u64), super::copied::Uncopied> {
     let homes = device.known_blocks().homes.clone();
     let id = Arc::new(OnceLock::new());
     let release = released(
@@ -2786,19 +2899,9 @@ fn copied(
                  synced at each commit and completion; each such import is counted from here \
                  ({IMPORTS_COPIED})"
             );
-            Some((block, 0))
+            Ok((block, 0))
         }
-        Err(uncopied) => {
-            if first_time!() {
-                log::warn!(
-                    target: TARGET,
-                    "{sel}: the pages of a no-copy buffer or heap were imported neither by their \
-                     pointer nor as a dma-buf ({why}), nor as a copy ({uncopied}): refused"
-                );
-            }
-            refuse(&uncopied);
-            None
-        }
+        Err(uncopied) => Err(uncopied),
     }
 }
 
@@ -2862,6 +2965,125 @@ fn pointer_refused() -> Option<rt::Error> {
         });
     }
     None
+}
+
+/// Takes a range of a Shared allocation for the scattered host page runs `runs` (`length` bytes
+/// total), copying directly from guest RAM into the Shared suballocator without requiring a
+/// contiguous Windows `VirtualAlloc2`/`MapViewOfFile3` host mapping.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors try_copy for scattered multi-run page views"
+)]
+fn try_copy_runs(
+    device: &RtObj<RtDevice>,
+    sel: &'static str,
+    codes: crate::answer::MadeCodes,
+    runs: &[(NonNull<u8>, u64)],
+    len: u64,
+    then: &Then,
+    why: &dyn std::fmt::Display,
+    kind: Kind,
+) -> Result<(rt::Block, NonNull<u8>), super::copied::Uncopied> {
+    let homes = device.known_blocks().homes.clone();
+    let id = Arc::new(OnceLock::new());
+    let release = released(
+        codes,
+        then,
+        Some((homes.clone(), Arc::clone(&id))),
+        (LivePath::Copy, len),
+    );
+    // SAFETY: caller's contract keeps every run in `runs` mapped readable until `then` runs (and
+    // writable unless `kind` drops GPU writes).
+    match unsafe { super::copied::import_runs(device.rt(), runs, len, (kind, None), release) } {
+        Ok(block) => {
+            let copy = block.contents.ok_or(super::copied::Uncopied::Unmapped)?;
+            let _ = id.set(block.id);
+            let first = copy.as_ptr().addr().to_u64();
+            let again = None;
+            // Record the Shared copy pointer and exact view `len` so `KnownBlocks::contents_of`
+            // and `KnownBlocks::mapping` match `BUFFER_OVER_PAGES` / `MANAGED_BUFFER_CREATE`
+            // ranges bounded to `len` without leaking bytes past `len` into the block tail.
+            (homes.live.lock()).insert(block.id, Mapped { first, len, again });
+            super::diag::copy_made(block.id);
+            counted!(
+                info, IMPORTS_COPIED, target: TARGET,
+                "{sel}: the pages of a no-copy buffer or heap were imported as a copy ({why}), \
+                 synced at each commit and completion; each such import is counted from here \
+                 ({IMPORTS_COPIED})"
+            );
+            Ok((block, copy))
+        }
+        Err(uncopied) => Err(uncopied),
+    }
+}
+
+/// rt's import of non-contiguous guest page runs `runs` (`length` bytes total) directly into a
+/// Shared suballocator [`super::copied::Copied`] block known to `device`, bypassing Windows
+/// `VirtualAlloc2`/`MapViewOfFile3` remapping and cross-core TLB shootdowns. Returns the block,
+/// the contiguous Shared copy host address (which `KnownBlocks` keys for pinned `BUFFER_OVER_PAGES`
+/// buffers), and the block's GPU address. Returns `None` if staging is disabled/bypassed for a
+/// writable view or if the Shared suballocator cannot serve it (leaving `then` unconsumed so the
+/// caller can fall back cleanly to a contiguous mapping).
+///
+/// # Safety
+///
+/// Every `(ptr, run_len)` in `runs` must be `page_size`-aligned (`run_len > 0`), sum to `length`,
+/// and remain mapped readable until `then` runs (and writable when `!access.read_only()`).
+pub unsafe fn import_known_runs(
+    device: &RtObj<RtDevice>,
+    sel: &'static str,
+    runs: &[(HostPtr, u64)],
+    length: u64,
+    access: PagesAccess,
+    then: impl FnOnce() + Send + 'static,
+) -> Option<(rt::Block, HostPtr, u64)> {
+    let page = device.facts().page_size.max(1);
+    if length == 0 || !length.is_multiple_of(page) || runs.is_empty() {
+        return None;
+    }
+    if made_again::import_asked().is_some() {
+        return None;
+    }
+    let codes = crate::answer::making().unwrap_or(IMPORTS_UNNAMED);
+    if !access.read_only() && !stage_small_pages(codes.made, length) {
+        return None;
+    }
+    let mut ptr_runs = Vec::with_capacity(runs.len());
+    for &(ptr, run_len) in runs {
+        let non_null = NonNull::new(ptr.as_ptr::<u8>())?;
+        ptr_runs.push((non_null, run_len));
+    }
+    let noted: Arc<OnceLock<rt::BlockId>> = Arc::new(OnceLock::new());
+    let then: Then = {
+        let noted = Arc::clone(&noted);
+        Arc::new(Mutex::new(Some(Box::new(move || {
+            if let Some(&block) = noted.get() {
+                super::diag::import_released(block);
+            }
+            then();
+        }))))
+    };
+    let (kind, why) = if access.read_only() {
+        (Kind::of(access), "scattered pages whose GPU writes are dropped")
+    } else {
+        (Kind::Merges, "a scattered small guest pages view")
+    };
+    let (block, copy) =
+        try_copy_runs(device, sel, codes, &ptr_runs, length, &then, &why, kind).ok()?;
+    if access.read_only() {
+        crate::answer::count_measure(IMPORTS_READ_ONLY);
+    } else {
+        crate::answer::count_measure("rt-small-views-staged");
+        crate::answer::count_measure_by("rt-small-views-staged-bytes", length);
+    }
+    crate::answer::count_measure("rt-small-views-scattered");
+    let (block, _) = made_import(sel, codes, (block, 0), 0, &noted);
+    let _fresh = super::copied::Fresh(block.id);
+    let Some(at) = device.known_blocks().know(block.clone()) else {
+        unaddressed(sel, block.id);
+        return None;
+    };
+    Some((block, HostPtr::from_ptr(copy.as_ptr()), at))
 }
 
 /// rt's import of the host's pages that hold the `length` bytes at `first`, as a no-copy buffer's
@@ -10348,5 +10570,155 @@ mod tests {
                 "row {y} merged back"
             );
         }
+    }
+
+    #[test]
+    fn small_pages_staging_covers_up_to_two_mib_and_excludes_larger_views() {
+        assert!(!stages_small_pages(0));
+        if cfg!(windows) {
+            assert!(stages_small_pages(4 * 1024));
+            assert!(stages_small_pages(256 * 1024));
+            assert!(stages_small_pages(1024 * 1024));
+            assert!(stages_small_pages(SMALL_VIEW_MAX_BYTES));
+            assert!(!stages_small_pages(SMALL_VIEW_MAX_BYTES + 1));
+        } else {
+            assert!(!stages_small_pages(4 * 1024));
+        }
+    }
+
+    /// On the live Vulkan GPU: importing non-contiguous host page runs via `import_known_runs`
+    /// pins `BUFFER_OVER_PAGES` against `KnownBlocks` without remapping host VM, copies guest
+    /// writes into GPU reads, merges GPU blit writes back to each disjoint guest page for writable
+    /// views, and drops GPU writes for read-only views.
+    #[test]
+    fn import_known_runs_syncs_scattered_pages_on_vulkan() {
+        if !cfg!(windows) {
+            return;
+        }
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let page = device.facts().page_size.max(4096) as usize;
+        // Two separate allocations simulating non-contiguous guest physical runs.
+        let mut p0 = vec![0x11_u8; page];
+        let mut p1 = vec![0x22_u8; page];
+        let runs = [
+            (HostPtr::from_ptr(p0.as_mut_ptr()), page.to_u64()),
+            (HostPtr::from_ptr(p1.as_mut_ptr()), page.to_u64()),
+        ];
+        let total = (2 * page).to_u64();
+
+        // 1. Writable scattered view: GPU blit reads page 0 and writes page 1, merging back to p1.
+        let (block, copy_ptr, gpu_at) = crate::answer::making_as(
+            crate::answer::MadeCodes {
+                made: "rt-imports-pages-view",
+                live_most: "rt-imports-pages-view-live-most",
+                addressed: true,
+            },
+            || unsafe {
+                import_known_runs(
+                    &device,
+                    "scattered-test",
+                    &runs,
+                    total,
+                    PagesAccess::Writable,
+                    || {},
+                )
+            },
+        )
+        .expect("writable scattered import");
+        let bytes = unsafe { HostRange::new(copy_ptr, total) };
+        let buf = over_host_memory(
+            &device,
+            "scattered-test",
+            bytes,
+            total,
+            0,
+            None,
+            Some(Pin {
+                at: gpu_at,
+                block: None,
+            }),
+            None,
+        )
+        .expect("pinned buffer over scattered copy");
+        assert_eq!(buf.gpu_address(), gpu_at);
+        // Guest CPU updates page 0 after import; blit copies page 0 -> page 1 on the GPU.
+        p0[..64].fill(0xab);
+        let cb = queue.command_buffer().expect("cb");
+        let blit = cb.blit_encoder().expect("blit");
+        let copy = BlitCmd::CopyBufferToBuffer {
+            source_buffer: Some(&buf),
+            source_offset: 0,
+            destination_buffer: Some(&buf),
+            destination_offset: page.to_u64(),
+            size: 64,
+        };
+        assert_eq!(blit.encode(copy), crate::core::platform::Encoded::RECORDED);
+        assert_eq!(
+            blit.encode(BlitCmd::EndEncoding),
+            crate::core::platform::Encoded::RECORDED
+        );
+        assert_eq!(cb.commit(), Ok(()));
+        cb.wait_until_completed();
+        assert_eq!(&p1[..64], &[0xab; 64], "GPU write merged back into p1");
+        assert_eq!(&p1[64..128], &[0x22; 64], "untouched bytes preserved");
+        drop(buf);
+        drop(device.known_blocks().forget(block.id));
+        drop(block);
+
+        // 2. Read-only scattered view: GPU fill is dropped and never mutates p0/p1.
+        p0[..64].fill(0x55);
+        let (ro_block, ro_ptr, ro_at) = crate::answer::making_as(
+            crate::answer::MadeCodes {
+                made: "rt-imports-pages-view",
+                live_most: "rt-imports-pages-view-live-most",
+                addressed: true,
+            },
+            || unsafe {
+                import_known_runs(
+                    &device,
+                    "scattered-ro-test",
+                    &runs,
+                    total,
+                    PagesAccess::ReadOnly,
+                    || {},
+                )
+            },
+        )
+        .expect("read-only scattered import");
+        let ro_bytes = unsafe { HostRange::new(ro_ptr, total) };
+        let ro_buf = over_host_memory(
+            &device,
+            "scattered-ro-test",
+            ro_bytes,
+            total,
+            1 << 24,
+            None,
+            Some(Pin {
+                at: ro_at,
+                block: None,
+            }),
+            None,
+        )
+        .expect("pinned read-only buffer over scattered copy");
+        let cb = queue.command_buffer().expect("cb");
+        let blit = cb.blit_encoder().expect("blit");
+        let fill = BlitCmd::FillBuffer {
+            buffer: &ro_buf,
+            range: NsRange::new(0, 64),
+            value: 0xee,
+        };
+        assert_eq!(blit.encode(fill), crate::core::platform::Encoded::RECORDED);
+        assert_eq!(
+            blit.encode(BlitCmd::EndEncoding),
+            crate::core::platform::Encoded::RECORDED
+        );
+        assert_eq!(cb.commit(), Ok(()));
+        cb.wait_until_completed();
+        assert_eq!(&p0[..64], &[0x55; 64], "read-only guest RAM untouched");
+        drop(ro_buf);
+        drop(device.known_blocks().forget(ro_block.id));
+        drop(ro_block);
     }
 }

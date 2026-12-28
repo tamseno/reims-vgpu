@@ -2893,6 +2893,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         if kind != RGFX_SURFACE_PAGES_PRIVATE {
             return None;
         }
+        // Small/medium Windows private pages views (<= 256 KiB) on RtPlatform stage via Shared
+        // copy-merge and never invoke `VK_EXT_external_memory_host`, so no importer/writer GPU
+        // drain is needed.
+        if surface_pages::stages_small_pages_for::<P>(pages.length) {
+            return None;
+        }
         let views = self.shared.surface_views.lock();
         views.imports_anew_and_importers(&self.platform, pages, runs)
     }
@@ -2952,6 +2958,14 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// `SURFACE_PAGES` answer, and its address is its import's ([`Self::pages_address`]).
     pub(crate) fn set_view_imports(&self, imports: crate::platform::ViewImports<P>) {
         self.shared.surface_views.lock().set_view_imports(imports);
+    }
+
+    /// Sets the platform's optional zero-remap scattered multi-run view import hook.
+    pub(crate) fn set_view_run_imports(&self, imports: crate::platform::ViewRunImports<P>) {
+        self.shared
+            .surface_views
+            .lock()
+            .set_view_run_imports(imports);
     }
 
     /// Carries out the `SURFACE_PAGES` `settle` began: the view of `runs` for the block `pages`

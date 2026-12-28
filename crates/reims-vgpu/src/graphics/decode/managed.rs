@@ -189,6 +189,9 @@ pub(crate) struct ManagedCopy<P: Platform> {
     pub(super) pick: Option<Box<Pick<P>>>,
     /// A texture that was given one: how often the CPU read it back; `None` for any other.
     pub(super) own: Option<ReadBacks>,
+    /// Contiguous host mapping materialized on demand when a `Managed` texture's CPU copy lies
+    /// over a zero-remap scattered pages view (`SurfaceView::is_scattered`).
+    pub(super) mapped_view: Option<Arc<super::surface_pages::SurfaceView<P>>>,
     /// A texture of two copies, counted live on the line of the copies so far while this lives
     /// (`copy_counts::two_copies`), where that is on; `None` for any other.
     _counted: Option<copy_counts::TwoCopies>,
@@ -221,6 +224,7 @@ impl<P: Platform> ManagedCopy<P> {
             gpu_as_of: AtomicU64::new(made_at),
             pick: None,
             own: Some(ReadBacks::default()),
+            mapped_view: of.mapped_view.clone(),
             _counted: copy_counts::two_copies(of.length),
         }
     }
@@ -275,6 +279,8 @@ struct Refill<P: Platform> {
     texture: P::Texture,
     /// The CPU copy's buffer, which keeps a pages block's view mapped where its bytes lie in one.
     _cpu: P::Buffer,
+    /// On-demand contiguous view where the CPU copy lay over a scattered pages view.
+    _mapped: Option<Arc<super::surface_pages::SurfaceView<P>>>,
     layout: LinearLayout,
     /// Where the CPU copy starts ([`ManagedCopy::at`], [`ManagedCopy::ram`]).
     at: u64,
@@ -660,6 +666,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             gpu_as_of: AtomicU64::new(0),
             pick: None,
             own: None,
+            mapped_view: None,
             _counted: None,
         });
         self.store(obj_id, entry);
@@ -825,7 +832,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             return Err(DecodeError::Refused.into());
         }
         let layout = LinearLayout::of(&m).ok_or(DecodeError::Malformed)?;
-        let (Some(ObjHandle::Buffer(cpu)), Some(bytes)) = (
+        let (Some(ObjHandle::Buffer(cpu)), Some(mut bytes)) = (
             self.named(m.cpu_buffer_obj_id),
             self.bytes_of(m.cpu_buffer_obj_id),
         ) else {
@@ -840,6 +847,36 @@ impl<P: Platform> GraphicsDecoder<P> {
         if !self.copy_admitted("MANAGED_TEXTURE_CREATE", span) {
             return Err(DecodeError::Refused.into());
         }
+        // If the CPU copy buffer lies over a zero-remap scattered pages view, materialize a
+        // contiguous host mapping on demand so `replace_region` / `Refill` read live guest RAM.
+        let scattered = span.and_then(|(block, _)| {
+            self.shared
+                .surface_views
+                .lock()
+                .private_scattered_runs(block)
+        });
+        let mapped_view = match scattered {
+            Some((runs, length)) => {
+                super::surface_pages::SurfaceViews::make_room_for(
+                    &self.shared.surface_views,
+                    &*self.platform,
+                    runs.len(),
+                    length,
+                );
+                let mapped = super::surface_pages::SurfaceViews::map_runs(
+                    &self.shared.surface_views,
+                    &runs,
+                    length,
+                )
+                .map_err(|why| {
+                    self.shared.surface_views.lock().refused(why);
+                    DecodeError::Refused
+                })?;
+                bytes.ram = Some(mapped.base());
+                Some(mapped)
+            }
+            None => None,
+        };
         let cpu = cpu.clone_ref();
         let desc = texture_desc(&m.desc, m.resource_id);
         // Over the CPU copy; `None` where the host picks two copies. `Some(None)` where the
@@ -860,7 +897,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             match in_place(self)? {
                 Some(Some(texture)) => {
                     self.count_texture_pick(m.gpu_address);
-                    let copy = (bytes, None, layout, made_at);
+                    let copy = (bytes, None, layout, made_at, mapped_view);
                     let pick = own_copy::may_change(&m).then(|| Pick::new(m, cpu));
                     return self.store_managed_texture(m.obj_id, texture, span, copy, pick);
                 }
@@ -878,7 +915,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         match device.new_texture_or_cause(&descriptor) {
             Ok(texture) => {
                 self.count_texture_pick(m.gpu_address);
-                let copy = (bytes, Some(cpu), layout, made_at);
+                let copy = (bytes, Some(cpu), layout, made_at, mapped_view);
                 self.store_managed_texture(m.obj_id, texture, span, copy, None)
             }
             Err(cause) => Err(DecodeError::refused_for(cause).into()),
@@ -889,12 +926,22 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// `Shared` buffer over them where the texture is a copy of its own, its layout, and the
     /// device's recoveries as it was made; and `pick`, for one over its CPU copy that may be given a
     /// texture of the platform's own ([`super::own_copy`]).
+    #[expect(
+        clippy::type_complexity,
+        reason = "groups Managed texture CPU copy metadata with its optional materialized view"
+    )]
     fn store_managed_texture(
         &self,
         obj_id: u64,
         texture: P::Texture,
         span: Option<(u64, u64)>,
-        (bytes, cpu, layout, made_at): (GuestBytes, Option<P::Buffer>, LinearLayout, u64),
+        (bytes, cpu, layout, made_at, mapped_view): (
+            GuestBytes,
+            Option<P::Buffer>,
+            LinearLayout,
+            u64,
+            Option<Arc<super::surface_pages::SurfaceView<P>>>,
+        ),
         pick: Option<Box<Pick<P>>>,
     ) -> Handled {
         let mut entry = Entry::of(ObjHandle::Texture(texture)).over(span);
@@ -908,6 +955,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             gpu_as_of: AtomicU64::new(made_at),
             pick,
             own: None,
+            mapped_view,
             _counted: counted,
         });
         self.store(obj_id, entry);
@@ -955,7 +1003,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let three_d = texture.texture_type() == TEXTURE_TYPE_3D;
         let (texture, region) = (texture.clone_ref(), Arc::clone(&self.region));
         // The CPU copy's buffer keeps a pages block's view mapped, where its bytes lie in one.
-        let keep = cpu.clone_ref();
+        let keep = (cpu.clone_ref(), copy.mapped_view.clone());
         let (ram, from, bytes_per_row) = (copy.ram, copy.at + offset, l.bytes_per_row);
         let bytes_per_image = if three_d { l.bytes_per_image } else { 0 };
         copy_counts::managed_upload(|| layout.texel_bytes(size));
@@ -1034,6 +1082,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 obj_id,
                 texture: texture.clone_ref(),
                 _cpu: cpu.clone_ref(),
+                _mapped: copy.mapped_view.clone(),
                 layout: layout.clone(),
                 at: copy.at,
                 ram: copy.ram,

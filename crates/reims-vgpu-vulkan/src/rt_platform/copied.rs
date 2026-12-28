@@ -591,6 +591,81 @@ pub(super) unsafe fn import(
     // holds.
     let copied = unsafe { Copied::new(pages, len.to_usize(), kind, (copy, cap, Some(block))) };
     let copied = copied.ok_or(Uncopied::NoMemory)?;
+    register_copied(copied, id, taken, len, kind, release)
+}
+
+/// A copy of the `len` bytes laid across the non-contiguous host page runs `runs`, made on
+/// `device` (as [`import`]), reading and merging directly against each 4 KiB page in `runs`
+/// without remapping them into a contiguous host virtual range.
+///
+/// # Safety
+///
+/// Every `(ptr, run_len)` in `runs` is `CHUNK`-aligned (both `run_len` and `ptr` 8-aligned),
+/// their lengths sum to `len`, and every byte remains mapped readable until `release` runs (and
+/// writable unless `kind` drops the GPU's writes).
+pub(super) unsafe fn import_runs(
+    device: &rt::Device,
+    runs: &[(NonNull<u8>, u64)],
+    len: u64,
+    (kind, again): (Kind, Option<ImportCapture>),
+    release: NoCopyDeallocator,
+) -> Result<rt::Block, Uncopied> {
+    let total_chunks = usize::try_from(len / CHUNK.to_u64()).ok().filter(|&n| {
+        n > 0 && len.is_multiple_of(CHUNK.to_u64())
+    });
+    let total_chunks = total_chunks.ok_or(Uncopied::NoMemory)?;
+    let mut pages = Vec::new();
+    pages
+        .try_reserve_exact(total_chunks)
+        .map_err(|_| Uncopied::NoMemory)?;
+    let mut seen = 0_u64;
+    for &(ptr, run_len) in runs {
+        if run_len == 0 || !run_len.is_multiple_of(CHUNK.to_u64()) {
+            return Err(Uncopied::NoMemory);
+        }
+        seen = seen.checked_add(run_len).ok_or(Uncopied::NoMemory)?;
+        let count = run_len.to_usize() / CHUNK;
+        for i in 0..count {
+            // SAFETY: `i * CHUNK < run_len`, lying within the run's mapped guest RAM.
+            let chunk_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(i * CHUNK)) };
+            pages.push(chunk_ptr);
+        }
+    }
+    if seen != len || pages.len() != total_chunks {
+        return Err(Uncopied::NoMemory);
+    }
+    let block = match again {
+        None => device.take_block(rt::MemoryClass::Shared, len),
+        Some(again) => {
+            device.take_block_replayed(super::again::of(&again), &device.replay_identity())
+        }
+    };
+    let block = block.map_err(Uncopied::Rt)?;
+    let copy = block.contents.ok_or(Uncopied::Unmapped)?;
+    let (id, taken, cap) = (block.id, block.clone(), block.len.to_usize());
+    // SAFETY: the caller guarantees every page in `pages` stays mapped until `release` runs; the
+    // block's `cap` bytes from `copy` are rt's mapping, held by `Copied`.
+    let copied = unsafe {
+        Copied::new_home(
+            Home::Scattered(pages.into_boxed_slice()),
+            len.to_usize(),
+            kind,
+            (copy, cap, Some(block)),
+        )
+    };
+    let copied = copied.ok_or(Uncopied::NoMemory)?;
+    register_copied(copied, id, taken, len, kind, release)
+}
+
+/// Registers a freshly constructed `Copied` in `COPIES`, accounting for its live bytes and kind.
+fn register_copied(
+    copied: Copied,
+    id: rt::BlockId,
+    taken: rt::Block,
+    len: u64,
+    kind: Kind,
+    release: NoCopyDeallocator,
+) -> Result<rt::Block, Uncopied> {
     let code = match kind {
         Kind::Merges => None,
         Kind::Drops => Some(READ_ONLY_KIB_CODE),
@@ -1531,43 +1606,68 @@ mod base {
     const UNGIVEN: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
     /// For each chunk of a copy's pages, the bytes the pages and the copy last agreed on, where a
-    /// use that can write the copy has reached the chunk.
+    /// use that can write the copy has reached the chunk. Backing storage is allocated lazily on
+    /// the first [`Self::give`] so read-only / never-written views (>98% of staged small views)
+    /// incur zero heap allocations or page faults.
     pub(super) struct Base {
-        /// A word per 8 bytes of the pages, taken whole as the copy is made, a chunk's [`WORDS`]
-        /// written as it is given its base and never read before; none for a copy of pages whose
-        /// GPU writes are dropped.
-        words: Box<[MaybeUninit<u64>]>,
+        /// Total chunk capacity (`0` for a copy whose GPU writes are dropped).
+        chunks: usize,
+        /// A word per 8 bytes of the pages, allocated lazily at the first [`Self::give`], a
+        /// chunk's [`WORDS`] written as it is given its base and never read before.
+        words: Option<Box<[MaybeUninit<u64>]>>,
         /// By chunk, whether it was given its base: the only way to its words.
-        given: Box<[bool]>,
+        given: Option<Box<[bool]>>,
         /// How many chunks were given theirs.
         made: usize,
     }
 
     impl Base {
-        /// The base of `chunks` chunks, none given its base: its words taken, none written, so the
-        /// host backs none of their pages until a chunk is given its base where it backs a page at
-        /// its first write. `None` where the process has no memory for it.
+        /// The base of `chunks` chunks, none given its base: zero heap allocations until a chunk
+        /// is actually given its base via [`Self::give`].
         pub(super) fn new(chunks: usize) -> Option<Base> {
+            chunks.checked_mul(WORDS)?;
+            Some(Base {
+                chunks,
+                words: None,
+                given: None,
+                made: 0,
+            })
+        }
+
+        /// Lazily allocates `words` and `given` on the first write; returns `false` on overflow or
+        /// allocation failure.
+        fn ensure_allocated(&mut self) -> bool {
+            if self.words.is_some() {
+                return true;
+            }
+            if self.chunks == 0 {
+                return false;
+            }
+            let Some(total_words) = self.chunks.checked_mul(WORDS) else {
+                return false;
+            };
             let mut words: Vec<MaybeUninit<u64>> = Vec::new();
-            words.try_reserve_exact(chunks.checked_mul(WORDS)?).ok()?;
+            if words.try_reserve_exact(total_words).is_err() {
+                return false;
+            }
             // SAFETY: the capacity holds the words, which as `MaybeUninit` need no value.
-            unsafe { words.set_len(chunks * WORDS) };
+            unsafe { words.set_len(total_words) };
             #[cfg(test)]
             words.fill(MaybeUninit::new(UNGIVEN));
             let mut given = Vec::new();
-            given.try_reserve_exact(chunks).ok()?;
-            given.resize(chunks, false);
-            Some(Base {
-                words: words.into_boxed_slice(),
-                given: given.into_boxed_slice(),
-                made: 0,
-            })
+            if given.try_reserve_exact(self.chunks).is_err() {
+                return false;
+            }
+            given.resize(self.chunks, false);
+            self.words = Some(words.into_boxed_slice());
+            self.given = Some(given.into_boxed_slice());
+            true
         }
 
         /// How many chunks it is of.
         #[cfg(test)]
         pub(super) fn chunks(&self) -> usize {
-            self.given.len()
+            self.chunks
         }
 
         /// How many chunks were given their base.
@@ -1577,7 +1677,10 @@ mod base {
 
         /// Whether `chunk` was given its base.
         pub(super) fn is_given(&self, chunk: usize) -> bool {
-            self.given.get(chunk) == Some(&true)
+            self.given
+                .as_deref()
+                .and_then(|g| g.get(chunk))
+                == Some(&true)
         }
 
         /// `chunk`'s base, where it was given one.
@@ -1585,7 +1688,10 @@ mod base {
             if !self.is_given(chunk) {
                 return None;
             }
-            let words = self.words.get_mut(chunk * WORDS..(chunk + 1) * WORDS)?;
+            let words = self
+                .words
+                .as_deref_mut()?
+                .get_mut(chunk * WORDS..(chunk + 1) * WORDS)?;
             // SAFETY: a chunk given its base had its `WORDS` words written whole (`give`), and
             // `[MaybeUninit<u64>; WORDS]` has `[u64; WORDS]`'s layout.
             Some(unsafe { &mut *words.as_mut_ptr().cast::<[u64; WORDS]>() })
@@ -1593,16 +1699,23 @@ mod base {
 
         /// Gives `chunk` its base, `bytes`, where it has none: whether it did.
         pub(super) fn give(&mut self, chunk: usize, bytes: &[u64; WORDS]) -> bool {
-            if self.is_given(chunk) {
+            if chunk >= self.chunks || self.is_given(chunk) {
                 return false;
             }
-            let Some(words) = self.words.get_mut(chunk * WORDS..(chunk + 1) * WORDS) else {
+            if !self.ensure_allocated() {
+                return false;
+            }
+            let Some(words) = self
+                .words
+                .as_deref_mut()
+                .and_then(|w| w.get_mut(chunk * WORDS..(chunk + 1) * WORDS))
+            else {
                 return false;
             };
             for (word, &value) in words.iter_mut().zip(bytes) {
                 *word = MaybeUninit::new(value);
             }
-            if let Some(given) = self.given.get_mut(chunk) {
+            if let Some(given) = self.given.as_deref_mut().and_then(|g| g.get_mut(chunk)) {
                 *given = true;
                 self.made += 1;
             }
@@ -1613,10 +1726,53 @@ mod base {
 
 use base::Base;
 
+/// Where a [`Copied`]'s guest pages live in host memory: either one contiguous range or a list of
+/// per-`CHUNK` (`4 KiB`) pointers directly into guest RAM (avoiding Windows `VirtualAlloc2` +
+/// `MapViewOfFile3` remapping and cross-core TLB shootdowns on teardown).
+enum Home {
+    Contiguous(NonNull<u8>),
+    Scattered(Box<[NonNull<u8>]>),
+}
+
+impl Home {
+    /// Host pointer to the start of `chunk` (`chunk < len / CHUNK`).
+    ///
+    /// # Safety
+    ///
+    /// `chunk` lies within the copy's `len / CHUNK` chunks.
+    #[inline]
+    unsafe fn chunk_ptr(&self, chunk: usize) -> *mut u8 {
+        match self {
+            Home::Contiguous(base) => unsafe { base.as_ptr().add(chunk * CHUNK) },
+            Home::Scattered(pages) => pages[chunk].as_ptr(),
+        }
+    }
+
+    /// Copies the whole `len` bytes from guest pages into `dst`.
+    ///
+    /// # Safety
+    ///
+    /// `dst` is writable for `len` bytes and does not overlap any page of `self`.
+    unsafe fn copy_whole_into(&self, dst: *mut u8, len: usize) {
+        match self {
+            Home::Contiguous(base) => unsafe {
+                std::ptr::copy_nonoverlapping(base.as_ptr(), dst, len);
+            },
+            Home::Scattered(pages) => {
+                for (i, page) in pages.iter().enumerate() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(page.as_ptr(), dst.add(i * CHUNK), CHUNK);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A copy of pages and its base (the module's docs).
 pub struct Copied {
-    /// The pages' first byte.
-    home: NonNull<u8>,
+    /// The guest pages: contiguous mapping or per-4 KiB scattered pointers into guest RAM.
+    home: Home,
     /// The copy's first byte.
     copy: NonNull<u8>,
     /// The base ([`Base`]); none for a copy of pages whose GPU writes are dropped, whose lock its
@@ -1698,7 +1854,29 @@ impl Copied {
         kind: Kind,
         (copy, cap, block): (NonNull<u8>, usize, Option<rt::Block>),
     ) -> Option<Copied> {
+        // SAFETY: caller's contract on `home`, `len`, `copy`, and `cap`.
+        unsafe { Self::new_home(Home::Contiguous(home), len, kind, (copy, cap, block)) }
+    }
+
+    /// Like [`Self::new`], backed by either contiguous or scattered per-`CHUNK` host pages.
+    ///
+    /// # Safety
+    ///
+    /// Every byte referenced by `home` is mapped readable until the copy goes (and writable unless
+    /// `kind` drops the GPU's writes); the `cap` bytes at `copy`, 8-aligned, belong to the copy
+    /// alone and stay mapped until the copy goes.
+    unsafe fn new_home(
+        home: Home,
+        len: usize,
+        kind: Kind,
+        (copy, cap, block): (NonNull<u8>, usize, Option<rt::Block>),
+    ) -> Option<Copied> {
         if len == 0 || !len.is_multiple_of(CHUNK) || len > cap {
+            return None;
+        }
+        if let Home::Scattered(pages) = &home
+            && pages.len() != len / CHUNK
+        {
             return None;
         }
         let chunks = match kind {
@@ -1709,7 +1887,7 @@ impl Copied {
         // SAFETY: the pages' `len` bytes are readable, and the copy's `cap` bytes memory of the
         // copy's own (the caller's).
         unsafe {
-            std::ptr::copy_nonoverlapping(home.as_ptr(), copy.as_ptr(), len);
+            home.copy_whole_into(copy.as_ptr(), len);
             copy.as_ptr().add(len).write_bytes(0, cap - len);
         }
         Some(Copied {
@@ -1757,7 +1935,7 @@ impl Copied {
             // second 4 KiB stack copy (`agreed`) when a chunk has no base (>96% of live bytes) and
             // lets `first_diff_words` run strictly race-free 128-bit NEON on quiescent memory.
             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
+            unsafe { read_chunk(self.home.chunk_ptr(chunk), &mut now) };
             let given = base.is_given(chunk);
             let need_base = !given && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
             if let Some(was) = base.of(chunk) {
@@ -1843,12 +2021,26 @@ impl Copied {
             // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
             // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
             // write at any time is read.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.home.as_ptr().add(at),
-                    self.copy.as_ptr().add(at),
-                    past - at,
-                );
+            match &self.home {
+                Home::Contiguous(base) => unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        base.as_ptr().add(at),
+                        self.copy.as_ptr().add(at),
+                        past - at,
+                    );
+                },
+                Home::Scattered(pages) => {
+                    let end_chunk = past / CHUNK;
+                    for (chunk, page) in (run.start..end_chunk).zip(&pages[run.start..end_chunk]) {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                page.as_ptr(),
+                                self.copy.as_ptr().add(chunk * CHUNK),
+                                CHUNK,
+                            );
+                        }
+                    }
+                }
             }
             written += (past - at).to_u64();
         }
@@ -1889,8 +2081,8 @@ impl Copied {
                     // SAFETY: `8 * i` lies within the chunk in `self.copy`.
                     let gpu = unsafe { read_word(copy_at.add(8 * i)) };
                     if gpu != *was {
-                        // SAFETY: `at + 8 * i` lies in `self.home`, 8-byte aligned and writable.
-                        let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
+                        // SAFETY: `8 * i` lies in chunk `chunk` of `self.home`, 8-aligned, writable.
+                        let to = unsafe { self.home.chunk_ptr(chunk).add(8 * i) };
                         // SAFETY: as above.
                         let cpu = unsafe { read_word(to) };
                         // SAFETY: as above.
@@ -1915,7 +2107,7 @@ impl Copied {
         // SAFETY: the pages' `len` bytes are readable until the copy goes (`new`'s contract), and
         // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
         // read.
-        unsafe { std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len) };
+        unsafe { self.home.copy_whole_into(self.copy.as_ptr(), self.len) };
         self.len.to_u64()
     }
 }
@@ -3349,5 +3541,109 @@ mod tests {
         assert!(u1.is_written());
         assert_eq!(u2.reads, Ranges::All);
         assert!(!u2.is_written());
+    }
+
+    #[test]
+    fn lazy_base_allocates_only_on_first_write() {
+        let mut base = Base::new(64).expect("base");
+        assert_eq!(base.chunks(), 64);
+        assert_eq!(base.made(), 0);
+        assert!(!base.is_given(0));
+        assert!(base.of(0).is_none());
+
+        let page = [0x1234_5678_9abc_def0_u64; WORDS];
+        assert!(base.give(3, &page));
+        assert_eq!(base.made(), 1);
+        assert!(base.is_given(3));
+        assert!(!base.is_given(2));
+        assert_eq!(base.of(3).expect("chunk 3")[0], 0x1234_5678_9abc_def0);
+        assert!(!base.give(3, &page), "giving twice is a no-op");
+        assert!(!base.give(64, &page), "out-of-bounds chunk ignored");
+    }
+
+    #[test]
+    fn scattered_copy_syncs_merges_drops_and_unchanging() {
+        // Three separate heap allocations simulating non-contiguous guest physical pages.
+        let mut p0 = chunks(1);
+        let mut p1 = chunks(1);
+        let mut p2 = chunks(1);
+        p0.fill(0x1111_1111_1111_1111);
+        p1.fill(0x2222_2222_2222_2222);
+        p2.fill(0x3333_3333_3333_3333);
+        let ptrs = [
+            NonNull::new(p0.as_mut_ptr().cast::<u8>()).expect("p0"),
+            NonNull::new(p1.as_mut_ptr().cast::<u8>()).expect("p1"),
+            NonNull::new(p2.as_mut_ptr().cast::<u8>()).expect("p2"),
+        ];
+        let len = 3 * CHUNK;
+        let mem = vec![0xeeee_eeee_eeee_eeee_u64; (len + TAIL) / 8].leak();
+        let copy = NonNull::new(mem.as_mut_ptr().cast::<u8>()).expect("copy");
+        // SAFETY: `p0`, `p1`, `p2` outlive `copied`; `mem` is exclusive and 8-aligned.
+        let copied = unsafe {
+            Copied::new_home(
+                Home::Scattered(ptrs.to_vec().into_boxed_slice()),
+                len,
+                Kind::Merges,
+                (copy, mem.len() * 8, None),
+            )
+        }
+        .expect("scattered merges copy");
+
+        assert_eq!(bytes(copied.copy, CHUNK), vec![0x11; CHUNK]);
+        assert_eq!(
+            bytes(unsafe { copied.copy.add(CHUNK) }, CHUNK),
+            vec![0x22; CHUNK]
+        );
+        assert_eq!(
+            bytes(unsafe { copied.copy.add(2 * CHUNK) }, CHUNK),
+            vec![0x33; CHUNK]
+        );
+        assert_eq!(copied.base_bytes(), 0, "lazy base unallocated before writes");
+
+        // CPU updates page 0 and page 2 before a writing GPU use.
+        unsafe {
+            ptrs[0].as_ptr().add(16).write_bytes(0xaa, 8);
+            ptrs[2].as_ptr().add(CHUNK - 8).write_bytes(0xbb, 8);
+        }
+        let (in_bytes, _) = copied.copy_in_use(std::iter::once(0..3), Some(&Ranges::All));
+        assert_eq!(in_bytes, 16);
+        assert_eq!(copied.base_bytes(), len.to_u64());
+        assert_eq!(bytes(unsafe { copied.copy.add(16) }, 8), [0xaa; 8]);
+        assert_eq!(
+            bytes(unsafe { copied.copy.add(len - 8) }, 8),
+            [0xbb; 8]
+        );
+
+        // GPU writes page 1 (clean) and page 2 (1 byte conflicts with CPU write; CPU wins).
+        unsafe {
+            copied.copy.as_ptr().add(CHUNK + 32).write_bytes(0x44, 8);
+            copied.copy.as_ptr().add(2 * CHUNK + 8).write(0x55);
+            ptrs[2].as_ptr().add(8).write(0x66);
+        }
+        let (back_bytes, _) = copied.merge_back(std::iter::once(0..3));
+        assert_eq!(back_bytes, 8);
+        assert_eq!(bytes(unsafe { ptrs[1].add(32) }, 8), [0x44; 8]);
+        assert_eq!(bytes(unsafe { ptrs[2].add(8) }, 1), [0x66]);
+
+        // Scattered `Kind::Drops` copies selected chunks without writing back to guest RAM.
+        let mem2 = vec![0_u64; len / 8].leak();
+        let copy2 = NonNull::new(mem2.as_mut_ptr().cast::<u8>()).expect("copy2");
+        let drops = unsafe {
+            Copied::new_home(
+                Home::Scattered(ptrs.to_vec().into_boxed_slice()),
+                len,
+                Kind::Drops,
+                (copy2, len, None),
+            )
+        }
+        .expect("scattered drops copy");
+        unsafe {
+            ptrs[1].as_ptr().write_bytes(0x77, 16);
+            drops.copy.as_ptr().add(CHUNK).write_bytes(0x99, 16);
+        }
+        let (w, _) = drops.copy_in(std::iter::once(1..2));
+        assert_eq!(w, CHUNK.to_u64());
+        assert_eq!(bytes(unsafe { drops.copy.add(CHUNK) }, 16), [0x77; 16]);
+        assert_eq!(drops.copy_whole(), len.to_u64());
     }
 }

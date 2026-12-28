@@ -46,6 +46,27 @@ pub type ViewImports<P> = Arc<
 /// over the view at that address goes, and its [`KnownSwitch`].
 pub type ViewImport = (u64, Box<dyn FnOnce() + Send>, KnownSwitch);
 
+/// A platform's import of a scattered multi-run pages block's view directly from guest RAM runs
+/// (`(ptr, len)` per contiguous host RAM run) into a Shared suballocator copy block known to the
+/// device, avoiding host VM remapping (`VirtualAlloc2`/`MapViewOfFile3`) and TLB shootdowns
+/// ([`ApiPlatform::view_run_imports`]).
+pub type ViewRunImports<P> = Arc<
+    dyn Fn(
+            &<P as Platform>::Device,
+            &[(HostPtr, u64)],
+            u64,
+            PagesAccess,
+            Box<dyn FnOnce() + Send>,
+        ) -> Option<ViewRunImport>
+        + Send
+        + Sync,
+>;
+
+/// Result of [`ViewRunImports`]: the import's GPU address, the contiguous Shared copy host address
+/// keyed in `KnownBlocks` for pinned `BUFFER_OVER_PAGES` buffers, what forgets the block, and its
+/// [`KnownSwitch`].
+pub type ViewRunImport = (u64, HostPtr, Box<dyn FnOnce() + Send>, KnownSwitch);
+
 /// What switches a platform's known import of a pages block's view ([`ViewImports`]) between
 /// known and not, the import kept either way: `false` forgets the block for now, so no buffer
 /// pinned at an address in it is made in it, and `true` knows it again at its address. It answers
@@ -329,6 +350,15 @@ pub trait ApiPlatform: Platform {
     /// (`graphics::decode::surface_pages`, "Addresses the host gives"). `None` by default, where
     /// the host picks the address and the platform keeps a pin anywhere.
     fn view_imports(&self) -> Option<ViewImports<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Optional scattered multi-run import path ([`ViewRunImports`]) that copies non-contiguous
+    /// guest RAM runs directly into a known Shared suballocator block without remapping host VM.
+    fn view_run_imports(&self) -> Option<ViewRunImports<Self>>
     where
         Self: Sized,
     {

@@ -187,7 +187,7 @@ impl<P: Platform> SurfaceViews<P> {
         if self.cache.holds(view) {
             return Vec::new();
         }
-        let kinds = (p.known, p.access, p.switch.clone());
+        let kinds = (p.known, p.access, p.switch.clone(), p.staged);
         let (runs, view, import) = (p.runs.clone(), view.clone(), import.clone_ref());
         let evicted = self.cache_view(runs, view, Some(import), kinds);
         self.cache.rise();

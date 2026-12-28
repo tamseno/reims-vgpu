@@ -242,7 +242,7 @@ impl<P: Platform> Cache<P> {
         &mut self,
         turn: Turn,
         import: P::Buffer,
-        (known, switch): (bool, Option<KnownSwitch>),
+        (known, switch, staged): (bool, Option<KnownSwitch>, bool),
     ) -> Option<(P::Buffer, Option<KnownSwitch>)> {
         let Some(cached) = (self.by_turn.get_mut(&turn)).filter(|c| c.import.is_none()) else {
             return Some((import, switch));
@@ -251,6 +251,7 @@ impl<P: Platform> Cache<P> {
         cached.dropped = false;
         cached.known = known;
         cached.switch = switch;
+        cached.staged = staged;
         self.imported.insert(turn);
         self.kept.imports = self.kept.imports.saturating_add(1);
         None

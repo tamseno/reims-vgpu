@@ -111,8 +111,10 @@ pub use blit::RtBlitEncoder;
 #[cfg(target_os = "linux")]
 pub use buffer::import_host_block;
 pub use buffer::{
-    KnownBlocks, RestoreFence, RtBuffer, holds_at_its_pitch, import_known, pages_memory_kind,
+    KnownBlocks, RestoreFence, RtBuffer, holds_at_its_pitch, import_known, import_known_runs,
+    pages_memory_kind,
 };
+pub use rt::Block as RtBlock;
 pub use command::RtCommandBuffer;
 pub use compute::RtComputeEncoder;
 pub use descriptor::{RateMapFields, RecordedPassDescriptor, TextureFields};
