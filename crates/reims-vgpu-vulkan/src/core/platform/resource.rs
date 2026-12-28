@@ -74,6 +74,11 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
     /// the last, which brings the range alone to its GPU copy. A `didModifyRange:` may bring more
     /// of a buffer the GPU wrote nothing of, as an AMD Mac's does.
     fn did_modify_range_only(&self, range: NsRange);
+    /// A finished upload chunk. Unlike a normal range notification, the bytes
+    /// are final and the uploader holds them unchanged until the GPU is done.
+    fn upload_written(&self, range: NsRange) {
+        self.did_modify_range_only(range);
+    }
     /// No Metal counterpart: whether a command may have written the GPU's own copy of a `Managed`
     /// buffer, from which on a `didModifyRange:` brings the range alone. A buffer made again for a
     /// VM that comes back is a new one, which a use for writing has it be so again.

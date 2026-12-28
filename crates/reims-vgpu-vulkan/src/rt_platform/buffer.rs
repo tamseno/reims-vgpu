@@ -1679,7 +1679,7 @@ pub enum BlockHolds {
 
 #[cfg(test)]
 thread_local! {
-    /// Each block [`take`] took on this thread, in order: its class, and whether rt says it is for
+    /// Each block [`take`] or [`take_managed_copy`] took here: its class, and whether rt says it is for
     /// buffers alone (`BlockInfo::buffers_only`). A buffer keeps its block's memory once the
     /// block's last handle goes, but rt then answers nothing of the block by its number, and never
     /// names a Managed buffer's device copy's (the tests').
@@ -1740,8 +1740,18 @@ fn take_managed_copy(
     length: u64,
 ) -> Result<rt::Block, NilCause> {
     match device.rt().take_rebar_block(length) {
-        Ok(Some(block)) => Ok(block),
-        Ok(None) => take(device, sel, rt::MemoryClass::Private, length, BlockHolds::Buffers),
+        Ok(Some(block)) => {
+            #[cfg(test)]
+            TAKEN_HERE.with_borrow_mut(|taken| taken.push((block.class, block.buffers_only)));
+            Ok(block)
+        }
+        Ok(None) => take(
+            device,
+            sel,
+            rt::MemoryClass::Private,
+            length,
+            BlockHolds::Buffers,
+        ),
         Err(error) => Err(rt_refused_nil(sel, &error)),
     }
 }
@@ -3129,7 +3139,10 @@ pub unsafe fn import_known_runs(
         }))))
     };
     let (kind, why) = if access.read_only() {
-        (Kind::of(access), "scattered pages whose GPU writes are dropped")
+        (
+            Kind::of(access),
+            "scattered pages whose GPU writes are dropped",
+        )
     } else {
         (Kind::Merges, "a scattered small guest pages view")
     };
@@ -3373,7 +3386,7 @@ pub fn pages_memory_kind() -> Option<&'static str> {
 impl RtObj<RtBuffer> {
     /// `range` of the buffer changed, and with `only` no other byte: `didModifyRange:`
     /// ([`Buffer::did_modify_range`]) and [`Buffer::did_modify_range_only`].
-    fn modified(&self, range: NsRange, only: bool) {
+    fn modified(&self, range: NsRange, only: bool, upload: bool) {
         let recorded_call = crate::recorder::rec_call!("didModifyRange:", self, range);
         if self.storage_mode() == MANAGED {
             // The bytes rt's copy may read: the range, or the whole buffer.
@@ -3394,6 +3407,11 @@ impl RtObj<RtBuffer> {
             {
                 super::copied::modified(copied, self.rt().offset(), named.clone());
             }
+            // rt can write immediately to an exclusively held ReBAR copy.
+            // Ordinary names are still writable until the first consuming commit.
+            // Hold the second handle for that notification so rt records a pending
+            // range. Only a completed upload on directly accessible pages is final.
+            let _pending = (!upload || self.copied.is_some()).then(|| self.rt().clone());
             let told = match only {
                 true => self
                     .rt()
@@ -3754,14 +3772,18 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
     /// recorder first writes each chunk of the bytes rt may read that differs from what the
     /// stream last recorded ([`crate::recorder::before_modify`]).
     fn did_modify_range(&self, range: NsRange) {
-        self.modified(range, false);
+        self.modified(range, false, false);
     }
 
     /// As [`did_modify_range`](Self::did_modify_range), of the range alone (rt's
     /// `Buffer::did_modify_range_only`). A stream holds it as a `didModifyRange:`, whose player
     /// may copy bytes past the range, which nothing changed.
     fn did_modify_range_only(&self, range: NsRange) {
-        self.modified(range, true);
+        self.modified(range, true, false);
+    }
+
+    fn upload_written(&self, range: NsRange) {
+        self.modified(range, true, true);
     }
 
     /// rt's `Buffer::device_copy_written`.

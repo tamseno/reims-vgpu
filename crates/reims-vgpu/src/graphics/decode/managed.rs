@@ -730,7 +730,7 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// A command buffer's `UPLOADS_WRITTEN` records, `written`, as it begins: the platform's
     /// `didModifyRange:` of each buffer's bytes from its start, and of no other
-    /// (`Buffer::did_modify_range_only`: the bundle wrote nothing past them), which brings them to
+    /// (`Buffer::upload_written`: the bundle finished these bytes), which brings them to
     /// its GPU copy by the buffer's commit, at once, as the buffer's own chunks are used by no
     /// command buffer committed before it (the module doc). A buffer whose create the host refused
     /// holds nothing to bring over ([`super::refused`]). A record of an object that is no `Managed`
@@ -762,7 +762,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             let (obj_id, range) = (w.buffer_obj_id, NsRange::new(0, w.length));
             match refusing(|| {
-                buffer.did_modify_range_only(range);
+                buffer.upload_written(range);
                 Ok(())
             }) {
                 Ok(()) => {
