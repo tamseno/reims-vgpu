@@ -1350,6 +1350,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             }
             let control = Arc::new(GraphicsControl {
                 decoders: decoder.decoders(),
+                library_files: (P::is_process(&platform)
+                    && !config.loads_snapshot
+                    && !reims_vgpu_vulkan::recorder::on())
+                .then(std::sync::OnceLock::new),
                 device: gpu_device,
                 vt: Arc::downgrade(&vt),
                 presents,
@@ -3020,6 +3024,8 @@ struct GraphicsControl<P: ApiPlatform> {
     /// The decoder's state, which each message's decoder is made over, and which a doorbell's
     /// thread's answer reads with no decoder made ([`Self::answer_command_buffer`]).
     decoders: Decoders<P>,
+    /// The VM's verified large libraries. A snapshot already has its own records.
+    library_files: Option<std::sync::OnceLock<Option<decode::LibraryFiles>>>,
     /// The GPU device it drives.
     device: P::Device,
     /// The host's side of VideoToolbox's paravirtual path, which the device's [`CallbackHost`]
@@ -6633,7 +6639,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
 
     /// A library lookup from ring 0, answered at once: a hit binds the library's new id to the
     /// library the device keeps under its key, and no bytes cross.
-    fn lookup_library(&self, poster: &CompletionPoster, message: &[u8]) {
+    fn lookup_library(self: &Arc<Self>, poster: &CompletionPoster, message: &[u8]) {
         let (seqno, status) = entry::run(|| self.sender(poster, message).lookup_library(message));
         let (obj_id, size) = RgfxLibraryLookup::read_from_prefix(message)
             .map_or((0, 0), |(m, _)| (m.obj_id, m.slice_size));
@@ -6646,6 +6652,29 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         );
         if let Some(seqno) = seqno {
             poster.post(complete(seqno, status).as_bytes());
+            if let Some(files) = &self.library_files {
+                files.get_or_init(|| {
+                    let (epoch, budget) = self.decoder().library_epoch();
+                    let weak = Arc::downgrade(self);
+                    decode::LibraryFiles::start(budget, move |key, bytes| {
+                        let Some(me) = weak.upgrade() else {
+                            return false;
+                        };
+                        if me.decoder().library_epoch().0 != epoch {
+                            return false;
+                        }
+                        entry::run(|| {
+                            let result = refusing(|| Ok(me.device.new_library(&bytes)));
+                            let Ok(Ok(Some(library))) = result else {
+                                return true;
+                            };
+                            let _carried = me.reset_gate.read();
+                            me.decoder()
+                                .warm_library(epoch, key, bytes.len() as u64, &library)
+                        })
+                    })
+                });
+            }
         }
     }
 
@@ -7122,15 +7151,15 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     fn make(&self, job: LibraryJob<P>, poster: &CompletionPoster) {
         entry::run(|| {
             let (obj_id, seqno) = (job.obj_id, job.seqno);
-            let made = match refusing(|| Ok(make_library::<P>(&self.device, &job))) {
-                Ok(made) => made,
-                Err(raise) => MadeLibrary::refused(job, raise.to_string()),
+            let (made, bytes) = match refusing(|| Ok(make_library::<P>(&self.device, &job))) {
+                Ok(made) => (made, Some(job.bytes)),
+                Err(raise) => (MadeLibrary::refused(job, raise.to_string()), None),
             };
             let reason = made.refusal().map(str::to_owned);
             // A reset waits for the store ([`Self::reset_gate`]).
-            let status = {
+            let (status, key) = {
                 let _carried = self.reset_gate.read();
-                self.decoder().finish_library(made)
+                self.decoder().finish_library_and_key(made)
             };
             if status != RGFX_STATUS_OK {
                 let reason = reason.as_deref().unwrap_or("it was cancelled");
@@ -7140,6 +7169,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 );
             }
             poster.post(complete(seqno, status).as_bytes());
+            if let (Some(key), Some(bytes), Some(files)) = (key, bytes, &self.library_files)
+                && let Some(Some(writer)) = files.get()
+            {
+                writer.offer(key, bytes);
+            }
         });
     }
 

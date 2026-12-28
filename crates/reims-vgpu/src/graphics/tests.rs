@@ -13982,6 +13982,66 @@ fn a_reset_with_its_control_thread_held_releases_a_wait_for_a_buffer_never_taken
     reset_done(&device);
 }
 
+/// A validated library prepared ahead has no id. Only a matching lookup can
+/// acquire one, and a reset invalidates a pending warmup just like an ordinary make.
+#[test]
+fn a_warm_library_is_released_and_scoped_to_its_boot() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let (bytes, key) = keyed_metallib();
+    let decoder = device.control.decoder();
+    let (epoch, _) = decoder.library_epoch();
+    let library = device
+        .control
+        .device
+        .new_library(&bytes)
+        .expect("made")
+        .expect("library");
+    assert!(decoder.warm_library(epoch, key, bytes.len() as u64, &library));
+    assert_eq!(device.decoder_object_count(), 0);
+    let mut guest = Guest::new(&device);
+    assert_eq!(
+        answered(
+            &device,
+            &mut guest,
+            library_lookup(obj(1, 10), bytes.len() + 1, key)
+        ),
+        RGFX_STATUS_NOT_FOUND
+    );
+    assert_eq!(
+        answered(
+            &device,
+            &mut guest,
+            library_lookup(obj(1, 11), bytes.len(), key)
+        ),
+        RGFX_STATUS_OK
+    );
+    assert_eq!(library_makes(&platform), 1);
+    device.reset();
+    reset_done(&device);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    // Empty object tables precede clearing the library cache. Enter through the
+    // same gate as the worker so we observe the entire reset.
+    let carried = device.control.reset_gate.read();
+    assert!(
+        !device
+            .control
+            .decoder()
+            .warm_library(epoch, key, bytes.len() as u64, &library)
+    );
+    drop(carried);
+    let mut guest = Guest::new(&device);
+    assert_eq!(
+        answered(
+            &device,
+            &mut guest,
+            library_lookup(obj(1, 10), bytes.len(), key)
+        ),
+        RGFX_STATUS_NOT_FOUND
+    );
+}
+
 /// A library create taken before a reset whose make finishes after it leaves nothing the
 /// rebooted guest meets: no object, and a lookup of its key misses, as on a new device
 #[test]

@@ -298,7 +298,9 @@ pub(crate) use library::verified_key as test_key;
 #[cfg(test)]
 pub(crate) use library::whole_key as test_whole_key;
 use library::{Libraries, LibraryRef};
-pub(crate) use library::{LibraryJob, LibraryStart, MadeLibrary, complete, make_library};
+pub(crate) use library::{
+    LibraryFiles, LibraryJob, LibraryStart, MadeLibrary, complete, make_library,
+};
 use managed::{STORAGE_MODE_MANAGED, storage_mode};
 pub(crate) use pipeline_key::PipelineKey;
 pub(crate) use region_stretch::Unit;

@@ -53,6 +53,10 @@ use super::record::Record;
 use super::tables::Entry;
 use super::{DecodeError, GraphicsDecoder, Handled, ObjHandle, read};
 
+mod disk;
+mod warm;
+pub(crate) use warm::LibraryFiles;
+
 /// A library's content key ([`RgfxLibraryLookup`]).
 pub(crate) type LibraryKey = [u8; 32];
 
@@ -638,6 +642,31 @@ fn keyed(flags: u32, key: LibraryKey) -> Option<LibraryKey> {
     (flags & RGFX_LIBRARY_FLAG_KEYED != 0).then_some(key)
 }
 
+/// Capacity when a chunk grows the library from `at` bytes to `came`. The first chunk reserves
+/// only its own length. Later ones can reserve up to twice what has arrived, so the entire
+/// library fits as soon as half has arrived. Until then stop short of halfway, so the chunk
+/// crossing it gets to make that reservation. This keeps the largest reallocation off the
+/// last chunk, whose answer the guest waits for, even for 9 or 17 equal chunks.
+///
+/// If the extra reservation would exhaust the unfinished libraries' budget, keep the previous
+/// growth rule. The last chunk leaves that budget altogether.
+fn chunk_capacity(at: usize, came: usize, stated: usize, room: u64) -> usize {
+    if at == 0 || came == stated {
+        return came;
+    }
+    let bound = came.saturating_mul(2);
+    let target = if bound >= stated {
+        stated
+    } else {
+        bound.min((stated - 1) / 2)
+    };
+    if target as u64 > room {
+        came.max(at.saturating_mul(2)).min(stated)
+    } else {
+        target
+    }
+}
+
 /// The bytes of the libraries whose chunks are still coming, by library id. A process may leave a
 /// library unfinished, so the memory they hold together is bounded: past `most`, a library's
 /// bytes are not kept.
@@ -914,12 +943,13 @@ impl<P: Platform> GraphicsDecoder<P> {
                         .is_some_and(|end| end <= m.total_length)
             })
             .map(|mut bytes| {
-                // Copied once, straight behind what came: at most twice that, and never past the
-                // stated length, which the check above holds the chunk within.
+                // Append directly, reserving at most twice the bytes received including this
+                // chunk, and never past the stated length checked above.
                 let (at, came) = (bytes.len(), bytes.len() + len);
                 if came > bytes.capacity() {
                     let stated = usize::try_from(m.total_length).unwrap_or(usize::MAX);
-                    bytes.reserve_exact(came.max(at.saturating_mul(2)).min(stated) - at);
+                    let capacity = chunk_capacity(at, came, stated, chunks.most - chunks.held);
+                    bytes.reserve_exact(capacity - at);
                 }
                 bytes.resize(came, 0);
                 self.region.read_into(m.region_offset, &mut bytes[at..]);
@@ -950,6 +980,12 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// device was reset since its create was prepared: the rebooted guest's lookups then miss, as
     /// on a new device. Its `COMPLETE` status.
     pub(crate) fn finish_library(&self, made: MadeLibrary<P>) -> u32 {
+        self.finish_library_and_key(made).0
+    }
+
+    /// The only creates worth saving for another boot are live, successfully bound
+    /// libraries under a verified key. A duplicate or a cancelled create saves nothing.
+    pub(crate) fn finish_library_and_key(&self, made: MadeLibrary<P>) -> (u32, Option<LibraryKey>) {
         made.slot.fill(made.library.as_ref());
         let mut libraries = self.shared.libraries.lock();
         let live =
@@ -958,7 +994,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             libraries.making.remove(&made.obj_id);
         }
         let Some(library) = made.library else {
-            return RGFX_STATUS_REFUSED;
+            return (RGFX_STATUS_REFUSED, None);
         };
         let cached = made.resets == libraries.resets
             && (made.key)
@@ -976,7 +1012,33 @@ impl<P: Platform> GraphicsDecoder<P> {
                 libraries.cached.insert(made.obj_id, key);
             }
         }
-        RGFX_STATUS_OK
+        let key = made
+            .key
+            .filter(|&(_, size)| live && cached && size >= 8 << 20);
+        (RGFX_STATUS_OK, key.map(|(key, _)| key))
+    }
+
+    /// A warm entry can occupy unused released space, never displace a running
+    /// application's library, acquire a guest id or cross a reset.
+    pub(crate) fn warm_library(
+        &self,
+        epoch: u64,
+        key: LibraryKey,
+        size: u64,
+        library: &P::Library,
+    ) -> bool {
+        let mut tables = self.shared.libraries.lock();
+        let current = tables.resets == epoch;
+        let cache = &mut tables.cache;
+        if current && size <= cache.budget.saturating_sub(cache.released_bytes) {
+            cache.insert(key, size, library, false);
+        }
+        current
+    }
+
+    pub(crate) fn library_epoch(&self) -> (u64, u64) {
+        let tables = self.shared.libraries.lock();
+        (tables.resets, tables.cache.budget)
     }
 
     /// A library create carried out at once, as the device's host runs its three steps
@@ -1228,6 +1290,35 @@ pub(crate) mod tests {
         assert!(cache.take(&b, 40).is_some());
     }
 
+    /// The bundle streams equal chunks with a possibly short last one. In streams of at
+    /// least three chunks, the allocation holds the whole library once half has arrived.
+    #[test]
+    fn a_streamed_library_has_room_for_its_tail_by_halfway() {
+        const CHUNK: usize = 2 << 20;
+        for count in [3, 4, 5, 8, 9, 10, 11, 14, 16, 17, 32, 33] {
+            for last in [1, CHUNK / 2, CHUNK - 1, CHUNK] {
+                let total = (count - 1) * CHUNK + last;
+                let mut capacity = 0;
+                for at in (0..total).step_by(CHUNK) {
+                    let came = (at + CHUNK).min(total);
+                    if came > capacity {
+                        assert_ne!(came, total, "the last chunk of {total} bytes grew");
+                        capacity = chunk_capacity(at, came, total, u64::MAX);
+                    }
+                    assert!((came..=total.min(2 * came)).contains(&capacity));
+                    if 2 * came >= total {
+                        assert_eq!(capacity, total);
+                    }
+                }
+            }
+        }
+        // A first chunk, little room left, a last chunk and an untrusted length.
+        assert_eq!(chunk_capacity(0, 64, 128, 256), 64);
+        assert_eq!(chunk_capacity(64, 128, 256, 160), 128);
+        assert_eq!(chunk_capacity(64, 128, 128, 0), 128);
+        assert_eq!(chunk_capacity(64, 96, usize::MAX, u64::MAX), 192);
+    }
+
     /// The bytes kept of a library's chunks are what came, not the length the chunks state,
     /// which nothing bounds before they come: a first chunk of 64 bytes of a library said to be
     /// 2^40 bytes long keeps 64 bytes, and each later chunk grows them to at most twice what came,
@@ -1280,6 +1371,21 @@ pub(crate) mod tests {
         let (len, capacity) = kept(30).unwrap();
         assert_eq!(len, 96);
         assert!(capacity <= 2 * len, "{capacity} kept for 96 bytes");
+
+        // 9, 14 and 17 chunks, including a short tail. The last append fits in place.
+        for (step, size) in [(12u64, 100u64), (7, 98), (6, 100)] {
+            let last = (size - 1) / step * step;
+            for at in (0..last).step_by(step as usize) {
+                assert_eq!(dec.take_library_chunk(&chunk(33, at, step, size)), Ok(None));
+            }
+            assert_eq!(kept(33), Some((last as usize, size as usize)));
+            let whole = dec
+                .take_library_chunk(&chunk(33, last, size - last, size))
+                .unwrap()
+                .unwrap();
+            assert_eq!(whole, air[..size as usize]);
+            assert_eq!(kept(33), None);
+        }
 
         // The whole of a library: never past its length.
         assert_eq!(dec.take_library_chunk(&chunk(31, 0, 64, 100)), Ok(None));
