@@ -505,6 +505,46 @@ fn memfd_backend(mem: &str, ctx: &Ctx) -> String {
     )
 }
 
+/// Whether WHPX disables `SeparateSecurityDomain` (`ssd=off`) to avoid per-VM-exit speculative
+/// execution barrier flushes (IBPB/IBRS). Enabled by default; set `REIMS_CTL_WHPX_SSD=1` to
+/// restore `SeparateSecurityDomain`.
+fn whpx_ssd_off() -> bool {
+    static SSD_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SSD_OFF.get_or_init(|| {
+        std::env::var_os("REIMS_CTL_WHPX_SSD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+fn whpx_accel(nested_virt_off: bool, ssd_off: bool) -> &'static str {
+    match (nested_virt_off, ssd_off) {
+        (true, true) => "whpx,nested-virt=off,ssd=off",
+        (true, false) => "whpx,nested-virt=off",
+        (false, true) => "whpx,ssd=off",
+        (false, false) => "whpx",
+    }
+}
+
+/// Whether qcow2 disks on Windows enable an 8 MiB refcount cache alongside the 32 MiB L2 cache.
+/// A 64 KiB block of 16-bit refcounts covers 2 GiB of host clusters, so QEMU's 4-cluster
+/// (256 KiB = 8 GiB) fallback thrashes metadata on larger images; 8 MiB covers 256 GiB, matching
+/// `l2-cache-size=32M`. Enabled by default on Windows; set `REIMS_CTL_NO_REFCOUNT_CACHE=1` to
+/// restore QEMU's default.
+fn refcount_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("REIMS_CTL_NO_REFCOUNT_CACHE").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+fn refcount_cache(os: Os, enabled: bool) -> &'static str {
+    if enabled && os == Os::Windows {
+        ",refcount-cache-size=8M"
+    } else {
+        ""
+    }
+}
+
 fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     let c = &vm.config;
     let q = c.q35.as_ref().context("no [q35] settings")?;
@@ -524,8 +564,8 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     if let Some((_, object)) = &ram {
         push(&["-object", object]);
     }
-    let accel = if c.profile.accel(ctx.host) == "whpx" && ctx.whpx_nested_virt_off {
-        "whpx,nested-virt=off"
+    let accel = if c.profile.accel(ctx.host) == "whpx" {
+        whpx_accel(ctx.whpx_nested_virt_off, whpx_ssd_off())
     } else {
         c.profile.accel(ctx.host)
     };
@@ -677,6 +717,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     // `read_cache_sizes`), so a smaller disk keeps a smaller cache.
     if c.disk_format == crate::vm::ImageFormat::Qcow2 {
         disk.push_str(",l2-cache-size=32M");
+        disk.push_str(refcount_cache(ctx.host.os, refcount_cache_enabled()));
     }
     if ctx.disk_counts_lazily && c.disk_format == crate::vm::ImageFormat::Qcow2 {
         disk.push_str(",lazy-refcounts=on");
@@ -2466,10 +2507,18 @@ pub(crate) mod tests {
                 "q35,sata=off,memory-backend=ram,max-ram-below-4g=1G",
             ),
             ("-object", "memory-backend-ram,id=ram,size=12288M,share=on"),
-            ("-accel", "whpx"),
+            ("-accel", whpx_accel(false, whpx_ssd_off())),
         ] {
             let i = want.iter().position(|a| a == option).unwrap();
             want[i + 1] = value.to_string();
+        }
+        let disk_rc = refcount_cache(Os::Windows, refcount_cache_enabled());
+        if !disk_rc.is_empty() {
+            let d = want
+                .iter_mut()
+                .find(|a| a.starts_with("id=disk,if=none,format=qcow2,"))
+                .unwrap();
+            d.push_str(disk_rc);
         }
         assert_eq!(w, want);
         assert!(!w.iter().any(|a| a.contains("dump-guest-core")));
@@ -3783,9 +3832,9 @@ pub(crate) mod tests {
         assert!(!arm_inv.args.iter().any(|a| a.contains("sha-ni")));
     }
 
-    /// A Windows host's x86-64 VM runs on `-accel whpx,nested-virt=off` where the QEMU it runs has
-    /// `whpx-accel`'s `nested-virt`, and on `-accel whpx` where it has not; KVM's accelerator takes
-    /// no such switch.
+    /// A Windows host's x86-64 VM runs on `-accel whpx,nested-virt=off,ssd=off` where the QEMU it
+    /// runs has `whpx-accel`'s `nested-virt` (and `REIMS_CTL_WHPX_SSD` is not set to `1`), and on
+    /// `-accel whpx,ssd=off` where it has not; KVM's accelerator takes no such switches.
     #[test]
     fn a_whpx_vm_leaves_nested_virtualization_off_where_qemu_has_the_switch() {
         let windows = Host {
@@ -3801,8 +3850,12 @@ pub(crate) mod tests {
             let i = inv.args.iter().position(|x| x == "-accel").unwrap();
             inv.args[i + 1].clone()
         };
-        assert_eq!(accel_for(windows, true), "whpx,nested-virt=off");
-        assert_eq!(accel_for(windows, false), "whpx");
+        assert_eq!(whpx_accel(true, true), "whpx,nested-virt=off,ssd=off");
+        assert_eq!(whpx_accel(true, false), "whpx,nested-virt=off");
+        assert_eq!(whpx_accel(false, true), "whpx,ssd=off");
+        assert_eq!(whpx_accel(false, false), "whpx");
+        assert_eq!(accel_for(windows, true), whpx_accel(true, whpx_ssd_off()));
+        assert_eq!(accel_for(windows, false), whpx_accel(false, whpx_ssd_off()));
         assert_eq!(accel_for(linux(), true), "kvm");
     }
 
@@ -4476,13 +4529,18 @@ pub(crate) mod tests {
             );
             disk[0].clone()
         };
-        let qcow2 = "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M";
+        let qcow2 = |host: Host| {
+            format!(
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M{}",
+                refcount_cache(host.os, refcount_cache_enabled())
+            )
+        };
         let raw = "id=disk,if=none,format=raw,file=/vms/t/disk.img";
         for host in [linux(), windows] {
             for controller in [DiskController::Virtio, DiskController::Nvme] {
                 assert_eq!(
                     drive(host, Some(3), controller, false),
-                    format!("{qcow2},discard=unmap,discard-no-unref=on"),
+                    format!("{},discard=unmap,discard-no-unref=on", qcow2(host)),
                     "{host:?}, {controller:?}"
                 );
             }
@@ -4497,7 +4555,7 @@ pub(crate) mod tests {
             for controller in [DiskController::Virtio, DiskController::Nvme] {
                 assert_eq!(
                     drive(host, version, controller, false),
-                    qcow2,
+                    qcow2(host),
                     "{at}, {controller:?}"
                 );
             }
@@ -4557,11 +4615,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// A qcow2 system disk's L2 cache may grow to 32 MiB on every host and controller, the image
-    /// read by no one but QEMU; a raw disk, which has no L2 tables, takes no such option, which
-    /// QEMU's raw driver would refuse.
+    /// A qcow2 system disk's L2 cache may grow to 32 MiB on every host and controller, and on
+    /// Windows its refcount cache grows to 8 MiB by default (opt-out via
+    /// `REIMS_CTL_NO_REFCOUNT_CACHE=1`); a raw disk takes neither option, which QEMU's raw driver
+    /// would refuse.
     #[test]
     fn a_qcow2_disk_has_an_l2_cache_of_up_to_32_mib() {
+        assert_eq!(refcount_cache(Os::Windows, true), ",refcount-cache-size=8M");
+        assert_eq!(refcount_cache(Os::Windows, false), "");
+        assert_eq!(refcount_cache(Os::Linux, true), "");
+        assert_eq!(refcount_cache(Os::Mac, true), "");
         let windows = Host {
             os: Os::Windows,
             arch: crate::host::Arch::X86_64,
@@ -4581,10 +4644,20 @@ pub(crate) mod tests {
                     disk[0].contains(",format=qcow2,") && disk[0].contains(",l2-cache-size=32M"),
                     "{a:?}"
                 );
+                let want_rc = !refcount_cache(host.os, refcount_cache_enabled()).is_empty();
+                assert_eq!(
+                    disk[0].contains(",refcount-cache-size=8M"),
+                    want_rc,
+                    "{a:?}"
+                );
                 vm.config.disk = "disk.img".into();
                 vm.config.disk_format = ImageFormat::Raw;
                 let a = invocation(&vm, &ctx(host)).unwrap().args;
                 assert!(!a.iter().any(|x| x.contains("l2-cache-size")), "{a:?}");
+                assert!(
+                    !a.iter().any(|x| x.contains("refcount-cache-size")),
+                    "{a:?}"
+                );
             }
         }
     }

@@ -1,5 +1,164 @@
+diff --git a/hw/display/reims-graphics-pci-prefault.c b/hw/display/reims-graphics-pci-prefault.c
+index e5c37d04fd..61c88d250b 100644
+--- a/hw/display/reims-graphics-pci-prefault.c
++++ b/hw/display/reims-graphics-pci-prefault.c
+@@ -26,6 +26,14 @@
+ 
+ /* Calls in a row cut with nothing done, after which a piece is let go. */
+ #define REIMS_GRAPHICS_PREFAULT_CUTS 3
++/*
++ * Defer RAM prefaulting beyond the initial 8 GiB boot phase until cold boot
++ * settles (20 s), then pace tail slices at below-normal priority so boot and
++ * cold shader compilation never regress while eliminating post-boot SLAT
++ * fault storms on large-RAM guests.
++ */
++#define REIMS_RAM_PREFAULT_TAIL_DEFER_NS (20 * NANOSECONDS_PER_SECOND)
++#define REIMS_RAM_PREFAULT_TAIL_YIELD_EVERY 4
+ 
+ typedef struct ReimsGraphicsPrefaultRange {
+     hwaddr gpa;
+@@ -160,6 +168,13 @@ static void reims_graphics_prefault_region(ReimsGraphicsPrefault *pf,
+ static void reims_graphics_prefault_ram_says(ReimsGraphicsPrefault *pf,
+                                              const char *why)
+ {
++    if (pf->ram.budgeted) {
++        info_report("reims-graphics: WHPX prefault %" PRIu64
++                    " MiB, mapped %" PRIu64 " MiB, calls %" PRId64 " ms: %s",
++                    (uint64_t)(pf->ram_bytes / MiB),
++                    (uint64_t)(reims_ram_prefault_mapped(&pf->ram) / MiB),
++                    pf->ram_ns / 1000000, why);
++    }
+     trace_reims_graphics_prefault_ram(pf->ram_bytes,
+                                       reims_ram_prefault_mapped(&pf->ram),
+                                       pf->ram.maps, pf->ram.refusals,
+@@ -261,6 +276,21 @@ static const ReimsGraphicsPrefaultOps reims_graphics_whpx_prefault = {
+     .ram_spared = reims_graphics_whpx_prefault_ram_spared,
+ };
+ 
++static void reims_graphics_prefault_set_low_prio(bool *low_prio, bool want_low)
++{
++#ifdef _WIN32
++    if (*low_prio == want_low) {
++        return;
++    }
++    SetThreadPriority(GetCurrentThread(),
++                      want_low ? THREAD_PRIORITY_BELOW_NORMAL
++                               : THREAD_PRIORITY_NORMAL);
++    *low_prio = want_low;
++#else
++    *low_prio = want_low;
++#endif
++}
++
+ static void *reims_graphics_prefault_thread(void *opaque)
+ {
+     ReimsGraphicsPrefault *pf = opaque;
+@@ -268,6 +298,9 @@ static void *reims_graphics_prefault_thread(void *opaque)
+     ReimsRamPrefaultSlice slice;
+     Error *err = NULL;
+     bool piece = false;
++    bool tail_ram = false;
++    bool low_prio = false;
++    unsigned tail_slices = 0;
+ 
+     pf->ok = pf->ops->start(&err);
+     if (!pf->ok) {
+@@ -279,11 +312,39 @@ static void *reims_graphics_prefault_thread(void *opaque)
+     }
+     for (;;) {
+         WITH_QEMU_LOCK_GUARD(&pf->lock) {
+-            while (pf->queue->len == 0 &&
+-                   !reims_ram_prefault_next(&pf->ram, &slice)) {
+-                qemu_cond_wait(&pf->cond, &pf->lock);
++            for (;;) {
++                if (pf->queue->len > 0) {
++                    piece = true;
++                    tail_ram = false;
++                    break;
++                }
++                if (!reims_ram_prefault_next(&pf->ram, &slice)) {
++                    qemu_cond_wait(&pf->cond, &pf->lock);
++                    continue;
++                }
++                tail_ram = pf->ram.budgeted &&
++                           reims_ram_prefault_done(&pf->ram) >=
++                               REIMS_RAM_PREFAULT_MAX;
++                if (tail_ram) {
++                    int64_t elapsed = get_clock() - pf->ram_t0;
++                    if (elapsed < REIMS_RAM_PREFAULT_TAIL_DEFER_NS) {
++                        int64_t rem_ms =
++                            (REIMS_RAM_PREFAULT_TAIL_DEFER_NS - elapsed +
++                             999999) / 1000000;
++                        int wait_ms = (int)MIN(rem_ms, (int64_t)1000);
++                        qemu_cond_timedwait(&pf->cond, &pf->lock,
++                                            MAX(wait_ms, 1));
++                        continue;
++                    }
++                    if (tail_slices >= REIMS_RAM_PREFAULT_TAIL_YIELD_EVERY) {
++                        tail_slices = 0;
++                        qemu_cond_timedwait(&pf->cond, &pf->lock, 1);
++                        continue;
++                    }
++                }
++                piece = false;
++                break;
+             }
+-            piece = pf->queue->len > 0;
+             if (piece) {
+                 r = g_array_index(pf->queue, ReimsGraphicsPrefaultRange, 0);
+                 g_array_remove_index(pf->queue, 0);
+@@ -294,9 +355,17 @@ static void *reims_graphics_prefault_thread(void *opaque)
+             }
+         }
+         if (!piece) {
++            reims_graphics_prefault_set_low_prio(&low_prio, tail_ram);
+             reims_graphics_prefault_ram_slice(pf);
++            if (tail_ram) {
++                tail_slices++;
++            } else {
++                tail_slices = 0;
++            }
+             continue;
+         }
++        tail_slices = 0;
++        reims_graphics_prefault_set_low_prio(&low_prio, false);
+         reims_graphics_prefault_region(pf, &r);
+         WITH_QEMU_LOCK_GUARD(&pf->lock) {
+             pf->busy = false;
+@@ -329,6 +398,23 @@ ReimsGraphicsPrefault *reims_graphics_prefault_get(void)
+     }
+     pf = g_new0(ReimsGraphicsPrefault, 1);
+     pf->ops = ops;
++#ifdef _WIN32
++    /* Scale the WHPX RAM prefault ceiling dynamically from available host
++     * memory (keeping 1/4 host reserve) by default; opt out with
++     * REIMS_WHPX_NO_DYNAMIC_PREFAULT=1 to keep the fixed 8 GiB cap. */
++    if (whpx_enabled() &&
++        g_strcmp0(g_getenv("REIMS_WHPX_NO_DYNAMIC_PREFAULT"), "1") != 0) {
++        MEMORYSTATUSEX host = { .dwLength = sizeof(host) };
++
++        pf->ram.budgeted = true;
++        if (GlobalMemoryStatusEx(&host)) {
++            pf->ram.budget = reims_ram_prefault_budget(host.ullTotalPhys,
++                                                       host.ullAvailPhys);
++        }
++        info_report("reims-graphics: WHPX dynamic RAM prefault budget %" PRIu64
++                    " MiB", (uint64_t)(pf->ram.budget / MiB));
++    }
++#endif
+     qemu_sem_init(&pf->started, 0);
+     qemu_mutex_init(&pf->lock);
+     qemu_cond_init(&pf->cond);
+@@ -406,6 +492,7 @@ void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf)
+             reims_graphics_prefault_ram_says(pf, "the quit");
+         }
+         reims_ram_prefault_end(&pf->ram);
++        qemu_cond_broadcast(&pf->cond);
+     }
+ }
+ 
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index 03fb12937d..6e2c822dbb 100644
+index 03fb12937d..e82e4ba21f 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
 @@ -320,6 +320,7 @@ struct ReimsGraphicsPCIState {
@@ -10,7 +169,32 @@ index 03fb12937d..6e2c822dbb 100644
      QEMUBH *event_bh;
  
      /*
-@@ -925,6 +926,9 @@ static void reims_graphics_event_bh(void *opaque)
+@@ -796,11 +797,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
+     if (scroll->momentum < ARRAY_SIZE(momenta)) {
+         momentum = momenta[scroll->momentum];
+     }
+-    /* 1/256 of the host's point, as 1/256 pixel. */
+-    qemu_input_queue_scroll(con, INPUT_AXIS_Y, scroll->dy, phase,
+-                            momentum);
+-    qemu_input_queue_scroll(con, INPUT_AXIS_X, scroll->dx, phase,
+-                            momentum);
++    /*
++     * 1/256 of the host's point, as 1/256 pixel. Omit zero-delta axes to halve
++     * HID queue traffic on single-axis wheel scrolling, while always emitting
++     * at least one axis for phase-only Began/Ended/Cancelled boundaries.
++     */
++    if (scroll->dy != 0 || scroll->dx == 0) {
++        qemu_input_queue_scroll(con, INPUT_AXIS_Y, scroll->dy, phase,
++                                momentum);
++    }
++    if (scroll->dx != 0) {
++        qemu_input_queue_scroll(con, INPUT_AXIS_X, scroll->dx, phase,
++                                momentum);
++    }
+     qemu_input_event_sync();
+ }
+ 
+@@ -925,6 +934,9 @@ static void reims_graphics_event_bh(void *opaque)
              event = QSIMPLEQ_FIRST(&s->events);
              if (event) {
                  QSIMPLEQ_REMOVE_HEAD(&s->events, next);
@@ -20,7 +204,7 @@ index 03fb12937d..6e2c822dbb 100644
              }
          }
          if (event == NULL) {
-@@ -1010,6 +1014,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
+@@ -1010,6 +1022,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
  {
      WITH_QEMU_LOCK_GUARD(&s->event_lock) {
          QSIMPLEQ_INSERT_TAIL(&s->events, event, next);
@@ -28,7 +212,7 @@ index 03fb12937d..6e2c822dbb 100644
      }
      qemu_bh_schedule(s->event_bh);
  }
-@@ -1030,15 +1035,38 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
+@@ -1030,26 +1043,91 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
                                               uint32_t buttons)
  {
      ReimsGraphicsHead *head = ctx;
@@ -67,10 +251,66 @@ index 03fb12937d..6e2c822dbb 100644
      event->pointer.buttons = buttons;
 -    reims_graphics_event_push(head->s, event);
 +    reims_graphics_event_push(s, event);
++}
++
++static int32_t reims_scroll_saturating_add(int32_t a, int32_t b)
++{
++    int64_t sum = (int64_t)a + (int64_t)b;
++
++    if (sum > INT32_MAX) {
++        return INT32_MAX;
++    }
++    if (sum < INT32_MIN) {
++        return INT32_MIN;
++    }
++    return (int32_t)sum;
  }
  
  static void reims_graphics_window_scroll_cb(void *ctx,
-@@ -1131,6 +1159,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
+                                             const RvgWindowScroll *scroll)
+ {
+     ReimsGraphicsHead *head = ctx;
+-    ReimsGraphicsEvent *event =
+-        reims_graphics_event_new(REIMS_GRAPHICS_EVENT_SCROLL, head->index);
++    ReimsGraphicsPCIState *s = head->s;
++    ReimsGraphicsEvent *event;
+ 
++    /*
++     * Coalesce consecutive unread CHANGED scroll steps already queued behind a
++     * busy BQL at the queue tail (zero frame-holding delay, preserves every
++     * Began/Ended/Cancelled phase boundary and avoids redundant BH wakeups).
++     */
++    if (scroll->phase == RVG_WINDOW_SCROLL_PHASE_CHANGED) {
++        WITH_QEMU_LOCK_GUARD(&s->event_lock) {
++            ReimsGraphicsEvent *tail = s->last_event;
++            if (tail != NULL &&
++                tail->kind == REIMS_GRAPHICS_EVENT_SCROLL &&
++                tail->head == head->index &&
++                tail->scroll.phase == scroll->phase &&
++                tail->scroll.momentum == scroll->momentum) {
++                tail->scroll.dy =
++                    reims_scroll_saturating_add(tail->scroll.dy, scroll->dy);
++                tail->scroll.dx =
++                    reims_scroll_saturating_add(tail->scroll.dx, scroll->dx);
++                tail->scroll.notches_dy =
++                    reims_scroll_saturating_add(tail->scroll.notches_dy,
++                                                scroll->notches_dy);
++                tail->scroll.notches_dx =
++                    reims_scroll_saturating_add(tail->scroll.notches_dx,
++                                                scroll->notches_dx);
++                return;
++            }
++        }
++    }
++
++    event = reims_graphics_event_new(REIMS_GRAPHICS_EVENT_SCROLL, head->index);
+     event->scroll = *scroll;
+-    reims_graphics_event_push(head->s, event);
++    reims_graphics_event_push(s, event);
+ }
+ 
+ /* usage is a USB HID keyboard usage (page 0x07). */
+@@ -1131,6 +1209,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
      if (display >= s->displays) {
          return;
      }
@@ -91,7 +331,7 @@ index 03fb12937d..6e2c822dbb 100644
      reims_graphics_event_push(
          s, reims_graphics_event_new(REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
                                      display));
-@@ -2817,6 +2859,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
+@@ -2817,6 +2909,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
              QSIMPLEQ_REMOVE_HEAD(&s->events, next);
              reims_graphics_event_free(event);
          }
@@ -99,7 +339,7 @@ index 03fb12937d..6e2c822dbb 100644
      }
      g_clear_pointer(&s->input_owed, g_free);
      for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
-@@ -3577,13 +3620,20 @@ static const VMStateDescription vmstate_reims_graphics_pci = {
+@@ -3577,13 +3670,20 @@ static const VMStateDescription vmstate_reims_graphics_pci = {
  static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
  {
      ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
@@ -123,7 +363,7 @@ index 03fb12937d..6e2c822dbb 100644
  #ifdef CONFIG_EVENTFD
          .route_doorbell = reims_graphics_route_doorbell_cb,
  #endif
-@@ -3595,7 +3645,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3595,7 +3695,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
      RvgWindowConfig window_configs[RVG_GRAPHICS_DISPLAYS_MAX];
      const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
@@ -131,7 +371,30 @@ index 03fb12937d..6e2c822dbb 100644
      /*
       * The guest's architecture is this QEMU's target: the device answers an
       * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
-@@ -3923,6 +3972,7 @@ static void reims_graphics_pci_finalize(Object *obj)
+@@ -3818,10 +3917,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+                    TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+         goto fail;
+     }
+-    memory_region_add_eventfd(&s->registers, RVG_GRAPHICS_REG_DOORBELL, 4,
+-                              true, RVG_GRAPHICS_DOORBELL_CONTROL,
+-                              &s->doorbell);
+-    s->doorbell_added = true;
++    /*
++     * Only KVM wires memory_region_add_eventfd directly into kernel ioeventfd.
++     * On WHPX, registering a QEMU-side eventfd intercepts BAR0 doorbell writes
++     * in memory_region_dispatch_write_eventfds() and bypasses the inline
++     * download_on_doorbell() fast path in reims_graphics_registers_write().
++     */
++    if (kvm_enabled()) {
++        memory_region_add_eventfd(&s->registers, RVG_GRAPHICS_REG_DOORBELL, 4,
++                                  true, RVG_GRAPHICS_DOORBELL_CONTROL,
++                                  &s->doorbell);
++        s->doorbell_added = true;
++    }
+ 
+     pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
+                      PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
+@@ -3923,6 +4030,7 @@ static void reims_graphics_pci_finalize(Object *obj)
          QSIMPLEQ_REMOVE_HEAD(&s->events, next);
          reims_graphics_event_free(event);
      }
@@ -139,6 +402,492 @@ index 03fb12937d..6e2c822dbb 100644
      qemu_mutex_destroy(&s->event_lock);
      g_hash_table_destroy(s->routes);
      qemu_mutex_destroy(&s->read_lock);
+diff --git a/hw/display/reims-ram-prefault.h b/hw/display/reims-ram-prefault.h
+index 75353c0fc9..37552025b3 100644
+--- a/hw/display/reims-ram-prefault.h
++++ b/hw/display/reims-ram-prefault.h
+@@ -34,7 +34,9 @@
+ 
+ /* The most a call takes, at an address of its multiple. */
+ #define REIMS_RAM_PREFAULT_SLICE (2 * MiB)
+-/* The most of a guest's RAM that is taken. */
++/* The default cap when no dynamic host-memory budget was set, and the
++ * immediate boot-priority phase cap before post-boot low-priority tail
++ * prefaulting takes over for larger guests. */
+ #define REIMS_RAM_PREFAULT_MAX (8 * GiB)
+ /* Where the RAM taken starts. */
+ #define REIMS_RAM_PREFAULT_FLOOR (1 * MiB)
+@@ -52,6 +54,8 @@ typedef struct ReimsRamPrefault {
+         uint64_t map;  /* which map it came with, from 1 */
+     } ranges[REIMS_RAM_PREFAULT_RANGES];
+     unsigned count;
++    bool budgeted;     /* zero is a valid explicit budget */
++    uint64_t budget;   /* cap across all live mappings */
+     uint64_t maps;     /* the maps so far */
+     unsigned refusals; /* the calls that failed on RAM still mapped */
+     bool ended;        /* nothing more is taken, whatever is mapped */
+@@ -64,6 +68,20 @@ typedef struct ReimsRamPrefaultSlice {
+     uint64_t map;
+ } ReimsRamPrefaultSlice;
+ 
++/*
++ * Dynamic RAM prefault budget: reserve one quarter of host physical memory,
++ * align down to a 2 MiB slice, and fail closed on inconsistent statistics.
++ * Each slice still rechecks live host availability before advising WHPX.
++ */
++static inline uint64_t reims_ram_prefault_budget(uint64_t total,
++                                                 uint64_t available)
++{
++    if (!total || available > total || available <= total / 4) {
++        return 0;
++    }
++    return QEMU_ALIGN_DOWN(available - total / 4, REIMS_RAM_PREFAULT_SLICE);
++}
++
+ /* The bytes of the ranges mapped, within the bounds above. */
+ static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
+ {
+@@ -76,6 +94,18 @@ static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
+     return bytes;
+ }
+ 
++/* The bytes of the live mapped ranges already prefaulted or skipped. */
++static inline uint64_t reims_ram_prefault_done(const ReimsRamPrefault *ram)
++{
++    uint64_t bytes = 0;
++    unsigned i;
++
++    for (i = 0; i < ram->count; i++) {
++        bytes += ram->ranges[i].done;
++    }
++    return bytes;
++}
++
+ /*
+  * The guest's address space has [@gpa, @gpa + @size) of the machine's RAM
+  * from now on, with none of it taken.
+@@ -84,13 +114,17 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
+                                           uint64_t size)
+ {
+     uint64_t end = gpa + size;
++    uint64_t cap = ram->budgeted ? ram->budget : REIMS_RAM_PREFAULT_MAX;
++    uint64_t mapped = reims_ram_prefault_mapped(ram);
+ 
+     gpa = MAX(gpa, REIMS_RAM_PREFAULT_FLOOR);
+     if (ram->ended || gpa >= end || ram->count == REIMS_RAM_PREFAULT_RANGES) {
+         return;
+     }
+-    size = MIN(end - gpa,
+-               REIMS_RAM_PREFAULT_MAX - reims_ram_prefault_mapped(ram));
++    if (mapped >= cap) {
++        return;
++    }
++    size = MIN(end - gpa, cap - mapped);
+     if (size == 0) {
+         return;
+     }
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 63e7a2bfb6..65b12ec4d3 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1251,25 +1251,45 @@ static int emulate_msr_instruction(CPUState *cpu,
+     return 0;
+ }
+ 
++static bool whpx_mmio_extended_enabled(void)
++{
++    static gsize init_once;
++    static bool enabled;
++
++    if (g_once_init_enter(&init_once)) {
++        enabled = g_strcmp0(g_getenv("REIMS_WHPX_NO_MMIO_FAST"), "1") != 0;
++        g_once_init_leave(&init_once, 1);
++    }
++    return enabled;
++}
++
+ /* Returns 1 if the original emulator must handle the exit. */
+-static int whpx_try_mmio_write32(CPUState *cpu,
+-                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
++static int whpx_try_mmio_fast(CPUState *cpu,
++                              const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+ {
+     const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
+     const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
+-    WhpxMovStore32 store;
++    WhpxMovAccess op;
++    bool is_write = mem->AccessInfo.AccessType == WHvMemoryAccessWrite;
++    bool is_read = mem->AccessInfo.AccessType == WHvMemoryAccessRead;
+ 
+     /* Require an unmapped GPA and a corresponding valid linear address. */
+-    if (mem->AccessInfo.AccessType != WHvMemoryAccessWrite ||
++    if ((!is_write && !is_read) ||
+         !mem->AccessInfo.GpaUnmapped || !mem->AccessInfo.GvaValid ||
+         !vp->ExecutionState.EferLma || !vp->Cs.Long ||
+         vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
+         vp->ExecutionState.InterruptionPending ||
+         (vp->Rflags & (TF_MASK | RF_MASK)) || cpu_single_stepping(cpu) ||
+         cpu->vcpu_dirty ||
+-        !whpx_decode_mov_store32(mem->InstructionBytes,
+-                                 mem->InstructionByteCount,
+-                                 vp->InstructionLength, &store)) {
++        !whpx_decode_mov_access(mem->InstructionBytes,
++                                mem->InstructionByteCount,
++                                vp->InstructionLength, &op)) {
++        return 1;
++    }
++    if (op.is_load != is_read) {
++        return 1;
++    }
++    if (!whpx_mmio_extended_enabled() && (op.is_load || op.width != 4)) {
+         return 1;
+     }
+ 
+@@ -1277,60 +1297,125 @@ static int whpx_try_mmio_write32(CPUState *cpu,
+     WHV_REGISTER_VALUE values[3];
+     unsigned int reg_count = 0;
+ 
+-    if (!store.immediate) {
+-        names[reg_count++] = whpx_register_names_for_vmexit[store.reg];
++    if (!op.is_load && !op.immediate) {
++        names[reg_count++] = whpx_register_names_for_vmexit[op.reg];
+     }
+     unsigned int base_slot = reg_count;
+-    if (store.has_base) {
+-        names[reg_count++] = whpx_register_names_for_vmexit[store.base_reg];
++    if (op.has_base) {
++        names[reg_count++] = whpx_register_names_for_vmexit[op.base_reg];
+     }
+     unsigned int index_slot = reg_count;
+-    if (store.has_index) {
+-        names[reg_count++] = whpx_register_names_for_vmexit[store.index_reg];
++    if (op.has_index) {
++        names[reg_count++] = whpx_register_names_for_vmexit[op.index_reg];
+     }
+     if (reg_count && FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
+         whpx_global.partition, cpu->cpu_index, names, reg_count, values))) {
+         return 1;
+     }
+ 
+-    uint64_t ea = whpx_mov_store32_ea(
+-        &store, vp->Rip, store.has_base ? values[base_slot].Reg64 : 0,
+-        store.has_index ? values[index_slot].Reg64 : 0);
+-    if (!whpx_mmio_write32_address_valid(mem->Gpa, mem->Gva, ea)) {
++    uint64_t ea = whpx_mov_access_ea(
++        &op, vp->Rip, op.has_base ? values[base_slot].Reg64 : 0,
++        op.has_index ? values[index_slot].Reg64 : 0);
++    if (!whpx_mmio_access_address_valid(mem->Gpa, mem->Gva, ea, op.width)) {
+         return 1;
+     }
+ 
+-    uint32_t value = store.immediate ? store.value : (uint32_t)values[0].Reg64;
+-    /* Once dispatched, the write must never be replayed by the emulator. */
+-    const uint32_t data = cpu_to_le32(value);
+-    MemTxResult result = address_space_write(&address_space_memory, mem->Gpa,
+-                                             MEMTXATTRS_UNSPECIFIED, &data,
+-                                             sizeof(data));
++    uint64_t next_rip = vp->Rip + op.len;
++
++    if (!op.is_load) {
++        uint64_t value = op.immediate ? op.value : values[0].Reg64;
++        /* Once dispatched, the write must never be replayed by the emulator. */
++        MemTxResult result;
++        if (op.width == 4) {
++            const uint32_t data32 = cpu_to_le32((uint32_t)value);
++            result = address_space_write(&address_space_memory, mem->Gpa,
++                                         MEMTXATTRS_UNSPECIFIED, &data32,
++                                         sizeof(data32));
++        } else {
++            const uint64_t data64 = cpu_to_le64(value);
++            result = address_space_write(&address_space_memory, mem->Gpa,
++                                         MEMTXATTRS_UNSPECIFIED, &data64,
++                                         sizeof(data64));
++        }
++
++        if (result != MEMTX_OK) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "WHPX: MMIO write%u at GPA 0x%" PRIx64
++                          " returned 0x%" PRIx32 "\n",
++                          op.width * 8, (uint64_t)mem->Gpa, result);
++            if (result == MEMTX_ACCESS_ERROR) {
++                /* Like exec_mov(), leave RIP at the denied write. */
++                return 0;
++            }
++        }
++
++        /* As in the emulator, writes to unassigned addresses complete. */
++        WHV_REGISTER_VALUE rip = { .Reg64 = next_rip };
++        if (cpu->vcpu_dirty) {
++            X86_CPU(cpu)->env.eip = rip.Reg64;
++            return 0;
++        }
++
++        const WHV_REGISTER_NAME name = WHvX64RegisterRip;
++        HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++            whpx_global.partition, cpu->cpu_index, &name, 1, &rip);
++        if (FAILED(hr)) {
++            error_report("WHPX: Failed to advance RIP after MMIO write, hr=%08lx",
++                         hr);
++            return -1;
++        }
++        return 0;
++    }
++
++    /* Once dispatched, the read must never be replayed by the emulator. */
++    uint64_t loaded = 0;
++    MemTxResult result;
++    if (op.width == 4) {
++        uint32_t data32 = 0xffffffffU;
++        result = address_space_read(&address_space_memory, mem->Gpa,
++                                    MEMTXATTRS_UNSPECIFIED, &data32,
++                                    sizeof(data32));
++        /* 32-bit MOV to GPR zero-extends into the 64-bit register. */
++        loaded = (result == MEMTX_DECODE_ERROR) ? 0xffffffffULL
++                                                : (uint64_t)le32_to_cpu(data32);
++    } else {
++        uint64_t data64 = ~0ULL;
++        result = address_space_read(&address_space_memory, mem->Gpa,
++                                    MEMTXATTRS_UNSPECIFIED, &data64,
++                                    sizeof(data64));
++        loaded = (result == MEMTX_DECODE_ERROR) ? ~0ULL
++                                                : le64_to_cpu(data64);
++    }
+ 
+     if (result != MEMTX_OK) {
+         qemu_log_mask(LOG_GUEST_ERROR,
+-                      "WHPX: MMIO write at GPA 0x%" PRIx64
++                      "WHPX: MMIO read%u at GPA 0x%" PRIx64
+                       " returned 0x%" PRIx32 "\n",
+-                      (uint64_t)mem->Gpa, result);
++                      op.width * 8, (uint64_t)mem->Gpa, result);
+         if (result == MEMTX_ACCESS_ERROR) {
+-            /* Like exec_mov(), leave RIP at the denied write. */
+             return 0;
+         }
+     }
+ 
+-    /* As in the emulator, writes to unassigned addresses complete. */
+-    WHV_REGISTER_VALUE rip = { .Reg64 = vp->Rip + store.len };
+     if (cpu->vcpu_dirty) {
+-        X86_CPU(cpu)->env.eip = rip.Reg64;
++        CPUX86State *env = &X86_CPU(cpu)->env;
++        env->regs[op.reg] = loaded;
++        env->eip = next_rip;
+         return 0;
+     }
+ 
+-    const WHV_REGISTER_NAME name = WHvX64RegisterRip;
++    const WHV_REGISTER_NAME out_names[2] = {
++        whpx_register_names_for_vmexit[op.reg],
++        WHvX64RegisterRip,
++    };
++    const WHV_REGISTER_VALUE out_values[2] = {
++        { .Reg64 = loaded },
++        { .Reg64 = next_rip },
++    };
+     HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+-        whpx_global.partition, cpu->cpu_index, &name, 1, &rip);
++        whpx_global.partition, cpu->cpu_index, out_names, 2, out_values);
+     if (FAILED(hr)) {
+-        error_report("WHPX: Failed to advance RIP after MMIO write, hr=%08lx",
+-                     hr);
++        error_report("WHPX: Failed to commit MMIO read result, hr=%08lx", hr);
+         return -1;
+     }
+     return 0;
+@@ -1343,7 +1428,7 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
+     int ret;
+ 
+     if (allow_fast_path) {
+-        ret = whpx_try_mmio_write32(cpu, exit_ctx);
++        ret = whpx_try_mmio_fast(cpu, exit_ctx);
+         if (ret <= 0) {
+             return ret;
+         }
+diff --git a/target/i386/whpx/whpx-mmio.h b/target/i386/whpx/whpx-mmio.h
+index 826f36eb5a..ae025b1e05 100644
+--- a/target/i386/whpx/whpx-mmio.h
++++ b/target/i386/whpx/whpx-mmio.h
+@@ -6,6 +6,22 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++typedef struct WhpxMovAccess {
++    unsigned int len;
++    unsigned int width;     /* 4 or 8 bytes */
++    bool is_load;           /* true: 0x8b load; false: 0x89 / 0xc7 store */
++    unsigned int reg;       /* source reg (store) or destination reg (load) */
++    uint64_t value;         /* immediate value (sign-extended if width == 8) */
++    bool immediate;
++    bool has_base;
++    unsigned int base_reg;
++    bool has_index;
++    unsigned int index_reg;
++    unsigned int scale;
++    bool rip_relative;
++    int32_t disp;
++} WhpxMovAccess;
++
+ typedef struct WhpxMovStore32 {
+     unsigned int len;
+     unsigned int reg;
+@@ -20,9 +36,19 @@ typedef struct WhpxMovStore32 {
+     int32_t disp;
+ } WhpxMovStore32;
+ 
+-static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
++static inline uint64_t whpx_mov_access_ea(const WhpxMovAccess *op,
+                                           uint64_t rip, uint64_t base,
+                                           uint64_t index)
++{
++    if (op->rip_relative) {
++        base = rip + op->len;
++    }
++    return base + index * op->scale + op->disp;
++}
++
++static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
++                                           uint64_t rip, uint64_t base,
++                                           uint64_t index)
+ {
+     if (store->rip_relative) {
+         base = rip + store->len;
+@@ -30,11 +56,23 @@ static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
+     return base + index * store->scale + store->disp;
+ }
+ 
++static inline bool whpx_mmio_access_address_valid(uint64_t gpa, uint64_t gva,
++                                                  uint64_t ea,
++                                                  unsigned int width)
++{
++    if (width != 4 && width != 8) {
++        return false;
++    }
++    uint64_t mask = (uint64_t)width - 1;
++    return ea == gva && (ea & mask) == 0 &&
++           (ea & 0xfff) <= (0x1000ULL - width) &&
++           (gpa & 0xfff) == (ea & 0xfff);
++}
++
+ static inline bool whpx_mmio_write32_address_valid(uint64_t gpa, uint64_t gva,
+                                                    uint64_t ea)
+ {
+-    return ea == gva && (ea & 3) == 0 && (ea & 0xfff) <= 0xffc &&
+-           (gpa & 0xfff) == (ea & 0xfff);
++    return whpx_mmio_access_address_valid(gpa, gva, ea, 4);
+ }
+ 
+ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
+@@ -43,12 +81,20 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
+            ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+ }
+ 
+-static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+-                                           unsigned int available,
+-                                           unsigned int exit_len,
+-                                           WhpxMovStore32 *store)
++/*
++ * Decodes 64-bit-mode aligned 32-bit and 64-bit MOV MMIO accesses with at
++ * most one REX prefix and no legacy prefixes:
++ * - 0x89: MOV r/m32, r32 and REX.W MOV r/m64, r64
++ * - 0xc7 /0: MOV r/m32, imm32 and REX.W MOV r/m64, signext(imm32)
++ * - 0x8b: MOV r32, r/m32 (zero-extended) and REX.W MOV r64, r/m64
++ */
++static inline bool whpx_decode_mov_access(const uint8_t *bytes,
++                                          unsigned int available,
++                                          unsigned int exit_len,
++                                          WhpxMovAccess *op)
+ {
+     unsigned int len = 0;
++    unsigned int width = 4;
+     uint8_t rex = 0;
+ 
+     if (available < 2 || available > 16) {
+@@ -56,19 +102,23 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+     }
+     if ((bytes[0] & 0xf0) == 0x40) {
+         rex = bytes[len++];
+-        if ((rex & 8) || available < 3) {
++        if (available < 3) {
+             return false;
+         }
++        if (rex & 8) {
++            width = 8;
++        }
+     }
+ 
+     uint8_t opcode = bytes[len++];
+-    if (opcode != 0x89 && opcode != 0xc7) {
++    if (opcode != 0x89 && opcode != 0xc7 && opcode != 0x8b) {
+         return false;
+     }
+     uint8_t modrm = bytes[len++];
+     unsigned int mod = modrm >> 6;
+     unsigned int reg = (modrm >> 3) & 7;
+     unsigned int base = modrm & 7;
++    bool is_load = opcode == 0x8b;
+     bool immediate = opcode == 0xc7;
+     bool has_sib = base == 4;
+     unsigned int index = 4;
+@@ -100,8 +150,10 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+         return false;
+     }
+ 
+-    *store = (WhpxMovStore32) {
++    *op = (WhpxMovAccess) {
+         .len = len,
++        .width = width,
++        .is_load = is_load,
+         .reg = reg + ((rex & 4) ? 8 : 0),
+         .immediate = immediate,
+         .has_base = has_base,
+@@ -112,14 +164,43 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+         .rip_relative = !has_sib && !has_base,
+     };
+     if (disp_size == 4) {
+-        store->disp = (int32_t)whpx_mov_read_le32(disp);
++        op->disp = (int32_t)whpx_mov_read_le32(disp);
+     } else if (disp_size == 1) {
+-        store->disp = (int8_t)*disp;
++        op->disp = (int8_t)*disp;
+     }
+     if (immediate) {
+-        store->value = whpx_mov_read_le32(bytes + len - 4);
++        uint32_t imm32 = whpx_mov_read_le32(bytes + len - 4);
++        op->value = (width == 8) ? (uint64_t)(int64_t)(int32_t)imm32
++                                 : (uint64_t)imm32;
+     }
+     return true;
+ }
+ 
++static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
++                                           unsigned int available,
++                                           unsigned int exit_len,
++                                           WhpxMovStore32 *store)
++{
++    WhpxMovAccess op;
++
++    if (!whpx_decode_mov_access(bytes, available, exit_len, &op) ||
++        op.is_load || op.width != 4) {
++        return false;
++    }
++    *store = (WhpxMovStore32) {
++        .len = op.len,
++        .reg = op.reg,
++        .value = (uint32_t)op.value,
++        .immediate = op.immediate,
++        .has_base = op.has_base,
++        .base_reg = op.base_reg,
++        .has_index = op.has_index,
++        .index_reg = op.index_reg,
++        .scale = op.scale,
++        .rip_relative = op.rip_relative,
++        .disp = op.disp,
++    };
++    return true;
++}
++
+ #endif
 diff --git a/util/qemu-timer.c b/util/qemu-timer.c
 index b2e89bf77b..31b7ffc0a0 100644
 --- a/util/qemu-timer.c
