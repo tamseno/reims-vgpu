@@ -13,6 +13,12 @@
 #include <set>
 #include <utility>
 
+#if defined(__APPLE__)
+// This standard library call only enables caching. A guest without it must
+// still load the bundle and evaluate the original AIR initializers.
+extern "C" int fegetenv(std::fenv_t *) __attribute__((weak_import));
+#endif
+
 // A module's code (RgfxAirArguments.hpp, "An entry point's specialisation"), as the reader decodes
 // it: the types, the global values, the constants and the function bodies, each value by its value
 // number (LLVM's: the global values in their records' order, then the module's constants, then, in
@@ -3623,6 +3629,15 @@ struct LocationCache {
 	}
 };
 
+bool readEnvironment(std::fenv_t &env)
+{
+#if defined(__APPLE__)
+	if (std::fegetenv == nullptr)
+		return false;
+#endif
+	return std::fegetenv(&env) == 0;
+}
+
 LocationCache &locationCache()
 {
 	// As for rgfxAirModules, readers can still run while the process exits.
@@ -3645,7 +3660,7 @@ bool rgfxAirConstantGlobals(const RgfxAirEntries &module, const RgfxFunctionCons
 	// The evaluator uses nearbyint and floating-point conversions. Preserve the
 	// calling thread's environment and avoid caching an evaluation that changes it.
 	std::fenv_t before = {}, after = {};
-	const bool cacheable = count <= LocationCache::kValues && std::fegetenv(&before) == 0;
+	const bool cacheable = count <= LocationCache::kValues && readEnvironment(before);
 	auto *bucket = cacheable ? &locationCache().bucket(module.code.get(), values, count) : nullptr;
 	if (bucket != nullptr) {
 		if (auto cached = bucket->find(module.code, values, count, before)) {
@@ -3660,7 +3675,7 @@ bool rgfxAirConstantGlobals(const RgfxAirEntries &module, const RgfxFunctionCons
 	// Bound retained state per process. Charge a map entry at 64 bytes
 	// (including links), plus all constant bytes. Larger answers stay uncached.
 	if (bucket != nullptr && out.size() <= (LocationCache::kEntryBudget - count * sizeof(*values)) / 64 &&
-	    std::fegetenv(&after) == 0 &&
+	    readEnvironment(after) &&
 	    std::memcmp(&before, &after, sizeof(before)) == 0) {
 		auto fresh = std::make_shared<LocationGlobals>();
 		fresh->code = module.code;
