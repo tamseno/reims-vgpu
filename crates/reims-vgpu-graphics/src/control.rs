@@ -7,8 +7,6 @@
 //! (`Shared::seen_display`: past the device's count, or past display 0 where the guest did not
 //! take [`RGFX_FEATURE_MULTI_DISPLAY`]) is refused [`RGFX_STATUS_NO_DISPLAY`].
 
-use std::sync::atomic::Ordering;
-
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::device::{CursorShape, Shared};
@@ -751,12 +749,7 @@ fn set_vblank(shared: &Shared, command: &RgfxSetVblank) -> u32 {
     let Some(display) = shared.seen_display(command.display) else {
         return RGFX_STATUS_NO_DISPLAY;
     };
-    let enabled = command.enabled != 0;
-    {
-        let mut state = display.state.lock();
-        state.vblank = enabled;
-        display.vblank_on.store(enabled, Ordering::Release);
-    }
+    display.set_vblank(command.enabled != 0);
     // Its refreshes send them now: its refresh thread may wait with no timer.
     display.wake_idle();
     RGFX_STATUS_OK

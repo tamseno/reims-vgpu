@@ -29,6 +29,21 @@ fix's `Guard:` line.
 
 The other 10 were upkeep of the build and the releases.
 
+## A display's first interrupt
+
+A refresh thread can wake for a tick after the guest enabled interrupts,
+even when the tick itself preceded the enable. A WHPX trace caught a request
+316 µs after the scheduled tick and its interrupt still went out. Compare the
+tick's timestamp to the last rising edge under the display lock. Count the
+tick even when the request came too late. A repeated enable keeps that edge.
+A saved display keeps its enable and count but leaves the old host's clock
+behind. See `enabling_vblank_does_not_replay_an_earlier_tick`.
+
+Trace the scheduled tick, enable, ring publication and next disable separately.
+IOFramebuffer can sample callback arrival and extrapolate from it for seconds
+([IOGraphics-600, handleVBL](https://github.com/apple-oss-distributions/IOGraphics/blob/76285384ff0ce63965a21b8023bf6d7e447fcc19/IOGraphicsFamily/IOFramebuffer.cpp#L5273-L5345)).
+A correct timestamp in the message alone cannot bound that phase error.
+
 ## The platform and the runtime
 
 - A block that a C client passes as a command buffer handler can have no Objective-C class. Metal on an M4 Pro schedules and completes such a global block. ARC can try to retain the argument on entry, before the first line of the method, and an array of objects sends the block messages too. When a handler fails at registration, check how the method takes the block as well as how it stores it. Use the Blocks runtime for both stages and release each copy after its call. A test that records the destruction of each capture between calls catches an array that holds them all to the end of the stage.

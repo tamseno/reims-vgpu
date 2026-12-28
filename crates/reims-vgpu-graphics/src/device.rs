@@ -2427,6 +2427,9 @@ pub(crate) struct Display {
     /// `VBLANK` is enabled (`DisplayState::vblank`), mirrored atomically so `PresentAnswer` can
     /// read it with no lock when deciding whether immediate-on-show answering is allowed.
     pub(crate) vblank_on: Arc<AtomicBool>,
+    /// Prediction only. A stale or missed estimate can cost timer precision, never an event.
+    #[cfg(windows)]
+    next_vblank_check: AtomicU64,
     /// Its presents whose answers the host still holds ([`OwedPresent`]): the host gives them at
     /// its refreshes, so its refresh thread refreshes it unplugged while any is owed.
     owed: Arc<AtomicU32>,
@@ -2455,7 +2458,60 @@ pub(crate) struct Display {
     pub(crate) idle: AtomicU64,
 }
 
+/// Bookkeeping for SET_VBLANK. A late wake may be servicing a tick that
+/// preceded the request. Such a tick still advances the panel's refresh count.
+#[derive(Debug, Default)]
+struct VblankArm {
+    /// Earliest eligible grid stamp, on the host monotonic clock.
+    since: u64,
+    /// Prediction for after the first notification, not a time to send one.
+    #[cfg(windows)]
+    next: u64,
+    /// A rig drives its own synthetic refresh grid.
+    #[cfg(test)]
+    test_time: Option<u64>,
+}
+
+impl VblankArm {
+    fn enable(&mut self) {
+        #[cfg(test)]
+        let now = self.test_time.unwrap_or_else(now_ns);
+        #[cfg(not(test))]
+        let now = now_ns();
+        #[cfg(windows)]
+        {
+            self.next = next_vblank_check(self.since, now);
+        }
+        self.since = now;
+    }
+}
+
 impl Display {
+    /// Linearize an enable with the refresh thread's check under the same lock.
+    /// An idempotent enable must not move the edge past an outstanding tick.
+    pub(crate) fn set_vblank(&self, enabled: bool) {
+        let mut state = self.state.lock();
+        if enabled != state.vblank {
+            if enabled {
+                state.arm.enable();
+            }
+            #[cfg(windows)]
+            {
+                // A request can itself wake a parked display. Cover this edge until
+                // the guest disarms, then aim at the next predicted one. A guest that
+                // toggles each frame never sets a precision window.
+                let hint = if enabled && state.arm.next != 0 {
+                    state.arm.since
+                } else {
+                    state.arm.next
+                };
+                self.next_vblank_check.store(hint, Ordering::Relaxed);
+            }
+            state.vblank = enabled;
+        }
+        self.vblank_on.store(enabled, Ordering::Release);
+    }
+
     /// Its refresh thread woke, from a sleep or its wait: counted for the tests.
     fn woke(&self) {
         #[cfg(test)]
@@ -2570,6 +2626,8 @@ pub(crate) struct DisplayState {
     pub(crate) scanout: Option<Scanout>,
     /// `VBLANK` is on.
     pub(crate) vblank: bool,
+    /// Local times only. The guest saves the enable and count, not this host's clock.
+    arm: VblankArm,
     /// The panel is off (`SET_DISPLAY_POWER`): the screen shows black.
     pub(crate) asleep: bool,
     /// The ticks of its refresh grid since the last reset, as its refreshes counted them
@@ -2675,6 +2733,8 @@ impl Device {
                 lowered_mhz: AtomicU32::new(0),
                 connected: AtomicBool::new(mask & (1 << i) != 0),
                 vblank_on: Arc::new(AtomicBool::new(false)),
+                #[cfg(windows)]
+                next_vblank_check: AtomicU64::new(0),
                 owed: Arc::default(),
                 woken: Condvar::new(),
                 nudges: AtomicU64::new(0),
@@ -4097,6 +4157,7 @@ impl Shared {
                 let DisplayState {
                     scanout,
                     vblank,
+                    arm: _,
                     asleep,
                     refreshes,
                     told,
@@ -4220,6 +4281,9 @@ impl Shared {
                 display.vblank_on.store(ds.vblank, Ordering::Release);
                 st.scanout = ds.scanout;
                 st.vblank = ds.vblank;
+                st.arm = VblankArm::default();
+                #[cfg(windows)]
+                display.next_vblank_check.store(0, Ordering::Relaxed);
                 st.asleep = ds.asleep;
                 st.refreshes = ds.refreshes;
                 st.told = ds.told.clone();
@@ -4375,6 +4439,8 @@ impl Shared {
             .map(|(i, state)| {
                 if let Some(display) = self.displays.get(i) {
                     display.vblank_on.store(false, Ordering::Release);
+                    #[cfg(windows)]
+                    display.next_vblank_check.store(0, Ordering::Relaxed);
                 }
                 let woken = state.asleep;
                 **state = DisplayState {
@@ -7681,7 +7747,7 @@ impl Shared {
             }
             let active_before = hysteresis_on && self.display_active_now(display, shown);
             let now = now_ns();
-            let wait = |tick| self.sleep_to_tick(shown, now, tick);
+            let wait = |tick| self.sleep_to_tick(shown, now, tick, period);
             if !self.refresh_on_grid(display, &mut grid, period, now, wait) {
                 break;
             }
@@ -7754,7 +7820,9 @@ impl Shared {
     /// Sleeps display `shown`'s refresh thread from `now` to `tick` on the monotonic clock, in
     /// parts of [`REFRESH_SLEEP_PART`] at most, so that it sees the device's end within one:
     /// whether the device goes on.
-    fn sleep_to_tick(&self, shown: &Display, now: u64, tick: u64) -> bool {
+    fn sleep_to_tick(&self, shown: &Display, now: u64, tick: u64, period: u64) -> bool {
+        #[cfg(not(windows))]
+        let _ = period;
         let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
         let mut cur = now;
         let mut left = tick.saturating_sub(cur);
@@ -7772,7 +7840,22 @@ impl Shared {
         }
         if left > 0 {
             #[cfg(windows)]
-            wake::Wake::sleep_until_ns(tick);
+            {
+                // The guest can enable interrupts while this thread sleeps. Wake a little
+                // early near a predicted edge, then check whether a VBLANK is actually due.
+                let check = shown.next_vblank_check.load(Ordering::Relaxed);
+                let guard = vblank_guard_ns(check, tick, period);
+                if guard > 0 {
+                    wake::Wake::sleep_until_ns(tick.saturating_sub(guard));
+                }
+                if guard > 0 && shown.vblank_on.load(Ordering::Acquire) {
+                    while now_ns() < tick {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    wake::Wake::sleep_until_ns(tick);
+                }
+            }
             #[cfg(not(windows))]
             std::thread::sleep(Duration::from_nanos(left));
             shown.woke();
@@ -8005,7 +8088,8 @@ impl Shared {
             let plugged = connected.load(Ordering::Acquire);
             (
                 display.scanout,
-                (display.vblank && seen && plugged).then_some(display.refreshes),
+                (display.vblank && now >= display.arm.since && seen && plugged)
+                    .then_some(display.refreshes),
                 display.changed && seen,
                 display.plugs,
             )
@@ -8165,6 +8249,53 @@ impl RefreshGrid {
             -i64::try_from(early).unwrap_or(i64::MAX)
         }
     }
+}
+
+/// Some framebuffers briefly arm one interrupt to recalibrate their software clock,
+/// sampling interrupt arrival rather than the timestamp in the event. On Windows a
+/// late wake can then shift scheduling for seconds. Learn the interval between sparse
+/// requests. Never schedule a wake from this hint, nor extrapolate a sequence of them.
+#[cfg(windows)]
+fn next_vblank_check(previous: u64, current: u64) -> u64 {
+    let gap = current.saturating_sub(previous);
+    if previous == 0 || gap < 1_000_000_000 {
+        return 0;
+    }
+    current.saturating_add(gap)
+}
+
+/// Cover uncertainty of one whole tick in the re-arm, plus the wait for the next
+/// refresh. Only the last part of a wait that finds interrupts enabled can spin.
+/// Continuous refresh, a parked display and panel sleep need no precision tail.
+#[cfg(windows)]
+fn vblank_guard_ns(check: u64, tick: u64, period: u64) -> u64 {
+    if check == 0
+        || !(2_500_000..=33_333_334).contains(&period)
+        || check.saturating_sub(tick) > period
+        || tick.saturating_sub(check) > 2 * period
+    {
+        return 0;
+    }
+    (period / 4).min(1_600_000)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_sparse_enables_predict_a_bounded_refresh_window() {
+    const P: u64 = 6_944_400;
+    const NOW: u64 = 12_000_000_000;
+    assert_eq!(next_vblank_check(0, NOW), 0);
+    assert_eq!(next_vblank_check(NOW, NOW + P), 0);
+    assert_eq!(next_vblank_check(NOW, NOW - P), 0);
+    assert_eq!(vblank_guard_ns(0, NOW, P), 0);
+    let next = next_vblank_check(NOW - 5_000_000_000, NOW);
+    assert_eq!(next, NOW + 5_000_000_000);
+    assert_eq!(vblank_guard_ns(next, next - P - 1, P), 0);
+    assert_eq!(vblank_guard_ns(next, next - P, P), 1_600_000);
+    assert_eq!(vblank_guard_ns(next, next + 2 * P, P), 1_600_000);
+    assert_eq!(vblank_guard_ns(next, next + 2 * P + 1, P), 0);
+    assert_eq!(vblank_guard_ns(next, next, 1_000_000_000), 0);
+    assert_eq!(vblank_guard_ns(next, next, 2_500_000), 625_000);
 }
 
 /// Kill-switch for the VBLANK keep-warm hysteresis (`REIMS_VGPU_DISABLE_VBLANK_HYSTERESIS=1`).

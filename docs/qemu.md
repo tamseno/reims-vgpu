@@ -1614,6 +1614,24 @@ call the GPU ran it: 48 submissions after pauses of 100 ms to a second, and
   `PowerSettingRegisterNotification` with `GUID_CONSOLE_DISPLAY_STATE` tells
   its state and each change.
 
+### Sparse vertical blank interrupts on WHPX
+
+**Measured** on Windows with an RTX 5080 and a 3840 × 2160 macOS Tahoe guest
+at 144 Hz, on a 1680 × 1050 host desktop. In an instrumented build, alternating
+delayed and ordinary first interrupts during one 94 s Safari scroll changed
+the cadence for several seconds per interrupt. In nine complete 4.8 s windows
+of each kind, the median successful present rate was 82.9/s after a delayed
+interrupt and 143.1/s after an ordinary one. The median delay from the scheduled
+tick to the ring trace in those groups was 1.52 ms and 0.23 ms. This was
+deliberate delay for diagnosis. It does not estimate how often it occurs.
+
+For a reproduction, keep the same input and page, check the interrupt's
+planned time against the enable and publication, and count both guest present
+requests and successful host presents. Keep at least a full guest resampling
+interval in the trace. Separate changes to the wake timer from delays imposed
+after the timer has already returned. The former can recover the timer's
+lateness budget, while the latter can still shift callback arrival.
+
 ### Windows hosts: the guest's disk
 
 On a Windows host every drive takes QEMU's thread pool (`aio=threads`, the

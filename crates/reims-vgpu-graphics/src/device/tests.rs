@@ -423,6 +423,10 @@ impl Rig {
                 "display {i}'s refresh thread neither read its screen's mode nor waits unplugged"
             );
         }
+        // A rig drives its refreshes on a synthetic clock starting at RIG_FIRST_REFRESH.
+        for display in &device.shared.displays {
+            display.state.lock().arm.test_time = Some(0);
+        }
         let (mode, told) = screens.remove(0);
         Rig {
             device,
@@ -1391,6 +1395,100 @@ fn refresh_times_keep_to_their_grid_under_a_late_wake() {
         grid.advance(2 * PERIOD, start + 11 * PERIOD),
         (start + 11 * PERIOD, 2)
     );
+}
+
+/// The refresh thread has selected a tick, but does not wake for it until after
+/// SET_VBLANK has enabled the interrupt. The tick must count without interrupting.
+#[test]
+fn enabling_vblank_does_not_replay_an_earlier_tick() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    // Exercise the real clock in the control path.
+    rig.device.shared.displays[0].state.lock().arm.test_time = None;
+    let tick = now_ns().saturating_sub(1);
+    let seq = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (seq, RGFX_STATUS_OK));
+    rig.device.shared.refresh(0, tick);
+    assert!(rig.quiet_for(10), "a tick before the request raised VBLANK");
+    let next = now_ns();
+    rig.device.shared.refresh(0, next);
+    let event = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((event.count, event.host_time_ns), (2, next));
+    assert_eq!(rig.refreshes.load(Ordering::SeqCst), 2);
+}
+
+/// Repeating SET_VBLANK(1) keeps the original edge. Re-arming must use the new
+/// one. The count includes disabled ticks and a tick exactly on an edge is eligible.
+#[test]
+fn only_the_rising_edge_arms_vblank() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let set = |rig: &mut Rig, at, enabled| {
+        rig.device.shared.displays[0].state.lock().arm.test_time = Some(at);
+        let seq = rig.send(vblank(enabled));
+        assert_eq!(rig.complete(), (seq, RGFX_STATUS_OK));
+    };
+    set(&mut rig, 100, 1);
+    set(&mut rig, 130, 2);
+    rig.device.shared.refresh(0, 100);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count, v.host_time_ns), (1, 100));
+    set(&mut rig, 160, 0);
+    rig.device.shared.refresh(0, 170);
+    set(&mut rig, 200, 1);
+    rig.device.shared.refresh(0, 199);
+    rig.device.shared.refresh(0, 201);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count, v.host_time_ns), (4, 201));
+    rig.device.shared.refresh(0, 220);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count, v.host_time_ns), (5, 220));
+}
+
+/// A saved subscription survives a host clock change. Only the count and enable
+/// belong to the guest, not the previous host's earliest interrupt timestamp.
+#[test]
+fn a_restored_vblank_does_not_inherit_the_old_host_clock() {
+    let mut saver = Rig::new();
+    saver.start();
+    saver.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    saver.complete();
+    saver.device.shared.displays[0].state.lock().arm.test_time = Some(50_000_000_000);
+    let seq = saver.send(vblank(1));
+    assert_eq!(saver.complete(), (seq, RGFX_STATUS_OK));
+    saver.device.shared.refresh(0, 51_000_000_000);
+    let first = RgfxVblank::read_from_bytes(&saver.event().unwrap()).unwrap();
+    let mut loader = Rig::new();
+    load(&saver, &mut loader);
+    loader.device.shared.refresh(0, 200);
+    let resumed = RgfxVblank::read_from_bytes(&loader.event().unwrap()).unwrap();
+    assert_eq!(resumed.count, first.count + 1);
+    assert_eq!(resumed.host_time_ns, 200);
+}
+
+/// The request may arrive while the refresh thread is asleep, or be the reason
+/// it woke. The timing hint covers both cases and never becomes an event source.
+#[cfg(windows)]
+#[test]
+fn a_periodic_vblank_can_wake_a_parked_display() {
+    let rig = Rig::new();
+    let display = &rig.device.shared.displays[0];
+    let set = |t, enabled| {
+        display.state.lock().arm.test_time = Some(t);
+        display.set_vblank(enabled);
+        display.next_vblank_check.load(Ordering::Relaxed)
+    };
+    const T: u64 = 5_000_000_000;
+    assert_eq!(set(T, true), 0);
+    assert_eq!(set(T + 100, false), 0);
+    assert_eq!(set(2 * T, true), 2 * T);
+    assert_eq!(set(2 * T + 50, true), 2 * T);
+    assert_eq!(set(2 * T + 100, false), 3 * T);
+    assert_eq!(set(2 * T + RIG_REFRESH_STEP, true), 0);
 }
 
 /// A refresh after skipped ticks moves `VBLANK`'s count on by every tick, so the guest's period
