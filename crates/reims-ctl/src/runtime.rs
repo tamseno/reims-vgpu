@@ -2046,7 +2046,31 @@ fn context_of(
         let (vm, qemu) = (vm.clone(), qemu.clone());
         std::thread::spawn(move || starts(&vm, &qemu))
     };
-    let (smbios_error_correction, smbios_memory_slots) = smbios_of_the_model(vm, &qemu);
+    // A WHPX launch pays for a QEMU process per distinct help query. Keep
+    // the CPU questions together (one help result) and the same for SMBIOS.
+    // Only the device help lookups run on the extra worker. On Windows the
+    // actual keyboard layout belongs to the caller's thread.
+    let overlap = cfg!(windows)
+        && vm.config.profile == Profile::Q35X86_64
+        && vm.config.profile.accel(host) == "whpx";
+    let (machine, devices) = probe_pair(
+        overlap,
+        || {
+            let model = smbios_of_the_model(vm, &qemu);
+            let avx512 = avx512_xstate(vm, host, &qemu);
+            let features = cpu_extra_features(vm, host, &qemu);
+            (model, avx512, features)
+        },
+        || {
+            (
+                whpx_nested_virt_off(vm, host, &qemu),
+                keyboard_layout(&qemu),
+            )
+        },
+    );
+    let (model, avx512_xstate, cpu_extra_features) = machine;
+    let (smbios_error_correction, smbios_memory_slots) = model;
+    let (whpx_nested_virt_off, has_layout) = devices;
     Ctx {
         host,
         host_cpus: crate::create::host_cpus(),
@@ -2073,15 +2097,15 @@ fn context_of(
             }
         },
         nested_vmx: crate::host::kvm_nested_vmx(),
-        whpx_nested_virt_off: whpx_nested_virt_off(vm, host, &qemu),
+        whpx_nested_virt_off,
         model_without_avx2: crate::host::host_model_without_avx2(),
-        avx512_xstate: avx512_xstate(vm, host, &qemu),
-        cpu_extra_features: cpu_extra_features(vm, host, &qemu),
+        avx512_xstate,
+        cpu_extra_features,
         smbios_memory_type: smbios_memory_type(vm, &qemu),
         smbios_error_correction,
         smbios_memory_slots,
         cpu_brand: crate::host::cpu_brand(),
-        keyboard: keyboard(&qemu),
+        keyboard: has_layout.then(crate::keyboard::host),
         screen: crate::host::has_screen(&vm.config.extra_env),
         headless: false,
         graphics_rom: rom,
@@ -2140,11 +2164,33 @@ fn left_installer(vm: &Vm) -> Option<String> {
     })
 }
 
-/// The kind the VM's keyboard says it is, the host's ([`crate::keyboard::host`]), where `qemu`'s
-/// `usb-kbd` has a `layout`: a QEMU without it warns of the setting at its start.
-fn keyboard(qemu: &Path) -> Option<crate::keyboard::Kind> {
-    (crate::install::device_has_property(qemu, "usb-kbd", "layout") == Some(true))
-        .then(crate::keyboard::host)
+/// Ask two independent groups of QEMU questions. The caller keeps the
+/// machine checks. A worker that cannot start falls back to serial probing.
+/// The existing per-question limits, retries and process cache still apply.
+fn probe_pair<A, B: Send>(
+    overlap: bool,
+    machine: impl FnOnce() -> A,
+    devices: impl FnOnce() -> B + Copy + Send,
+) -> (A, B) {
+    if !overlap {
+        return (machine(), devices());
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, devices);
+        let main = machine();
+        let answers = match worker {
+            Ok(job) => job
+                .join()
+                .unwrap_or_else(|err| std::panic::resume_unwind(err)),
+            Err(_) => devices(),
+        };
+        (main, answers)
+    })
+}
+
+/// Whether `usb-kbd` accepts `layout`. Read the host layout only if it does.
+fn keyboard_layout(qemu: &Path) -> bool {
+    crate::install::device_has_property(qemu, "usb-kbd", "layout") == Some(true)
 }
 
 /// Whether an x86-64 VM on WHPX asks for a partition without nested virtualization
@@ -5250,6 +5296,32 @@ impl Drop for TestQemu {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn grouped_start_probes_keep_each_answer_and_call_each_group_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let caller = std::thread::current().id();
+        for overlap in [false, true] {
+            let main_calls = AtomicUsize::new(0);
+            let device_calls = AtomicUsize::new(0);
+            let result = probe_pair(
+                overlap,
+                || {
+                    assert_eq!(std::thread::current().id(), caller);
+                    main_calls.fetch_add(1, Ordering::Relaxed);
+                    (Some(3_u8), None::<u16>)
+                },
+                || {
+                    device_calls.fetch_add(1, Ordering::Relaxed);
+                    (true, false)
+                },
+            );
+            assert_eq!(result, ((Some(3), None), (true, false)));
+            assert_eq!(main_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(device_calls.load(Ordering::Relaxed), 1);
+        }
+    }
 
     /// Every kind of command a start makes for an x86-64 VM, as this host has it made, starts the
     /// QEMU that `REIMS_CTL_TEST_QEMU` names, whose guest stands still (`-S`): each device finds
