@@ -475,7 +475,7 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		                        owner->surfaceHold() ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0);
 		const uint32_t taken = owner->featureExtTaken();
 		if (!owner->surfaceHold() && (taken & RGFX_FEATURE_EXT_TEXTURE_CREATOR)) {
-			kext |= kRgfxKextFeatureTiledPair;
+			kext |= kRgfxKextFeatureTiledPair | kRgfxKextFeatureTiledAlpha;
 			if (rgfxTiledGrantOffered(out[0]))
 				kext |= kRgfxKextFeatureTiledGrant;
 		}

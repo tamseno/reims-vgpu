@@ -630,6 +630,9 @@ enum {
 	// and a tiled pair template inline. Its fourth scalar out counts the
 	// messages in the grant run, 0 if the grant was posted the ordinary way.
 	kRgfxKextFeatureTiledGrant = 1ull << 37,
+	// The tiled pair, with or without its grant, also takes a single-level
+	// A8Unorm shader input. Older gates accept BGRA8Unorm only.
+	kRgfxKextFeatureTiledAlpha = 1ull << 38,
 };
 
 // PoolTake's flags.

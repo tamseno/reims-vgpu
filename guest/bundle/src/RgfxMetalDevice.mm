@@ -1486,7 +1486,8 @@ RGFX_LOG_UNRECOGNIZED
 	// answers a block before its view has one (RgfxBuffer's bufferOverPagesOf).
 	_serializer->setPagesLater((_caps.features() & RGFX_FEATURE_IMPORT_ADDRESSES_LATER) != 0);
 #if defined(__x86_64__)
-	_serializer->setTilePairs((_caps.kextFeatures() & kRgfxKextFeatureTiledPair) != 0);
+	_serializer->setTilePairs((_caps.kextFeatures() & kRgfxKextFeatureTiledPair) != 0,
+	                          (_caps.kextFeatures() & kRgfxKextFeatureTiledAlpha) != 0);
 #endif
 	// Shared events cross processes by their tokens, which the kext names their events by.
 	_shareLink.kext = &_link;

@@ -424,7 +424,12 @@ public:
 	/// once, before the first texture; off by default, and then each message goes as before it.
 	void setCarriesTextureCreator(bool carries) { m_textureCreator = carries; }
 	bool carriesTextureCreator() const { return m_textureCreator; }
-	void setTilePairs(bool on) { m_tilePairs = on; }
+	void setTilePairs(bool on, bool alpha = false)
+	{
+		m_tilePairs = on;
+		m_alphaTiles = alpha;
+	}
+	bool alphaTiles() const { return m_alphaTiles && tilePairs(); }
 	bool reserveTileGrant(uint64_t length, const RgfxTiledCreation &request,
 	                      RgfxTiledOffer &offer);
 	void finishTileGrant(const RgfxTiledOffer &offer, uint32_t posted, uint64_t address,
@@ -1083,6 +1088,7 @@ private:
 	bool m_privateRenderState = false;
 	bool m_textureCreator = false;
 	bool m_tilePairs = false;
+	bool m_alphaTiles = false;
 	bool m_asksManagedPlace = false;
 	bool m_rateMaps = false;
 	bool m_managedAtCopy = false;

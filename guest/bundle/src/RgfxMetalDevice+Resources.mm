@@ -39,12 +39,18 @@ namespace {
 // custom descriptors and out-of-range requests take the full validation path.
 // This copies descriptor metadata only. Every memory access uses the real pages.
 MTLTextureDescriptor *pairDescriptor(MTLTextureDescriptor *descriptor, NSUInteger length,
-                                     NSUInteger offset, NSUInteger pitch, id<MTLDevice> device)
+                                     NSUInteger offset, NSUInteger pitch, id<MTLDevice> device,
+                                     bool alphaTiles)
 {
 	static Class ordinary = object_getClass([MTLTextureDescriptor new]);
 	if (ordinary == Nil || object_getClass(descriptor) != ordinary ||
-	    descriptor.textureType != MTLTextureType2D ||
-	    descriptor.pixelFormat != MTLPixelFormatBGRA8Unorm)
+	    descriptor.textureType != MTLTextureType2D)
+		return nil;
+	const bool alpha = alphaTiles && descriptor.pixelFormat == MTLPixelFormatA8Unorm &&
+	                   descriptor.usage == MTLTextureUsageShaderRead &&
+	                   descriptor.mipmapLevelCount == 1 &&
+	                   (descriptor.resourceOptions & ~MTLResourceStorageModeMask) == 0;
+	if (!alpha && descriptor.pixelFormat != MTLPixelFormatBGRA8Unorm)
 		return nil;
 	// Only prevalidate descriptors that cannot trigger Metal's assertion.
 	// Every other descriptor still waits for a successful buffer creation
@@ -62,7 +68,7 @@ MTLTextureDescriptor *pairDescriptor(MTLTextureDescriptor *descriptor, NSUIntege
 	if (storage != MTLStorageModeShared && storage != MTLStorageModeManaged &&
 	    storage != MTLStorageModePrivate)
 		return nil;
-	const NSUInteger row = width * 4;
+	const NSUInteger row = width * (alpha ? 1 : 4);
 	if (pitch < row || offset > length || row > length - offset ||
 	    height - 1 > (length - offset - row) / pitch)
 		return nil;
@@ -424,7 +430,8 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 	MTLTextureDescriptor *tile = nil;
 	if (serializer && serializer->tilePairs() && deallocator == nil && bytes != nullptr &&
 	    length > 0 && length <= 65536)
-		tile = pairDescriptor(descriptor, length, offset, bytesPerRow, self);
+		tile = pairDescriptor(descriptor, length, offset, bytesPerRow, self,
+		                      serializer->alphaTiles());
 	RgfxCreatorTextureMessage first = {};
 	id<MTLBuffer> buffer;
 	if (tile != nil) {

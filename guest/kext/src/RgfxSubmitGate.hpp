@@ -101,18 +101,21 @@ inline bool rgfxTiledSubmitValid(const RgfxTiledSubmit &pair, uint32_t context,
 	const auto &b = pair.buffer;
 	const auto &t = pair.texture;
 	const auto &d = t.desc;
-	// MTLPixelFormatBGRA8Unorm, MTLTextureType2D and Shared storage.
+	// A8Unorm has one byte per texel, BGRA8Unorm four. Keep the
+	// additional case to one level, shader reads and plain Shared storage.
+	const bool alpha = d.pixel_format == 1 && d.mipmap_level_count == 1 &&
+	                   d.usage == 1 && d.options == 0 && b.options == 0;
 	// The guest's original Metal validation still runs on the creating device.
 	if (!rgfxTiledSubmitFields(pair, context, beforeGrant) || b.obj_id == 0 ||
 	    t.obj_id == 0 || (b.options & ~0x30fu) != 0 || b.reserved_44 != 0 ||
 	    pair.creator.descriptor_storage_mode > 2 ||
-	    d.pixel_format != 80 || d.texture_type != 2 || (d.options & 0xf0u) != 0 ||
+	    (!alpha && d.pixel_format != 80) || d.texture_type != 2 || (d.options & 0xf0u) != 0 ||
 	    (d.usage & ~0x17u) != 0 || d.reserved_2c != 0 || d.depth != 1 ||
 	    d.array_length != 1 || d.sample_count != 1 || d.width == 0 || d.width > 16384 ||
 	    d.height == 0 || d.height > 16384 || d.mipmap_level_count == 0 ||
 	    d.mipmap_level_count > 15 || ((d.width | d.height) >> (d.mipmap_level_count - 1)) == 0)
 		return false;
-	const uint64_t length = b.length, row = 4ull * d.width;
+	const uint64_t length = b.length, row = (alpha ? 1ull : 4ull) * d.width;
 	return t.bytes_per_row >= row && t.offset <= length && row <= length - t.offset &&
 	       d.height - 1 <= (length - t.offset - row) / t.bytes_per_row;
 }

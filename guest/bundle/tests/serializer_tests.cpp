@@ -5707,6 +5707,16 @@ void test_tiled_pages_pair()
 		CHECK(!ser.tilePairs());
 		ser.setPagesLater(false);
 		CHECK(ser.tilePairs());
+		CHECK(!ser.alphaTiles()); // A gate offering BGRA only.
+		ser.setTilePairs(false, true);
+		CHECK(!ser.alphaTiles());
+		ser.setTilePairs(true, true);
+		CHECK(ser.alphaTiles());
+		ser.setPagesLater(true);
+		CHECK(!ser.alphaTiles());
+		ser.setPagesLater(false);
+		ser.setTilePairs(true);
+		CHECK(!ser.alphaTiles());
 		auto tile = tiledTestMessage(4);
 		log.batchTakes = n;
 		if (n == 2) {
