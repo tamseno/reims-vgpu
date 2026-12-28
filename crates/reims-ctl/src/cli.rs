@@ -1883,9 +1883,14 @@ pub fn main(cli: Cli) -> Result<i32> {
         ),
         Cmd::Show { name } => {
             let vm = Registry::load()?.open(&name)?;
-            show(&vm, host);
-            for line in still_to_do(&vm, host) {
-                println!("{line}");
+            let mode = std::env::var_os("REIMS_CTL_INSPECT_ONLY");
+            if inspect_only(mode.as_deref()) {
+                show_fields(&vm, host, true);
+            } else {
+                show(&vm, host);
+                for line in still_to_do(&vm, host) {
+                    println!("{line}");
+                }
             }
         }
         Cmd::Set(a) => set(*a, host)?,
@@ -3172,6 +3177,16 @@ pub fn firewall_note(forwards: &[vm::Forward], windows: bool) -> Option<&'static
 /// Lines describing a VM, for `show` and the interface's details: its state as QEMU's pid has
 /// it, paused where `paused` says why its guest stands still.
 pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(String, String)> {
+    describe_with(vm, host, paused, false)
+}
+
+// Keep a single formatter for every field used by both the client and the interface.
+fn describe_with(
+    vm: &Vm,
+    host: Host,
+    paused: Option<&runtime::Paused>,
+    inspecting: bool,
+) -> Vec<(String, String)> {
     let c = &vm.config;
     let mut v: Vec<(String, String)> = Vec::new();
     let mut add = |k: &str, val: String| v.push((k.into(), val));
@@ -3201,19 +3216,21 @@ pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(S
         add("aux", paths::tilde(&vm.path(&a.aux)));
         add("ecid", format!("{:#018x}", a.ecid));
     }
-    let snapshots = crate::snapshot::list(vm).unwrap_or_default();
-    add(
-        "snapshots",
-        match snapshots.last() {
-            None => "none".into(),
-            Some(last) => format!(
-                "{} (the last {:?}, taken {})",
-                snapshots.len(),
-                last.name,
-                last.taken
-            ),
-        },
-    );
+    if !inspecting {
+        let snapshots = crate::snapshot::list(vm).unwrap_or_default();
+        add(
+            "snapshots",
+            match snapshots.last() {
+                None => "none".into(),
+                Some(last) => format!(
+                    "{} (the last {:?}, taken {})",
+                    snapshots.len(),
+                    last.name,
+                    last.taken
+                ),
+            },
+        );
+    }
     let graphics = c.graphics();
     match graphics {
         vm::Graphics::VmwareSvga => add(
@@ -3339,7 +3356,7 @@ pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(S
         },
     );
     // What of it the host lacks is among the VM's warnings (runtime::warnings).
-    if c.wireless {
+    if c.wireless && !inspecting {
         add(
             "wireless",
             crate::wireless::gives(c.profile, host.os).into(),
@@ -3403,8 +3420,10 @@ pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(S
                 .join(" "),
         );
     }
-    for (k, val) in &c.extra_env {
-        add("env", format!("{k}={val}"));
+    if !inspecting {
+        for (k, val) in &c.extra_env {
+            add("env", format!("{k}={val}"));
+        }
     }
     v
 }
@@ -3419,12 +3438,27 @@ fn still_to_do(vm: &Vm, host: Host) -> Vec<String> {
         .collect()
 }
 
-fn show(vm: &Vm, host: Host) {
+// Reims-Go asks for the fields of a VM on both sides of its operation lock.
+// Only the show subprocess opts in. The start still runs its own checks.
+fn inspect_only(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn show_fields(vm: &Vm, host: Host, inspecting: bool) {
     println!("{}", vm.name());
     let paused = runtime::running(vm).then(|| paused(vm)).flatten();
-    for (k, v) in shown(vm, host, paused.as_ref()) {
+    let lines = if inspecting {
+        describe_with(vm, host, paused.as_ref(), true)
+    } else {
+        shown(vm, host, paused.as_ref())
+    };
+    for (k, v) in lines {
         println!("  {k:<13} {v}");
     }
+}
+
+fn show(vm: &Vm, host: Host) {
+    show_fields(vm, host, false);
     if let Some(changed) = opencore::sip_changed(vm) {
         println!("  System Integrity Protection: {changed}");
     }
@@ -7020,6 +7054,43 @@ mod tests {
         assert_eq!(firewall_note(&[ssh], true), None);
         assert_eq!(firewall_note(&[], true), None);
         assert_eq!(firewall_note(&[smb, mdns], false), None);
+    }
+
+    #[test]
+    fn show_inspection_requires_an_exact_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!inspect_only(None));
+        for value in ["", "0", "01", "true", " 1", "1 ", "1\n"] {
+            assert!(!inspect_only(Some(OsStr::new(value))));
+        }
+        assert!(inspect_only(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn show_inspection_keeps_the_same_client_fields() {
+        let mut vm = Vm {
+            dir: "/nonexistent/reims-ctl/t".into(),
+            config: vm::tests::x86_64_config(),
+        };
+        let host = Host::current();
+        vm.config.network.enabled = true;
+        vm.config.network.ssh_port = Some(2222);
+        vm.config.audio.enabled = true;
+        vm.config.extra_env.insert("EXAMPLE".into(), "one".into());
+        for count in [1, 2] {
+            vm.config.display.count = count;
+            vm.config.wireless = false;
+            let mut expected = shown(&vm, host, None);
+            assert!(expected.iter().any(|(key, _)| key == "snapshots"));
+            assert!(expected.iter().any(|(key, _)| key == "env"));
+            expected.retain(|(key, _)| key != "snapshots" && key != "env");
+            assert_eq!(describe_with(&vm, host, None, true), expected);
+
+            // The client reads the network field. It does not ask about the host radios.
+            vm.config.wireless = true;
+            assert_eq!(describe_with(&vm, host, None, true), expected);
+        }
     }
 
     /// A VM's summary and its printed command say how many windows it opens: one, as before
