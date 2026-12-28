@@ -915,7 +915,7 @@ pub struct RtDevice {
     /// it holds this (core's `Platform::free_given_back`), and the releases run on its thread.
     tiled_takes: crate::core::sync::Mutex<()>,
     /// Its heaps' budgets looked at while it lives (`super::heaps`).
-    _heaps: Option<super::heaps::Watch>,
+    heaps: Option<super::heaps::Watch>,
 }
 
 /// Where a device's GPU lies on the host, as Vulkan answers it, which the host's video opens its
@@ -1000,6 +1000,17 @@ impl RtDevice {
     pub fn memory_room(&self) -> Option<u64> {
         let held = self.rt.counters().gauges().host_bytes;
         self.memory_limit.map(|limit| limit.saturating_sub(held))
+    }
+
+    /// Current unused budget of the heap behind Private blocks. None where that memory is
+    /// shared with the host or the driver does not report its budget.
+    pub fn private_memory_room(&self) -> Option<u64> {
+        if self.facts.unified_memory {
+            return None;
+        }
+        self.heaps
+            .as_ref()?
+            .private_room(self.rt.memory_types().private)
     }
 
     /// What the platform read of it.
@@ -1488,7 +1499,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         memory_limit,
         owed_merges: Arc::default(),
         tiled_takes: crate::core::sync::Mutex::new(()),
-        _heaps: heaps,
+        heaps,
     }))
 }
 

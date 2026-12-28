@@ -12,8 +12,8 @@
 //! ask the driver nothing: they give the last look, with its age, the most used and the least
 //! budget of any look, and how many looks saw a heap past its budget and by how much at most. The
 //! first look past a budget writes a line, and each counts ([`PAST_BUDGET_CODE`]). A physical
-//! device that does not list the extension is not looked at. A diagnostic: nothing rt or the
-//! guest does follows from it.
+//! device that does not list the extension is not looked at. The startup pool asks separately
+//! for the current space on the heap that backs Private blocks, never a previous look's budget.
 //!
 //! The looks are of the process's latest device, until its [`Watch`] drops, which waits for a look
 //! in progress: no query runs beside the instance's end.
@@ -129,6 +129,25 @@ static LOOKED: Mutex<(u64, Option<Looked>)> = Mutex::new((0, None));
 /// Keeps a device looked at: its drop, with the device's, ends the looks.
 pub(super) struct Watch(u64);
 
+impl Watch {
+    /// Space still available on the heap of rt's Private memory type. A device no longer
+    /// watched, or a driver that gives no budget, has no room to promise for optional blocks.
+    pub(super) fn private_room(&self, private: u32) -> Option<u64> {
+        let looked = LOOKED.lock();
+        let device = looked.1.as_ref().filter(|device| device.watch == self.0)?;
+        // SAFETY: this watch holds the instance and was only installed for a physical device
+        // that lists the extension.
+        let (memory, heaps) = unsafe { heaps_of(device.instance.raw().1, device.physical) };
+        room_for_type(memory.memory_types_as_slice(), &heaps, private)
+    }
+}
+
+fn room_for_type(types: &[vk::MemoryType], heaps: &[Heap], private: u32) -> Option<u64> {
+    let index = types.get(private as usize)?.heap_index;
+    let heap = heaps.get(index as usize)?;
+    (heap.local && heap.budget != 0).then(|| heap.budget.min(heap.size).saturating_sub(heap.used))
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
         let gone = {
@@ -178,13 +197,16 @@ pub(super) unsafe fn watch(instance: &rt::Instance, physical: vk::PhysicalDevice
 /// # Safety
 ///
 /// `physical` is a live `instance`'s, and lists `VK_EXT_memory_budget`.
-unsafe fn heaps_of(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Vec<Heap> {
+unsafe fn heaps_of(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> (vk::PhysicalDeviceMemoryProperties, Vec<Heap>) {
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
     // SAFETY: the caller's; the one structure chained is of an extension the device lists.
     unsafe { instance.get_physical_device_memory_properties2(physical, &mut memory) };
     let memory = memory.memory_properties;
-    (memory.memory_heaps_as_slice().iter())
+    let heaps = (memory.memory_heaps_as_slice().iter())
         .zip(budget.heap_budget.into_iter().zip(budget.heap_usage))
         .map(|(heap, (budget, used))| Heap {
             size: heap.size,
@@ -192,7 +214,8 @@ unsafe fn heaps_of(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Ve
             budget,
             used,
         })
-        .collect()
+        .collect();
+    (memory, heaps)
 }
 
 /// A look at the latest device's heaps, where one is watched. Called where a driver may run.
@@ -204,7 +227,7 @@ pub(super) fn look() {
         };
         // SAFETY: the watched device's, of the instance it holds, which lists the extension
         // (`watch`).
-        let heaps = unsafe { heaps_of(device.instance.raw().1, device.physical) };
+        let (_, heaps) = unsafe { heaps_of(device.instance.raw().1, device.physical) };
         let now = rt::host_time();
         let past = device.seen.look(now, heaps);
         (past != 0).then(|| device.seen.text(now))
@@ -241,6 +264,24 @@ mod tests {
             budget,
             used,
         }
+    }
+
+    #[test]
+    fn private_room_uses_only_the_heap_of_the_requested_type() {
+        let types = [
+            vk::MemoryType::default().heap_index(1),
+            vk::MemoryType::default().heap_index(0),
+            vk::MemoryType::default().heap_index(2),
+        ];
+        let other = heap(16000, true, 15000, 300);
+        let room = |private, h| room_for_type(&types, &[other, h], private);
+        assert_eq!(room(0, heap(8000, true, 7500, 6000)), Some(1500 * MIB));
+        assert_eq!(room(0, heap(8000, true, 9000, 7000)), Some(1000 * MIB));
+        assert_eq!(room(0, heap(8000, true, 6000, 7000)), Some(0));
+        assert_eq!(room(0, heap(8000, true, 0, 0)), None);
+        assert_eq!(room(0, heap(8000, false, 7000, 0)), None);
+        assert_eq!(room(2, other), None);
+        assert_eq!(room(3, other), None);
     }
 
     /// The line gives each heap as the last look saw it, with that look's age, the most used and

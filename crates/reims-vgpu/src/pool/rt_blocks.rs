@@ -43,6 +43,7 @@ use reims_vgpu_vulkan::core::platform::values::NilCause;
 use reims_vgpu_vulkan::core::trace;
 use reims_vgpu_vulkan::rt_platform::{RtDevice, RtObj};
 
+use super::private_blocks::UNIT_LEN;
 use super::replay_identity::no_replay;
 use super::{
     BlockCapture, BlockError, BlockHolds, BlockId, BlockInfo, BlockSource, MemoryClass,
@@ -51,6 +52,27 @@ use super::{
 use crate::Error;
 use crate::refused::Refused;
 use crate::snapshot_bytes::CHUNK;
+
+/// Give startup at most 1/64 of the unused Private heap budget, capped at 128 MiB.
+/// Below 64 MiB of headroom leave the pool entirely to demand.
+fn startup_budget(room: Option<u64>) -> u64 {
+    let bytes = (room.unwrap_or(0) / 64).min(128 << 20);
+    if bytes < 64 << 20 { 0 } else { bytes }
+}
+
+/// The guest takes 16 MiB at a time. Count whole allocations against the budget and keep
+/// one guest block free in the last one. A smaller take can then land there without
+/// breaking rt's last wholly free allocation and starting a replacement beside a submit.
+fn startup_blocks(budget: u64, allocation: u64) -> u64 {
+    if allocation <= UNIT_LEN || !allocation.is_multiple_of(UNIT_LEN) {
+        return 0;
+    }
+    budget
+        .checked_div(allocation)
+        .unwrap_or_default()
+        .saturating_mul(allocation / UNIT_LEN)
+        .saturating_sub(1)
+}
 
 /// The pool's blocks from an rt device, with the handle of each one handed out.
 pub(crate) struct RtBlocks {
@@ -76,33 +98,54 @@ impl RtBlocks {
         }
     }
 
-    /// On Windows with a large discrete NVIDIA heap, each first 16 MiB buffer in
-    /// a new 64 MiB unit can stall unrelated GPU submissions while the driver
-    /// makes its replacement. Take the first two units before WindowServer starts.
-    /// These are the same buffer-only Private blocks its queues would otherwise
-    /// take during login. A failed reservation leaves normal demand allocation in place.
+    /// Prepare only ordinary buffer-only Private blocks. A device that can load a snapshot
+    /// must leave the captured addresses free. The first take tells us the actual allocation
+    /// size: rt counts the whole allocation once a consumer holds its first block.
     pub(crate) fn for_boot(mut self) -> Self {
-        let facts = self.device.facts();
-        if cfg!(windows)
-            && facts.vendor_id == 0x10de
-            && !facts.unified_memory
-            && facts.device_local >= 10 << 30
-        {
-            self.prepare_buffers(8);
+        let device = self.device.rt();
+        if cfg!(target_os = "linux") && device.buffer_device_address_capture_replay() {
+            return self;
         }
+        let budget = startup_budget(self.device.private_memory_room());
+        if budget == 0 {
+            return self;
+        }
+        let counters = device.counters();
+        let before = counters.gauges();
+        if before.spilled_bytes != 0 {
+            return self;
+        }
+        let Ok(first) = device.take_buffer_block(MemoryClass::Private, UNIT_LEN) else {
+            return self;
+        };
+        let after = counters.gauges();
+        let allocation = after
+            .private_take_held_bytes
+            .saturating_sub(before.private_take_held_bytes);
+        let count = startup_blocks(budget, allocation);
+        if count == 0 || !first.device_local || first.offset != 0 || first.len != UNIT_LEN {
+            return self;
+        }
+        self.initial.get_mut().push(first);
+        self.prepare_buffers(count);
         self
     }
 
-    fn prepare_buffers(&mut self, count: usize) {
+    fn prepare_buffers(&mut self, count: u64) {
         let initial = self.initial.get_mut();
-        for _ in 0..count {
+        for _ in initial.len() as u64..count {
             let Ok(block) = self
                 .device
                 .rt()
-                .take_buffer_block(MemoryClass::Private, super::private_blocks::UNIT_LEN)
+                .take_buffer_block(MemoryClass::Private, UNIT_LEN)
             else {
-                break;
+                initial.clear();
+                return;
             };
+            if !block.device_local || block.len != UNIT_LEN {
+                initial.clear();
+                return;
+            }
             initial.push(block);
         }
         initial.reverse();
@@ -185,12 +228,11 @@ impl RtBlocks {
                 self.device.rt().take_block(class, len),
             ),
             BlockHolds::Buffers => {
-                let prepared =
-                    if class == MemoryClass::Private && len == super::private_blocks::UNIT_LEN {
-                        self.initial.lock().pop()
-                    } else {
-                        None
-                    };
+                let prepared = if class == MemoryClass::Private && len == UNIT_LEN {
+                    self.initial.lock().pop()
+                } else {
+                    None
+                };
                 let taken = match prepared {
                     Some(block) => {
                         if started.is_some() {
@@ -507,6 +549,38 @@ mod tests {
     use crate::platform::counted;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn private_startup_uses_only_a_share_of_known_room() {
+        assert_eq!(startup_budget(None), 0);
+        assert_eq!(startup_budget(Some(0)), 0);
+        assert_eq!(startup_budget(Some(4096 * MIB - 1)), 0);
+        assert_eq!(startup_budget(Some(4096 * MIB)), 64 * MIB);
+        assert_eq!(startup_budget(Some(6144 * MIB)), 96 * MIB);
+        assert_eq!(startup_budget(Some(u64::MAX)), 128 * MIB);
+    }
+
+    #[test]
+    fn private_startup_leaves_space_in_the_last_allocation() {
+        for (budget, slab, expected) in [
+            (128, 0, 0),
+            (128, 16, 0),
+            (128, 24, 0),
+            (0, 64, 0),
+            (64, 128, 0),
+            (64, 32, 3),
+            (96, 32, 5),
+            (96, 64, 3),
+            (128, 64, 7),
+        ] {
+            let count = startup_blocks(budget * MIB, slab * MIB);
+            assert_eq!(count, expected);
+            if count != 0 {
+                assert!((count + 1) * UNIT_LEN <= budget * MIB);
+                assert_eq!(((count + 1) * UNIT_LEN) % (slab * MIB), 0);
+            }
+        }
+    }
 
     /// A set of known blocks the test reads: each block's address and length, by its number.
     #[derive(Default, Clone)]
