@@ -81,6 +81,11 @@
 //! `presents_stay_on_rt_s_one_queue` (the crate's `tests/one_queue.rs`) fails at a call of either
 //! anywhere but this module's present and the VA-API arm's own device.
 //!
+//! **When a frame showed** ([`RtSwapchain::shown`]) is told for the last few presents whose showing
+//! ended a draw's wait for its turn, for reims-vgpu's record of late frames
+//! (`graphics::late_frames`), as are the times of the last present's call
+//! ([`RtSwapchain::last_present`]).
+//!
 //! **Its calls are timed** for the host's summary, where it counts them
 //! ([`super::window_times`]): each `vkAcquireNextImageKHR` call and each `vkQueuePresentKHR` call,
 //! each present's wait before its call for rt's lock of the presenting queue, and each
@@ -132,6 +137,7 @@ use ash::{khr, vk};
 use metal2vulkan_runtime as rt;
 
 use crate::core::long_waits;
+use crate::core::num::{ToU64 as _, ToUsize as _};
 use crate::core::platform::Handle as _;
 use crate::core::platform::os::Clock as _;
 use crate::core::present_call;
@@ -155,6 +161,31 @@ use super::window_times;
 
 /// The log target.
 const TARGET: &str = "reims_vgpu_vulkan::rt_swapchain";
+
+/// The presents whose showing is kept: more than wait at once.
+const SEEN: usize = 8;
+
+/// A present the window system took ([`RtSwapchain::last_present`]), its times on rt's host clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Made {
+    /// Its number among the window's.
+    pub number: u64,
+    /// When its call began, with rt's lock of its presenting queue held.
+    pub called: u64,
+    /// When the call returned.
+    pub returned: u64,
+}
+
+/// What is known of a present's showing ([`RtSwapchain::shown`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// The driver told of it as a draw waited for it, then, on rt's host clock.
+    At(u64),
+    /// The driver does not tell, or it had shown when a draw first asked.
+    Untold,
+    /// A draw may yet wait for it.
+    NotYet,
+}
 
 /// The call rt's refusals of a drawable's texture and of its acquire are counted under.
 const NEXT_DRAWABLE: &str = "nextDrawable";
@@ -768,6 +799,11 @@ pub struct RtSwapchain {
     /// Windows in-flight limiter for `FIFO_LATEST_READY` / `MAILBOX` swapchains (`Some` only on
     /// Windows with a latest-frame mode and `VK_KHR_present_wait`).
     mailbox_pace: Option<MailboxPace>,
+    /// The last presents whose showing ended a wait ([`Turn::seen`]), each its number and when, on
+    /// rt's host clock, at its number's place.
+    seen: [(u64, u64); SEEN],
+    /// The last present the window system took.
+    made: Made,
     /// A refresh of the window's screen, in nanoseconds; 0 where it is not known
     /// ([`RtSwapchain::set_refresh`]).
     refresh: u64,
@@ -944,6 +980,8 @@ impl RtSwapchain {
             present_wait,
             turn: Turn::default(),
             mailbox_pace,
+            seen: [(0, 0); SEEN],
+            made: Made::default(),
             refresh: 0,
             stale: false,
             pending: None,
@@ -1250,10 +1288,21 @@ impl RtSwapchain {
             }
             came
         };
-        let waited_ns = now().saturating_sub(began);
+        let ended = now();
+        let waited_ns = ended.saturating_sub(began);
         long.end("window-turn");
         self.blocked = self.blocked.saturating_add(waited_ns);
         self.pacing.record_turn_wait(waited_ns);
+        if let Some((number, at)) = self.turn.seen()
+            && let Some(slot) = self.seen.get_mut((number % SEEN.to_u64()).to_usize())
+            && slot.0 != number
+        {
+            // The wait's clock is the platform's, which counts a sleep of the host's.
+            *slot = (
+                number,
+                trace::now().saturating_sub(ended.saturating_sub(at)),
+            );
+        }
         if let Some(e) = failed {
             // The take answers what else it says of the swapchain.
             self.note("vkWaitForPresentKHR", e);
@@ -1480,6 +1529,18 @@ impl RtSwapchain {
     /// commit), the image kept for the next draw, or where rt's device is lost, as it is before
     /// any frame ends with rt's error naming a lost device (the module doc, "A lost device").
     pub fn present(&mut self, frame: Frame, command_buffer: &RtCommandBuffer) -> Present {
+        self.present_after(frame, command_buffer, &mut || {})
+    }
+
+    /// [`RtSwapchain::present`], `before` called right before its `vkQueuePresentKHR`, with rt's
+    /// lock of the presenting queue held: what a caller asks the window system of the commit the
+    /// call makes. Not called where no present is made.
+    pub fn present_after(
+        &mut self,
+        frame: Frame,
+        command_buffer: &RtCommandBuffer,
+        before: &mut dyn FnMut(),
+    ) -> Present {
         let raw = command_buffer.rt().clone();
         if matches!(
             raw.status(),
@@ -1561,6 +1622,7 @@ impl RtSwapchain {
         let mut call_returned = 0;
         let mut held = None;
         let present = |queue: vk::Queue| {
+            before();
             called = trace::now();
             let call = present_call::begin(mode);
             // SAFETY: the present is the only call on rt's presenting queue, inside its lock; the
@@ -1611,6 +1673,11 @@ impl RtSwapchain {
                     present_mode_name(self.mode),
                 );
                 self.stale |= suboptimal;
+                self.made = Made {
+                    number: image.presented,
+                    called,
+                    returned: call_returned,
+                };
                 return Present::Taken;
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {}
@@ -1622,6 +1689,27 @@ impl RtSwapchain {
         }
         self.stale = true;
         Present::Unshown
+    }
+
+    /// The last present the window system took.
+    pub fn last_present(&self) -> Made {
+        self.made
+    }
+
+    /// Whether present number `number` is known to have shown, and when.
+    pub fn shown(&self, number: u64) -> Shown {
+        let seen = self.seen.get((number % SEEN.to_u64()).to_usize());
+        match seen {
+            Some(&(seen, at)) if seen == number && number != 0 => Shown::At(at),
+            _ if self.present_wait.is_none() || !self.turn.tells() => Shown::Untold,
+            _ if self.turn.shown() >= number => Shown::Untold,
+            _ => Shown::NotYet,
+        }
+    }
+
+    /// The name of its present mode, and whether that shows the newest frame alone.
+    pub fn mode(&self) -> (&'static str, bool) {
+        (present_mode_name(self.mode), shows_newest(self.mode))
     }
 
     /// Image `index` of the current swapchain.

@@ -574,8 +574,7 @@ impl Files {
         for (name, size) in [(DISK, disk_size), (AUX_TRIMMED, AUX_SIZE)] {
             let p = self.part(name);
             let f = File::create(&p).with_context(|| format!("make {}", p.display()))?;
-            let _ = crate::sys::set_sparse(&f);
-            f.set_len(size)
+            crate::sys::set_len(&f, size)
                 .with_context(|| format!("size {} to {size} bytes", p.display()))?;
         }
         Ok(())
@@ -601,7 +600,7 @@ impl Files {
             copy_ranges(&from, len, &kept, &to)?;
         }
         let p = self.part(AUX_TRIMMED);
-        (File::create(&p).and_then(|f| f.set_len(AUX_SIZE)))
+        (File::create(&p).and_then(|f| crate::sys::set_len(&f, AUX_SIZE)))
             .with_context(|| format!("make {}", p.display()))
     }
 
@@ -698,8 +697,7 @@ fn clone_file(from: &Path, to: &Path) -> bool {
 fn copy_sparse(from: &File, at: u64, len: u64, to: &Path) -> Result<()> {
     use reims_apfs::file_at::FileAt as _;
     let out = File::create(to).with_context(|| format!("make {}", to.display()))?;
-    let _ = crate::sys::set_sparse(&out);
-    out.set_len(len)?;
+    crate::sys::set_len(&out, len)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut done = 0;
     while done < len {
@@ -733,8 +731,7 @@ fn between(ranges: &[(u64, u64)], len: u64) -> Vec<(u64, u64)> {
 fn copy_ranges(from: &File, len: u64, ranges: &[(u64, u64)], to: &Path) -> Result<()> {
     use reims_apfs::file_at::FileAt as _;
     let out = File::create(to).with_context(|| format!("make {}", to.display()))?;
-    let _ = crate::sys::set_sparse(&out);
-    out.set_len(len)?;
+    crate::sys::set_len(&out, len)?;
     let mut buf = vec![0u8; 1 << 20];
     for &(mut at, end) in ranges {
         while at < end {
@@ -1223,6 +1220,11 @@ fn machine_identifier(ecid: u64) -> Value {
 pub mod testkit {
     use super::*;
 
+    /// The length of the tests' own disks, nearly the least that has room for the three
+    /// partitions, and less than a restore's ([`MIN_DISK`]): on Windows a copy, and qemu-img, read
+    /// all of it, holes too.
+    pub const LEN: u64 = 7 << 30;
+
     /// Writes `b` at `at` in the file `p`.
     pub fn write_at(p: &Path, at: u64, b: &[u8]) {
         use reims_apfs::file_at::FileAt as _;
@@ -1424,9 +1426,9 @@ pub mod testkit {
     /// `vm.toml`'s neighbours a restore writes. Returns the table, NVRAM and the trimmed
     /// auxiliary storage.
     pub fn restore_for_eacs(d: &Path) -> (Table, Nvram, Vec<u8>) {
-        let table = Table::layout(MIN_DISK).unwrap();
+        let table = Table::layout(LEN).unwrap();
         let f = Files::new(d);
-        f.make(MIN_DISK).unwrap();
+        f.make(LEN).unwrap();
         table
             .write(&mut OpenOptions::new().write(true).open(f.part(DISK)).unwrap())
             .unwrap();
@@ -1496,7 +1498,7 @@ pub mod testkit {
         let copy = d.join(EACS_ISC);
         let _ = std::fs::remove_file(&copy);
         let len: u64 = 128 << 20;
-        File::create(&copy).unwrap().set_len(len).unwrap();
+        crate::sys::set_len(&File::create(&copy).unwrap(), len).unwrap();
         let part = crate::gpt::Partition {
             kind: Uuid::nil(),
             guid: Uuid::nil(),

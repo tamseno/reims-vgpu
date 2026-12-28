@@ -47,7 +47,7 @@ use crate::runtime;
 use crate::vm::Vm;
 use crate::work::{Count, Counted};
 use anyhow::{Context, Result, anyhow, bail};
-use reims_restore::sys::{self, steps, sync_dir, synced};
+use reims_restore::sys::{steps, sync_dir, synced};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -643,10 +643,10 @@ fn let_go_of_kept(vm: &Vm, runs_on_kept: bool) {
 fn run_from(dir: &Path, vm: &Vm, q: &mut Qmp) -> Result<()> {
     let used = vm.dir.join(USED);
     let _ = steps::remove_dir_all(&used);
-    sys::rename(dir, &used)?;
+    crate::os::rename_held(dir, &used, crate::os::HELD_FOLDER)?;
     if let Err(e) = q.cont() {
         if !q.resumed() {
-            sys::rename(&used, dir)?;
+            crate::os::rename_held(&used, dir, crate::os::HELD_FOLDER)?;
         }
         return Err(e);
     }
@@ -975,14 +975,19 @@ fn tsc_frequency(q: &mut Qmp) -> Result<u64> {
 /// Refuses, before a file is written, a USB device is taken out or the guest is paused, what QEMU
 /// would refuse as it began to save the VM `name`: a device that holds a migration up (one of the
 /// host's passed through), and what its graphics device says of a save asked now. The device asks
-/// again as the save begins, as the guest runs on until then. A device without the property is of a
-/// QEMU from before any could save: the VM has run since before an update.
+/// again as the save begins, as the guest runs on until then. reims-graphics without the property is
+/// of a QEMU from before any could save: the VM has run since before an update.
 fn refuse_now(q: &mut Qmp, name: &str) -> Result<()> {
     let state = q.execute("query-migrate", None)?;
     if let Some(why) = state["blocked-reasons"][0].as_str() {
         return Err(runs_on_for(name, &device_s(why, name)));
     }
     let said = match q.display(SNAPSHOT_REFUSAL) {
+        Err(e) if e.to_string().contains("'vmware-svga.") => {
+            let why =
+                "its graphics are vmware-svga, and only a VM with reims-vgpu's can be suspended";
+            return Err(runs_on_for(name, why));
+        }
         Err(e) if e.to_string().contains(SNAPSHOT_REFUSAL) => {
             let why = "its reims-vgpu is from before an update, and can't save it";
             return Err(runs_on_for(name, &format!("{why}. {START_AGAIN}")));
@@ -1230,7 +1235,7 @@ fn save_stopped(
         synced(&f)
     })?;
     let _ = sync_dir(part);
-    sys::rename(part, &vm.dir.join(DIR))?;
+    crate::os::rename_held(part, &vm.dir.join(DIR), crate::os::HELD_FOLDER)?;
     Ok(())
 }
 
@@ -1739,7 +1744,7 @@ pub fn put_in(vm: &Vm, from: &Path) -> Result<()> {
     let mut r = read_in(from)?;
     r.changing = true;
     write_record(&part.join(RECORD), &r)?;
-    sys::rename(&part, &vm.dir.join(DIR))?;
+    crate::os::rename_held(&part, &vm.dir.join(DIR), crate::os::HELD_FOLDER)?;
     Ok(())
 }
 

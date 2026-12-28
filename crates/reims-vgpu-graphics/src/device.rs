@@ -283,6 +283,7 @@
 //! until the reset.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -290,6 +291,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use zerocopy::{FromBytes, IntoBytes};
 
+use crate::answer_times::AnswerTimes;
 use crate::clock::now_ns;
 use crate::control;
 use crate::device::backlog::Backlog;
@@ -302,7 +304,7 @@ use crate::display::{
 };
 use crate::ops::{RGFX_COMMAND_BUFFER_OPS_OFFSET, RgfxCommandBuffer, ends_in_ask};
 use crate::region::Region;
-use crate::ring::{Consumer, Message, Posted, Producer, RingAt, sized};
+use crate::ring::{Consumer, Message, Posted, Producer, RingAt, reached, sized};
 use crate::snapshot::{
     DeviceSnapshot, DisplayPointerSnapshot, DisplaySnapshot, PointerSnapshot, QueueSnapshot,
 };
@@ -609,7 +611,7 @@ pub trait Host: Send + Sync + 'static {
     /// The default refuses at once, for a host that gives no blocks.
     fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
         let _ = take;
-        answer.answer(RGFX_STATUS_REFUSED, 0, 0);
+        answer.answer(RGFX_STATUS_REFUSED, 0, 0, false);
     }
 
     /// `PRIVATE_GIVE`, where the guest took [`RGFX_FEATURE_PRIVATE_BLOCKS`]: context
@@ -1086,6 +1088,16 @@ pub trait Host: Send + Sync + 'static {
         let _ = (kind, took_ns);
     }
 
+    /// A command of ring 0's of type `kind` (`RGFX_CMD_*`) was answered `took_ns` after its take,
+    /// [`LATE_ANSWER_NS`] or longer, a present's among them: whichever thread gave the answer, on
+    /// it, right after the post, with none of the device's locks held of its own. A diagnostic.
+    /// The default does nothing.
+    ///
+    /// [`LATE_ANSWER_NS`]: crate::LATE_ANSWER_NS
+    fn answer_late(&self, kind: u32, took_ns: u64) {
+        let _ = (kind, took_ns);
+    }
+
     /// A driver of the guest read `VERSION` while the device was started (`STATUS` 1, as the
     /// option ROM or Ambrosia's module leaves it), and read or wrote no other register in the 60 s
     /// after: it left the device at its version check, as a kext of another wire version does, so
@@ -1341,6 +1353,15 @@ pub(crate) struct Shared {
     control_full_since: AtomicU64,
     /// The `VBLANK`s dropped in that spell.
     control_full_dropped: AtomicU64,
+    /// The control completion ring's count through the last message posted, written with the ring
+    /// held: what the guest has to take for it to have taken a message posted before
+    /// ([`Shared::post_from_pointer`]).
+    control_posted: AtomicU64,
+    /// When the guest last took from the control completion ring and when its interrupt was last
+    /// raised for a post, for the line of a full spell ([`Self::control_ring_filled`]).
+    control_seen: ControlRingSeen,
+    /// How long ring 0's commands take to be answered ([`Host::answer_late`]).
+    control_times: AnswerTimes,
     /// The VideoToolbox ring ([`RGFX_FEATURE_VT_RING`]), held while a host message is written
     /// into it and its `VT_RING` posted, so the `VT_RING`s go out in the order of their counts.
     /// Taken before the control completion ring's locks, never while one is held.
@@ -1517,7 +1538,72 @@ struct HiddenPlace {
 /// one, and motion joins the last. A guest that takes none for that long has the last take the
 /// next buttons too, so that what it is sent once it takes them again ends where the host's
 /// buttons are.
-const MOTION_OWED_MAX: usize = 64;
+///
+/// More than the presses and releases of a person who clicks as fast as they can for the 5 s a
+/// window keeps the pointer of a guest that takes nothing.
+const MOTION_OWED_MAX: usize = 512;
+
+/// The most owed at which notches and distances still wait apart ([`keeps_order`]). The rest of
+/// [`MOTION_OWED_MAX`] is for presses and releases, which a person scrolling and moving at once
+/// would else push out: a click lost costs more than a notch told late.
+const MOTION_OWED_APART: usize = MOTION_OWED_MAX / 2;
+
+/// Whether motion of `by` counts and `wheel` notches, the buttons as they were, joins the owed
+/// `last` with nothing told out of order: neither notches after a distance nor a distance after
+/// notches, as an event does both at once and a game takes the notches where the pointer is.
+fn keeps_order(last: &RgfxPointerMotion, by: (i32, i32), wheel: i32) -> bool {
+    (wheel == 0 || (last.dx, last.dy) == (0, 0)) && (last.wheel == 0 || by == (0, 0))
+}
+
+/// The most events of the host's pointer posted and not taken by the guest
+/// ([`Shared::post_from_pointer`]): 32 `POINTER_MOTION`s are 1 KiB of the 32 KiB control completion
+/// ring, and 32 ms of a mouse that reports 1,000 times a second. Past them, what the pointer does
+/// is owed and joined as while the ring has no room, so a guest that takes nothing for a while
+/// keeps its ring's room for its answers and `VBLANK`s, however long and fast the mouse moves.
+const POINTER_POSTED_MAX: usize = 32;
+
+/// The most of the time between two answers counted as time the guest answered ([`Settle`]), in
+/// nanoseconds: over a refresh at 60 Hz, which looks where the pointer stands still, and far
+/// under the settle a window asks for, so a guest that stood still for any length and answers
+/// again has still to answer for most of the settle.
+const ANSWER_COUNTS_NS: u64 = 20_000_000;
+
+/// The time a window's lock of the pointer waits for ([`PointerLink::settle`]): not how long the
+/// guest's cursor has been hidden, but for how much of it the guest could have shown it. A guest
+/// that stands still, as one under emulation or on a loaded host does, hides its cursor for
+/// longer than it means to. The device asks the guest again and again, one ask at a time, each an
+/// event it only has to take ([`submit_room`]), and counts the time from each ask to the look that
+/// finds it taken, [`ANSWER_COUNTS_NS`] of it at most.
+#[derive(Clone, Copy, Debug, Default)]
+struct Settle {
+    /// The time the guest is to have answered, in nanoseconds.
+    wanted: u64,
+    /// The time it has.
+    answered: u64,
+    /// The ask not seen taken yet: the ring's count through it, and when it went, on the
+    /// device's clock.
+    asked: Option<(u64, u64)>,
+}
+
+impl Settle {
+    /// Looks at the guest's count, `taken`, at `now`: whether another ask is to go.
+    fn look(&mut self, taken: u64, now: u64) -> bool {
+        if let Some((through, at)) = self.asked {
+            if !reached(taken, through) {
+                return false;
+            }
+            self.asked = None;
+            let time = now.saturating_sub(at).min(ANSWER_COUNTS_NS);
+            self.answered = self.answered.saturating_add(time);
+        }
+        !self.is_done()
+    }
+
+    /// Whether the guest has answered for as long as it was to.
+    fn is_done(&self) -> bool {
+        self.answered >= self.wanted
+    }
+}
 
 /// What `POINTER_OVER` follows ([`Shared::pointer_at`]): the display the guest's cursor last
 /// showed on, what the guest was told, the displays' places in the guest's desktop, and where a
@@ -1569,6 +1655,15 @@ struct Pointer {
     /// another thread, full, or behind answers handed over goes at the next motion or the next
     /// refresh of any display ([`Shared::pointer_motion`]).
     motion: VecDeque<RgfxPointerMotion>,
+    /// The control completion ring's count through each event of the pointer's posted and not seen
+    /// taken, oldest first, about [`POINTER_POSTED_MAX`] at most.
+    posted: VecDeque<u64>,
+    /// The guest's count of that ring at the last `POINTER_MOTION` made, and since when, on the
+    /// device's clock, it has stood there while there was one to take ([`Shared::unanswered_for`]).
+    stood: Option<(u64, u64)>,
+    /// What a window's lock of the pointer waits for in this hide, where it asked
+    /// ([`Shared::settle`]).
+    settle: Option<Settle>,
     /// The guest's devices that scroll, as its last `SCROLL_DEVICES` named them
     /// (`RGFX_SCROLL_DEVICE_*`).
     scroll_devices: u32,
@@ -1773,6 +1868,14 @@ pub struct Spot {
 }
 
 impl Pointer {
+    /// How many events of the pointer's are posted and not taken, the guest's count at `taken`.
+    fn untaken(&mut self, taken: u64) -> usize {
+        while self.posted.front().is_some_and(|&at| reached(taken, at)) {
+            self.posted.pop_front();
+        }
+        self.posted.len()
+    }
+
     /// The state of reset count `epoch`: made new where it is of an earlier one.
     fn at(&mut self, epoch: u64) -> &mut Pointer {
         if self.epoch != epoch {
@@ -1812,6 +1915,9 @@ impl Pointer {
                     looked_at: _,
                 },
             motion: _,
+            posted: _,
+            stood: _,
+            settle: _,
             scroll_devices,
             scroll: _,
             glides_until: _,
@@ -1890,6 +1996,17 @@ impl Pointer {
                 ..ScrollStep::default()
             };
             !step.is_empty()
+        });
+    }
+
+    /// Forgets the distances of the motion owed, for a window that let the pointer go: they were
+    /// the guest's mouse's, and the pointer is where the tablet puts it now. Each press and
+    /// release owed stays, in its order; the first owed may be one.
+    fn forget_owed_motion(&mut self) {
+        let mut buttons = None;
+        self.motion.retain_mut(|motion| {
+            (motion.dx, motion.dy, motion.wheel) = (0, 0, 0);
+            buttons.replace(motion.buttons) != Some(motion.buttons)
         });
     }
 
@@ -2065,14 +2182,46 @@ impl PointerLink {
     /// The host's pointing device moved by (`dx`, `dy`) of its counts, turned its wheel `wheel`
     /// notches up, and holds the `RGFX_POINTER_BUTTON_*` `buttons` after it: where the guest took
     /// [`RGFX_FEATURE_POINTER_MOTION`], it is sent `POINTER_MOTION` ([`RgfxPointerMotion`]).
-    /// Waits for no other thread: motion that finds the ring held or full joins the next of the
-    /// same buttons, and goes with it, or at the next refresh. Whether the guest takes it: false,
+    /// Waits for no other thread: motion that finds the ring held or full, or
+    /// [`POINTER_POSTED_MAX`] events of the pointer's not taken yet, joins the next of the same
+    /// buttons, and goes with it, or at the next refresh. Whether the guest takes it: false,
     /// and nothing sent, where the guest did not take the feature or is not started, and once the
     /// device has ended.
     pub fn motion(&self, dx: i32, dy: i32, wheel: i32, buttons: u32) -> bool {
         self.shared
             .upgrade()
             .is_some_and(|shared| shared.pointer_motion(dx, dy, wheel, buttons))
+    }
+
+    /// Counts, from now, the time the guest answers, until it has for `ns` nanoseconds
+    /// ([`Self::settled`]) or shows its cursor: a window asks at a hide's first move, as a guest
+    /// that stands still just then has yet to show the cursor that move is to show. Nothing where
+    /// the guest does not hide its cursor.
+    pub fn settle(&self, ns: u64) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.settle(ns);
+        }
+    }
+
+    /// Whether the guest has answered for the time the last [`Self::settle`] of this hide asked
+    /// for.
+    pub fn settled(&self) -> bool {
+        (self.shared.upgrade()).is_some_and(|shared| shared.settled())
+    }
+
+    /// How long, in nanoseconds, the guest has taken nothing off its ring while there was motion
+    /// to take: 0 where it took something since the last [`Self::motion`].
+    pub fn unanswered_for(&self) -> u64 {
+        (self.shared.upgrade()).map_or(0, |shared| shared.unanswered_for())
+    }
+
+    /// The pointer drives the guest's mouse no longer: the distances of [`Self::motion`] the guest
+    /// has not been sent are forgotten, so a guest that took nothing for a while does not move its
+    /// cursor away from the pointer once it goes on. The presses and releases still go.
+    pub fn end_motion(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.end_motion();
+        }
     }
 
     /// The host scrolled by `step`: where the guest's devices take scrolling (`SCROLL_DEVICES`),
@@ -2783,6 +2932,9 @@ impl Device {
             control_full: AtomicBool::new(false),
             control_full_since: AtomicU64::new(0),
             control_full_dropped: AtomicU64::new(0),
+            control_posted: AtomicU64::new(0),
+            control_seen: ControlRingSeen::default(),
+            control_times: AnswerTimes::new(),
             vt_ring: Mutex::new(vt_ring),
             vt_full: AtomicBool::new(false),
             control_handed: Mutex::new(Handed::default()),
@@ -3481,19 +3633,20 @@ impl std::fmt::Debug for PrivateAnswer {
 }
 
 impl PrivateAnswer {
-    /// Posts the `PRIVATE_BLOCK` with `status`, and with the block's `gpu_address` and `length`
-    /// where `status` is [`RGFX_STATUS_OK`] (0 otherwise), onto the control completion ring,
-    /// waiting for nothing, as [`CompleteAnswer::answer`] posts.
-    pub fn answer(self, status: u32, gpu_address: u64, length: u64) {
+    /// Posts the `PRIVATE_BLOCK` with `status`, and with the block's `gpu_address` and `length`,
+    /// and whether every block of the host's holds anything (`mixes`, `RGFX_PRIVATE_MIXES`), where
+    /// `status` is [`RGFX_STATUS_OK`] (0 otherwise), onto the control completion ring, waiting for
+    /// nothing, as [`CompleteAnswer::answer`] posts.
+    pub fn answer(self, status: u32, gpu_address: u64, length: u64, mixes: bool) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
-        let (gpu_address, length) = if status == RGFX_STATUS_OK {
-            (gpu_address, length)
+        let (gpu_address, length, mixes) = if status == RGFX_STATUS_OK {
+            (gpu_address, length, mixes)
         } else {
-            (0, 0)
+            (0, 0, false)
         };
-        let block = crate::control::private_block(self.seqno, status, gpu_address, length);
+        let block = crate::control::private_block(self.seqno, status, gpu_address, length, mixes);
         shared.post_unwaiting(&block, self.epoch);
         self.asked.posted(&shared);
     }
@@ -3896,6 +4049,87 @@ fn raise_through(host: &dyn Host, vector: u32) {
     RAISING.with(|depth| depth.set(depth.get().saturating_add(1)));
     let _inside = Inside;
     host.raise_interrupt(vector);
+}
+
+/// What the posts onto the control completion ring saw of the guest's takes and raised for them,
+/// at [`now_ns`], 0 for never: written with the ring held.
+#[derive(Default)]
+struct ControlRingSeen {
+    /// The guest's `consumer` count at the last post.
+    consumer: AtomicU64,
+    /// The first post that found it there, at most the time between two posts after the take.
+    taken_at: AtomicU64,
+    /// The last post that raised the ring's interrupt.
+    raised_at: AtomicU64,
+}
+
+impl ControlRingSeen {
+    /// A post reads the guest's count.
+    fn consumer(&self, region: &Region) {
+        let at = RGFX_CONTROL_COMPLETE_OFFSET + offset_of!(RgfxRingHeader, consumer) as u64;
+        let count = region.atomic_u64(at).load(Ordering::Relaxed);
+        if self.consumer.swap(count, Ordering::Relaxed) != count {
+            self.taken_at.store(now_ns(), Ordering::Relaxed);
+        }
+    }
+
+    /// A post raises the ring's interrupt.
+    fn raised(&self) {
+        self.raised_at.store(now_ns(), Ordering::Relaxed);
+    }
+
+    /// Nothing passed through the ring yet.
+    fn reset(&self) {
+        for word in [&self.consumer, &self.taken_at, &self.raised_at] {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The ring as it stands, `producer` the host's count.
+    fn stands(&self, region: &Region, producer: u64) -> ControlRingStands {
+        let now = now_ns();
+        let ago = |at: &AtomicU64| match at.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(now.saturating_sub(at)),
+        };
+        let armed = RGFX_CONTROL_COMPLETE_OFFSET + offset_of!(RgfxRingHeader, armed) as u64;
+        ControlRingStands {
+            armed: region.atomic_u32(armed).load(Ordering::Relaxed),
+            producer,
+            consumer: self.consumer.load(Ordering::Relaxed),
+            taken_ago: ago(&self.taken_at),
+            raised_ago: ago(&self.raised_at),
+        }
+    }
+}
+
+/// The control completion ring at a full spell's beginning, as the log says it: the guest's
+/// `armed`, both counts, and how long ago, in nanoseconds, the guest last took from the ring and its
+/// interrupt was last raised.
+struct ControlRingStands {
+    armed: u32,
+    producer: u64,
+    consumer: u64,
+    taken_ago: Option<u64>,
+    raised_ago: Option<u64>,
+}
+
+impl std::fmt::Display for ControlRingStands {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let last = |what: &str, ago: Option<u64>| match ago {
+            None => format!("no {what} yet"),
+            Some(ns) => format!("last {what} {:.1} ms ago", ns as f64 / 1e6),
+        };
+        write!(
+            f,
+            "armed {}, producer {}, consumer {}, {}, {}",
+            self.armed,
+            self.producer,
+            self.consumer,
+            last("take", self.taken_ago),
+            last("interrupt", self.raised_ago)
+        )
+    }
 }
 
 /// Whether this thread is inside a raise of the device's ([`raise_through`]): a call the host's
@@ -4433,6 +4667,7 @@ impl Shared {
         // A full spell ends here with no line of its end: the guest took nothing more.
         self.control_full.store(false, Ordering::Relaxed);
         self.control_full_since.store(0, Ordering::Relaxed);
+        self.control_seen.reset();
         // Each display's scanout stays (the module doc): its screen is told nothing of it. Its
         // panel is on.
         let woken: Vec<bool> = (states.iter_mut().enumerate())
@@ -4801,6 +5036,7 @@ impl Shared {
         if !hidden {
             pointer.hidden_since = None;
             pointer.place = HiddenPlace::default();
+            pointer.settle = None;
         } else if pointer.hidden_since.is_none() {
             pointer.hidden_since = Some(now_ns());
             pointer.place = HiddenPlace::default();
@@ -4822,8 +5058,9 @@ impl Shared {
     /// a hide that has not shown its hidden cursor following the tablet, it is sent
     /// `POINTER_LOOK` ([`RgfxPointerLook`]), one at most every [`LOOK_EVERY_NS`]: it reads where
     /// its hidden cursor goes for a while, and reports each new place. Waits for no other thread:
-    /// one that finds the ring held, full or behind answers handed over is not sent, and the
-    /// next move sends it.
+    /// one that finds the ring held, full or behind answers handed over, or too many of the
+    /// pointer's events not taken ([`Self::post_from_pointer`]), is not sent, and the next move
+    /// sends it.
     pub(crate) fn look_at_hidden(&self, id: u32) {
         if !self.driver_took(RGFX_FEATURE_POINTER_MOTION) || !self.started() {
             return;
@@ -4853,7 +5090,7 @@ impl Shared {
             display: id,
             reserved_14: 0,
         };
-        if matches!(self.post_event(&sized(&look), epoch, false), Post::Done) {
+        if self.post_from_pointer(&sized(&look), epoch, false) == Post::Done {
             let mut pointer = self.pointer.lock();
             let pointer = pointer.at(epoch);
             if pointer.hidden_since.is_some() {
@@ -4885,20 +5122,32 @@ impl Shared {
         Some(now_ns().saturating_sub(since))
     }
 
-    /// [`PointerLink::motion`]: the motion joins the last owed `POINTER_MOTION` where that holds
-    /// the same buttons, else is owed after it, and the owed go out in order. Whether the guest
+    /// [`PointerLink::motion`]: the motion joins the last owed `POINTER_MOTION` where that loses no
+    /// order ([`keeps_order`]), else is owed after it, and the owed go out in order. Whether the guest
     /// takes it.
     pub(crate) fn pointer_motion(&self, dx: i32, dy: i32, wheel: i32, buttons: u32) -> bool {
         if !self.driver_took(RGFX_FEATURE_POINTER_MOTION) || !self.started() {
             return false;
         }
         let epoch = self.epoch.load(Ordering::Acquire);
+        let taken = COMPLETE.taken(&self.region);
         {
             let mut pointer = self.pointer.lock();
-            let owed = &mut pointer.at(epoch).motion;
-            let full = owed.len() >= MOTION_OWED_MAX;
+            let pointer = pointer.at(epoch);
+            if pointer.stood.is_none_or(|(at, _)| at != taken) {
+                pointer.stood = Some((taken, now_ns()));
+            }
+            let owed = &mut pointer.motion;
+            let (full, apart) = (
+                owed.len() >= MOTION_OWED_MAX,
+                owed.len() < MOTION_OWED_APART,
+            );
             match owed.back_mut() {
-                Some(last) if last.buttons == buttons || full => {
+                Some(last)
+                    if full
+                        || last.buttons == buttons
+                            && (!apart || keeps_order(last, (dx, dy), wheel)) =>
+                {
                     last.dx = last.dx.saturating_add(dx);
                     last.dy = last.dy.saturating_add(dy);
                     last.wheel = last.wheel.saturating_add(wheel);
@@ -4918,6 +5167,90 @@ impl Shared {
         self.post_motion(epoch, false);
         self.wake_for_pointer();
         true
+    }
+
+    /// [`PointerLink::end_motion`]: holds the posts of the motion, each short, so none under way
+    /// takes back a distance forgotten.
+    pub(crate) fn end_motion(&self) {
+        let _posting = self.motion_posting.lock();
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.pointer.lock().at(epoch).forget_owed_motion();
+    }
+
+    /// [`PointerLink::unanswered_for`].
+    pub(crate) fn unanswered_for(&self) -> u64 {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let taken = COMPLETE.taken(&self.region);
+        match self.pointer.lock().at(epoch).stood {
+            Some((at, since)) if at == taken => now_ns().saturating_sub(since),
+            _ => 0,
+        }
+    }
+
+    /// [`PointerLink::settle`]: display 0's refreshes look at the asks too, while there is one to
+    /// take ([`Self::pointer_owed`]), so a pointer that stands still settles as one that moves.
+    pub(crate) fn settle(&self, ns: u64) {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        {
+            let mut pointer = self.pointer.lock();
+            let pointer = pointer.at(epoch);
+            if pointer.hidden_since.is_none() {
+                return;
+            }
+            pointer.settle = Some(Settle {
+                wanted: ns,
+                ..Settle::default()
+            });
+        }
+        self.ask_for_settle(epoch, false);
+        self.wake_for_pointer();
+    }
+
+    /// [`PointerLink::settled`].
+    pub(crate) fn settled(&self) -> bool {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.ask_for_settle(epoch, false);
+        (self.pointer.lock().at(epoch).settle).is_some_and(|settle| settle.is_done())
+    }
+
+    /// Counts the time the guest answered since the last ask of the [`Settle`] under way, where it
+    /// took it, and asks again until that is as long as it is to be. An ask that finds the ring
+    /// held, where not `wait`, or full goes at the next look.
+    fn ask_for_settle(&self, epoch: u64, wait: bool) {
+        {
+            let mut pointer = self.pointer.lock();
+            let Some(settle) = &mut pointer.at(epoch).settle else {
+                return;
+            };
+            if !settle.look(COMPLETE.taken(&self.region), now_ns()) {
+                return;
+            }
+        }
+        // Before the post, so the time to its interrupt counts too.
+        let at = now_ns();
+        if self.post_from_pointer(&submit_room(), epoch, wait) == Post::Done {
+            let through = self.control_posted.load(Ordering::Acquire);
+            if let Some(settle) = &mut self.pointer.lock().at(epoch).settle {
+                settle.asked = Some((through, at));
+            }
+        }
+    }
+
+    /// Posts `message`, an event the host's pointer makes, as [`Self::post_event`] does. It finds
+    /// no room while the guest has yet to take [`POINTER_POSTED_MAX`] of them: a pointer makes
+    /// events as fast as the host's device reports, and the ring's room is for the guest's
+    /// answers and `VBLANK`s first. Every event the pointer makes goes through here.
+    fn post_from_pointer(&self, message: &[u8], epoch: u64, wait: bool) -> Post {
+        let taken = COMPLETE.taken(&self.region);
+        if self.pointer.lock().at(epoch).untaken(taken) >= POINTER_POSTED_MAX {
+            return Post::NoRoom;
+        }
+        let post = self.post_event(message, epoch, wait);
+        if post == Post::Done {
+            let through = self.control_posted.load(Ordering::Acquire);
+            self.pointer.lock().at(epoch).posted.push_back(through);
+        }
+        post
     }
 
     /// `SCROLL_DEVICES`: the guest's devices that scroll are `devices` until the next reset.
@@ -5017,7 +5350,7 @@ impl Shared {
     }
 
     /// Posts the `POINTER_MOTION`s owed at reset count `epoch`, oldest first, waiting for the
-    /// ring held elsewhere and for room where `wait`; stops at the first not posted, which stays
+    /// ring held elsewhere where `wait` ([`Self::post_from_pointer`]); stops at the first not posted, which stays
     /// owed with those after it, as does one that finds answers handed over before it. Where
     /// another thread posts them, it leaves them to it: that thread posts all it finds, and the
     /// next refresh any it did not.
@@ -5034,7 +5367,7 @@ impl Shared {
                 return;
             }
             if !matches!(
-                self.post_event(&sized(&event), epoch, wait),
+                self.post_from_pointer(&sized(&event), epoch, wait),
                 Post::Done | Post::Dropped
             ) {
                 return;
@@ -5073,9 +5406,9 @@ impl Shared {
                 return;
             }
             let posted = if glides {
-                self.post_event(&sized(&scroll_step_event(&step)), epoch, wait)
+                self.post_from_pointer(&sized(&scroll_step_event(&step)), epoch, wait)
             } else {
-                self.post_event(&sized(&scroll_event(&step)), epoch, wait)
+                self.post_from_pointer(&sized(&scroll_event(&step)), epoch, wait)
             };
             if !matches!(posted, Post::Done | Post::Dropped) {
                 return;
@@ -5186,12 +5519,16 @@ impl Shared {
     }
 
     /// Whether a pointer's event of the current reset count is owed: a `POINTER_OVER`,
-    /// `POINTER_MOTION` or `SCROLL` the window's thread could not post, which a refresh posts.
+    /// `POINTER_MOTION` or `SCROLL` the window's thread could not post, which a refresh posts, or
+    /// an ask of a window's settle, which a refresh finds taken ([`Self::settle`]).
     fn pointer_owed(&self) -> bool {
         let epoch = self.epoch.load(Ordering::Acquire);
         let mut pointer = self.pointer.lock();
         let pointer = pointer.at(epoch);
-        pointer.owed.is_some() || !pointer.motion.is_empty() || !pointer.scroll.is_empty()
+        pointer.owed.is_some()
+            || !pointer.motion.is_empty()
+            || !pointer.scroll.is_empty()
+            || pointer.settle.is_some_and(|settle| !settle.is_done())
     }
 
     /// After a post of the window's thread: where it left a pointer's event owed, display 0's
@@ -5222,7 +5559,7 @@ impl Shared {
         if self.control_handing.load(Ordering::Acquire) {
             return;
         }
-        let post = self.post_event(&sized(&event), epoch, wait);
+        let post = self.post_from_pointer(&sized(&event), epoch, wait);
         if matches!(post, Post::Done | Post::Dropped) {
             let mut pointer = self.pointer.lock();
             let pointer = pointer.at(epoch);
@@ -5553,6 +5890,8 @@ impl Shared {
             if let Ok(Some(message)) = &next {
                 let through = submit.consumer.consumed();
                 submit.backlog.took(message, through);
+                let header = &message.header;
+                (self.control_times).taken(header.seqno, header.r#type, now_ns());
                 let obj_id = message
                     .bytes
                     .get(16..24)
@@ -5750,12 +6089,23 @@ impl Shared {
     }
 
     /// The first post of a full spell of the control completion ring found no room for
-    /// `message`.
-    fn control_ring_filled(&self, message: &[u8]) {
+    /// `message`, the guest having yet to take the messages `untaken`
+    /// ([`Producer::untaken_types`]), the ring as `stands` says. The kext arms the ring right after
+    /// each take, so an interrupt raised since the last take is the usual end: it went out, and no
+    /// take followed it. With none since, and `armed` 0, the guest took and hasn't armed the ring
+    /// again.
+    fn control_ring_filled(
+        &self,
+        message: &[u8],
+        untaken: &[(u32, u32)],
+        stands: &ControlRingStands,
+    ) {
         let ty = RgfxMsgHeader::read_from_prefix(message).map_or(0, |(header, _)| header.r#type);
         log::warn!(
             "the control completion ring is full: a message of type {ty:#x} found no room, and \
-             ring 0's answers and events wait for the guest to take more"
+             ring 0's answers and events wait for the guest to take more; it has yet to take {} \
+             ({stands})",
+            named_untaken(untaken)
         );
         self.host.ring_degraded(RingDegradation::ControlRingFull);
     }
@@ -5820,8 +6170,11 @@ impl Shared {
             return Post::Dropped;
         }
         let mut full_ended = None;
+        self.control_seen.consumer(&self.region);
         let raise = match completion.post(&self.region, message) {
             Posted::Yes { raise } => {
+                self.control_posted
+                    .store(completion.produced(), Ordering::Release);
                 self.control_full.store(false, Ordering::Relaxed);
                 let since = self.control_full_since.load(Ordering::Relaxed);
                 if tells && since != 0 {
@@ -5830,6 +6183,9 @@ impl Shared {
                         now_ns().saturating_sub(since),
                         self.control_full_dropped.load(Ordering::Relaxed),
                     ));
+                }
+                if raise {
+                    self.control_seen.raised();
                 }
                 raise
             }
@@ -5840,9 +6196,13 @@ impl Shared {
                     self.control_full_dropped.store(0, Ordering::Relaxed);
                     self.control_full_since.store(now_ns(), Ordering::Relaxed);
                 }
+                let full = began.then(|| {
+                    let stands = (self.control_seen).stands(&self.region, completion.produced());
+                    (completion.untaken_types(&self.region), stands)
+                });
                 drop(completion);
-                if began {
-                    self.control_ring_filled(message);
+                if let Some((untaken, stands)) = full {
+                    self.control_ring_filled(message, &untaken, &stands);
                 }
                 return Post::NoRoom;
             }
@@ -5855,15 +6215,22 @@ impl Shared {
             }
         };
         drop(completion);
+        let mut late = None;
         if let Ok((header, _)) = RgfxMsgHeader::read_from_prefix(message) {
             let raised = u64::from(raise);
             (self.host).trace("r0post", &[u64::from(header.r#type), header.seqno, raised]);
+            if header.seqno != 0 {
+                late = self.control_times.posted(header.seqno, now_ns());
+            }
         }
         if raise {
             raise_through(&*self.host, RGFX_CONTROL_VECTOR);
         }
         if let Some((full_ns, dropped)) = full_ended {
             Self::control_ring_goes_on(full_ns, dropped);
+        }
+        if let Some((kind, took_ns)) = late {
+            self.host.answer_late(kind, took_ns);
         }
         Post::Done
     }
@@ -6294,10 +6661,15 @@ impl Shared {
             let through = submit.consumer.consumed();
             submit.backlog.took_unowned(through);
             self.control_done.store(through, Ordering::Release);
-            match completion.post(&self.region, answer.as_bytes()) {
+            self.control_seen.consumer(&self.region);
+            let raise = match completion.post(&self.region, answer.as_bytes()) {
                 Posted::Yes { raise } => raise,
                 Posted::NoRoom | Posted::Broken(_) => false,
+            };
+            if raise {
+                self.control_seen.raised();
             }
+            raise
         };
         if raise {
             raise_through(&*self.host, RGFX_CONTROL_VECTOR);
@@ -8141,9 +8513,10 @@ impl Shared {
         if id == 0 {
             self.post_stop(epoch);
         }
-        // A POINTER_OVER the window's thread could not post, and the motion.
+        // A POINTER_OVER the window's thread could not post, the motion, and a settle's asks.
         self.post_pointer(epoch, true);
         self.post_motion(epoch, true);
+        self.ask_for_settle(epoch, true);
         self.host.refreshed(id, period);
     }
 }
@@ -8891,7 +9264,26 @@ fn event_header(r#type: u32) -> RgfxMsgHeader {
     RgfxMsgHeader::of(r#type, 0, 0)
 }
 
-/// A `SUBMIT_ROOM` record: its header alone, `seqno` 0.
+/// The messages a guest has yet to take, `untaken`, by `type`, the most numerous first
+/// ([`Producer::untaken_types`]), as the log says them: the three most common types each with its
+/// number, the others with one.
+fn named_untaken(untaken: &[(u32, u32)]) -> String {
+    let (named, others) = untaken.split_at(untaken.len().min(3));
+    let mut parts: Vec<String> = (named.iter())
+        .map(|(r#type, count)| format!("{count} of type {type:#x}"))
+        .collect();
+    let others: u32 = others.iter().map(|(_, count)| count).sum();
+    if others > 0 {
+        parts.push(format!("{others} of others"));
+    }
+    if parts.is_empty() {
+        parts.push("none".into());
+    }
+    parts.join(", ")
+}
+
+/// A `SUBMIT_ROOM` record: its header alone, `seqno` 0. One the guest's posts wait for nothing of
+/// only has them look again, so it is a window's settle's ask too ([`Settle`]).
 fn submit_room() -> Vec<u8> {
     sized(&event_header(RGFX_EVT_SUBMIT_ROOM))
 }

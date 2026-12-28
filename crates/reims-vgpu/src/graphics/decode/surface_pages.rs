@@ -327,8 +327,13 @@
 //! known import a view, its address the import's and its buffers pinned in it, the import asked
 //! as read-only: the platform makes it a copy of the pages whose GPU writes are dropped at each
 //! completion (metal2vulkan-runtime's, its `buffer` module's docs, "Read-only memory"), so a GPU
-//! write through its buffers never reaches the pages, as Metal's GPU drops it. Such a view is
-//! cached apart: a read-only block takes only a cached view whose import drops the GPU's writes,
+//! write through its buffers never reaches the pages, as Metal's GPU drops it. The platform makes
+//! that copy from the pages' runs where they lie in the guest's RAM ([`ViewRunImports`]), but for a
+//! long view whose copy it reads again at each commit ([`copied_from_runs`]). A view copied so maps
+//! nothing: no one address has its bytes ([`SurfaceView::first`]), and a buffer over the block that
+//! the platform keeps outside the import is made over the runs mapped for it alone
+//! ([`super::GraphicsDecoder::pages_buffer`]). A view of a read-only block is cached apart: such a
+//! block takes only a cached view whose import drops the GPU's writes,
 //! and any other block only one whose import keeps them. The refusals above stay.
 //!
 //! A small block of pages its process may write, answered with no address
@@ -760,21 +765,34 @@ pub(super) const TEARDOWN: u64 = u64::MAX;
 /// mapping, not the view, so a device's import of it (a CUDA registration, a dma-buf) holds the
 /// pages mapped until the device has let go of it, which it does once the identity ends.
 pub(crate) struct SurfaceView<P: Platform> {
-    /// The view's first byte, and its bytes: its mapping's (`HostPtr::NULL` for a scattered
-    /// zero-remap view that has no contiguous host mapping of guest RAM).
-    base: HostPtr,
+    /// Where the host has its pages.
+    pages: Pages<P>,
+    /// Its bytes.
     length: u64,
-    /// Direct host guest-RAM runs for a zero-remap scattered view (`None` for contiguous mapped or
-    /// single-run direct views). Held valid for the view's life by `held`'s `Lease`.
-    scattered: Option<Box<[(HostPtr, u64)]>>,
-    /// Active Shared copy buffer host address for a scattered view's known import, updated each
-    /// time the scattered view is imported so `buffer_over` pins against `KnownBlocks` without
-    /// remapping guest pages into a contiguous virtual range.
-    copy_base: Mutex<HostPtr>,
-    /// The mapping, which the devices' imports of the view hold too.
-    held: Arc<MappingHold<P>>,
     /// The view's life, which ends as it goes ([`Self::memory`]).
     life: MemoryLife,
+}
+
+/// Where the host has a view's pages ([`SurfaceView`]).
+enum Pages<P: Platform> {
+    /// Mapped one after another at `first`, by the mapping the devices' imports of the view hold
+    /// too.
+    Mapped {
+        first: HostPtr,
+        held: Arc<MappingHold<P>>,
+    },
+    /// Where they lie in the guest's RAM, as runs in order, each its first byte and its bytes: no
+    /// one address has them all, so the view has none to give ([`SurfaceView::first`]).
+    Runs {
+        runs: Box<[(HostPtr, u64)]>,
+        /// The guest's RAM, mapped until the view goes.
+        _lease: Lease,
+        /// The first byte of the copy of them its import is, while that lives
+        /// ([`known_import_runs_over`]). It names the import for a buffer pinned in it, and holds
+        /// the pages' bytes only as of the last commit that used it, so nothing on the host reads
+        /// it for them.
+        copy: Mutex<Option<HostPtr>>,
+    },
 }
 
 /// A view's mapping: the runs mapped in order, and the platform's hold on the guest's RAM, kept
@@ -897,114 +915,90 @@ impl<P: Platform> SurfaceView<P> {
     ) -> Self {
         let length = mapping.length();
         SurfaceView {
-            base: mapping.virtual_address(),
+            pages: Pages::Mapped {
+                first: mapping.virtual_address(),
+                held: Arc::new(MappingHold {
+                    held: Some((Some(mapping), lease)),
+                    length,
+                    runs: runs.to_u64(),
+                    teardown,
+                    here: AtomicBool::new(false),
+                }),
+            },
             length,
-            scattered: None,
-            copy_base: Mutex::new(HostPtr::NULL),
-            held: Arc::new(MappingHold {
-                held: Some((Some(mapping), lease)),
-                length,
-                runs: runs.to_u64(),
-                teardown,
-                here: AtomicBool::new(false),
-            }),
             life: MemoryLife::new(),
         }
     }
 
-    /// Direct zero-remap view over a single contiguous guest RAM run held mapped by `lease`
-    /// (used for staged small/medium views on Windows where no `VK_EXT_external_memory_host`
-    /// import touches the mapping).
-    fn new_direct(base: HostPtr, length: u64, lease: Lease, teardown: Arc<ViewsLetGo>) -> Self {
+    /// A view of the `runs` of the guest's RAM where they lie, `length` bytes in all, which maps
+    /// nothing and holds `lease`, the RAM's mapping, until it goes.
+    fn of_runs(runs: Box<[(HostPtr, u64)]>, length: u64, lease: Lease) -> Self {
         SurfaceView {
-            base,
+            pages: Pages::Runs {
+                runs,
+                _lease: lease,
+                copy: Mutex::new(None),
+            },
             length,
-            scattered: None,
-            copy_base: Mutex::new(HostPtr::NULL),
-            held: Arc::new(MappingHold {
-                held: Some((None, lease)),
-                length,
-                runs: 1,
-                teardown,
-                here: AtomicBool::new(false),
-            }),
             life: MemoryLife::new(),
         }
     }
 
-    /// Direct zero-remap view over multiple non-contiguous guest RAM runs held mapped by `lease`:
-    /// imported directly into a Shared suballocator copy block without calling `VirtualAlloc2` /
-    /// `MapViewOfFile3` / `UnmapViewOfFile` or triggering cross-core TLB shootdowns.
-    fn new_scattered(
-        runs: Box<[(HostPtr, u64)]>,
-        length: u64,
-        lease: Lease,
-        teardown: Arc<ViewsLetGo>,
-    ) -> Self {
-        let run_count = runs.len().to_u64();
-        SurfaceView {
-            base: HostPtr::NULL,
-            length,
-            scattered: Some(runs),
-            copy_base: Mutex::new(HostPtr::NULL),
-            held: Arc::new(MappingHold {
-                held: Some((None, lease)),
-                length,
-                runs: run_count,
-                teardown,
-                here: AtomicBool::new(false),
-            }),
-            life: MemoryLife::new(),
-        }
-    }
-
-    /// Whether this view is a zero-remap scattered view over non-contiguous guest RAM runs.
+    /// Whether its pages are mapped nowhere one after another ([`Pages::Runs`]).
     pub(crate) fn is_scattered(&self) -> bool {
-        self.scattered.is_some()
+        matches!(self.pages, Pages::Runs { .. })
     }
 
-    /// The direct guest RAM runs of a scattered view, or `None` for contiguous views.
-    fn scattered_runs(&self) -> Option<&[(HostPtr, u64)]> {
-        self.scattered.as_deref()
-    }
-
-    /// Whether this view holds an OS virtual-memory remap (`Mapping`) that counts against VM
-    /// mapping limits.
+    /// Whether this view consumes an OS remapping, excluding direct RAM and scattered views.
     fn has_mapping(&self) -> bool {
-        self.held
-            .held
-            .as_ref()
+        self.mapping()
+            .and_then(|hold| hold.held.as_ref())
             .is_some_and(|(mapping, _)| mapping.is_some())
     }
 
-    /// Records the Shared copy buffer host address for a scattered view's active known import.
-    fn set_copy_base(&self, ptr: HostPtr) {
-        *self.copy_base.lock() = ptr;
+    /// The mapping its pages are held by, which a view of runs has none of.
+    fn mapping(&self) -> Option<&Arc<MappingHold<P>>> {
+        match &self.pages {
+            Pages::Mapped { held, .. } => Some(held),
+            Pages::Runs { .. } => None,
+        }
     }
 
-    /// The contiguous host pointer keyed in `KnownBlocks` for `buffer_over`: the view's own `base`
-    /// for mapped/direct views, or the Shared copy buffer's host address for scattered views.
-    pub(crate) fn buffer_base(&self) -> HostPtr {
-        if self.is_scattered() {
-            *self.copy_base.lock()
-        } else {
-            self.base
+    /// How many of the host's mappings it takes, as `vm` says: none for a view of runs, `None`
+    /// where the platform counts none.
+    fn mappings(&self, vm: &dyn reims_vgpu_vulkan::core::platform::os::vm::HostVm) -> Option<u64> {
+        match &self.pages {
+            Pages::Mapped { first, .. } => vm.view_mappings(*first, self.length),
+            Pages::Runs { .. } => Some(0),
+        }
+    }
+
+    /// The host address a buffer over the view is asked for at: its first byte's, or for a view of
+    /// runs that of its import's copy, which only a buffer pinned in the import lies at; `None`
+    /// while it has no import.
+    fn buffer_first(&self) -> Option<HostPtr> {
+        match &self.pages {
+            Pages::Mapped { first, .. } => Some(*first),
+            Pages::Runs { copy, .. } => *copy.lock(),
         }
     }
 
     /// The view as the host's video devices take memory: its identity, which ends as the view
     /// goes, and its whole mapping, held while the caller keeps what it makes of it; `None` for
-    /// a view of no bytes.
+    /// a view of no bytes, or of runs mapped nowhere one after another.
     pub(crate) fn memory(&self) -> Option<Arc<dyn DeviceMemory>> {
         let length = usize::try_from(self.length).ok().filter(|&n| n > 0)?;
-        if self.base.is_null() {
+        let Pages::Mapped { first, held } = &self.pages else {
+            return None;
+        };
+        if first.is_null() {
             return None;
         }
         Some(Arc::new(ViewMemory {
             identity: self.life.identity(),
-            base: self.base,
+            base: *first,
             length,
-            held: Arc::clone(&self.held),
+            held: Arc::clone(held),
         }))
     }
 
@@ -1013,9 +1007,19 @@ impl<P: Platform> SurfaceView<P> {
         self.length
     }
 
-    /// The view's first byte.
+    /// The view's first byte, which its others follow; `None` for a view of runs, whose bytes no
+    /// one address has.
+    pub(crate) fn first(&self) -> Option<HostPtr> {
+        match &self.pages {
+            Pages::Mapped { first, .. } => Some(*first),
+            Pages::Runs { .. } => None,
+        }
+    }
+
+    /// The first byte of a view the test knows mapped.
+    #[cfg(test)]
     pub(crate) fn base(&self) -> HostPtr {
-        self.base
+        self.first().expect("a mapped view")
     }
 }
 
@@ -1203,7 +1207,9 @@ impl<P: Platform> Cached<P> {
     /// on a surface worker's thread, which none of those needs.
     fn let_go_now(self) {
         let Cached { view, import, .. } = self;
-        view.held.here.store(true, Ordering::Release);
+        if let Some(held) = view.mapping() {
+            held.here.store(true, Ordering::Release);
+        }
         drop((import, view));
     }
 }
@@ -1438,8 +1444,9 @@ pub(crate) struct SurfaceViews<P: Platform> {
     /// such block's view is made at its `SURFACE_PAGES`, and its address is its import's
     /// ([`Self::pages_address`]).
     known_imports: Option<ViewImports<P>>,
-    /// Optional scattered multi-run import hook ([`ViewRunImports`]).
-    known_run_imports: Option<ViewRunImports<P>>,
+    /// Optional zero-remap scattered run import path ([`ViewRunImports`]) for read-only and
+    /// unchanging pages blocks.
+    run_imports: Option<ViewRunImports<P>>,
     /// The runs of the blocks last left without a view, by [`runs_hash`], the latest at the back:
     /// [`LATE_LATELY`] at most ([`Self::leave_late`]).
     left_late: std::collections::VecDeque<u64>,
@@ -1491,7 +1498,7 @@ impl<P: Platform> SurfaceViews<P> {
             resets,
             view_addresses: Arc::new(Mutex::new(HostAddresses::imports())),
             known_imports: None,
-            known_run_imports: None,
+            run_imports: None,
             left_late: std::collections::VecDeque::new(),
             age: None,
             now,
@@ -1524,18 +1531,15 @@ impl<P: Platform> SurfaceViews<P> {
         self.known_imports = Some(imports);
     }
 
-    /// Sets the platform's optional scattered multi-run view import hook ([`ViewRunImports`]).
+    /// Sets the optional zero-remap scattered run import path ([`ViewRunImports`]).
     pub(crate) fn set_view_run_imports(&mut self, imports: ViewRunImports<P>) {
-        self.known_run_imports = Some(imports);
+        self.run_imports = Some(imports);
     }
 
     /// If `block` is a live private pages block whose view is a zero-remap scattered view, returns
     /// its guest `(runs, length)` so callers requiring a direct contiguous host CPU pointer
     /// (`own_pages`, `managed_texture`) can materialize a standard mapping on demand.
-    pub(crate) fn private_scattered_runs(
-        &self,
-        block: u64,
-    ) -> Option<(Vec<(u64, u64)>, u64)> {
+    pub(crate) fn private_scattered_runs(&self, block: u64) -> Option<(Vec<(u64, u64)>, u64)> {
         let p = self.private.get(&block)?;
         let (view, _) = p.view.as_ref()?;
         view.is_scattered().then(|| (p.runs.clone(), p.length))
@@ -1998,7 +2002,7 @@ impl<P: Platform> SurfaceViews<P> {
         let Some(room) = short_of() else {
             return;
         };
-        let held = |view: &SurfaceView<P>| vm.view_mappings(view.base, view.length).unwrap_or(0);
+        let held = |view: &SurfaceView<P>| view.mappings(vm).unwrap_or(0);
         let evicted = views.lock().make_room(needed - room, (bytes, needed), held);
         if evicted.is_empty() && freed == 0 {
             return;
@@ -2046,7 +2050,7 @@ impl<P: Platform> SurfaceViews<P> {
                     return None;
                 }
                 let weight = (c.view.length, mappings);
-                let shared = Arc::strong_count(&c.view.held) > 1;
+                let shared = (c.view.mapping()).is_some_and(|h| Arc::strong_count(h) > 1);
                 per_mapping(weight, made)
                     .is_le()
                     .then_some((turn, weight, shared))
@@ -2234,7 +2238,7 @@ impl<P: Platform> SurfaceViews<P> {
             let (access, owner, late) = (p.access, p.context, p.late);
             if let Some((view, again)) = v.take_cached(block, &runs, access, late) {
                 let imports = v.known_imports.clone();
-                let run_imports = v.known_run_imports.clone();
+                let run_imports = v.run_imports.clone();
                 drop(v);
                 if again {
                     let asked = (imports, run_imports, access, late);
@@ -2261,7 +2265,7 @@ impl<P: Platform> SurfaceViews<P> {
                 length,
                 v.over_copies(access.read_only()),
                 v.known_imports.clone(),
-                v.known_run_imports.clone(),
+                v.run_imports.clone(),
                 access,
                 owner,
                 late,
@@ -2282,99 +2286,65 @@ impl<P: Platform> SurfaceViews<P> {
         // The make's steps are timed only where the views' lines are on: no clock is read else.
         let now = || load.is_some().then(|| clock.now_mono());
         let begun = now();
-        // Stage small/medium RtPlatform views (<= 2 MiB) except blocks left late (`late_pages`),
-        // whose pages may already be read on the GPU by a `From::Pages` tiled texture through a
-        // direct `VK_EXT_external_memory_host` import and therefore require a direct host-pointer
-        // import for GPU-to-GPU coherence across `SharedEvent` waits. Multi-run staged views and
-        // read-only/unchanging views use zero-remap scatter-gather imports (`run_imports`) on
-        // Windows so they never allocate or unmap host VM ranges.
+        // The platform's import of a read-only block is a copy of its pages, made from their runs
+        // with nothing mapped where that serves the copy best ([`copied_from_runs`]), and over the
+        // view mapped below for any other block, and where the platform makes none so.
+        // A late texture may already be reading the pages in place on the GPU.
+        // Its import must see those writes, including when a cached import is rebuilt.
         let stage_ok = !late && imports.is_some() && stages_small_pages_for::<P>(length);
-        let scattered_ok = !late
+        let scattered_made = if !late
+            && (copied_from_runs(access, length)
+                || (stage_ok && !access.read_only() && runs.len() > 1))
             && !copies
-            && run_imports.is_some()
-            && (stage_ok || (access.read_only() && stages_small_pages_for::<P>(GUEST_PAGE)));
-        let direct_ok = stage_ok || scattered_ok;
-        if !(direct_ok && (runs.len() == 1 || scattered_ok)) {
+            && let Some(run_imports) = &run_imports
+        {
+            Self::scattered_view(views, &runs, length)
+                .ok()
+                .and_then(|view| {
+                    let held = trail::Held::over(Some(owner), Some(block), runs.iter().copied());
+                    known_import_runs_over(run_imports, device, &view, access, held)
+                        .map(|(import, switch)| (view, Some(import), Some(switch)))
+                })
+        } else {
+            None
+        };
+        let (roomed, mapped, made) = if let Some(made) = scattered_made {
+            (begun, begun, Ok(made))
+        } else {
             Self::make_room_for(views, platform, runs.len(), length);
-        }
-        let roomed = now();
-        let mut mapped = None;
-        let made = match Self::map_runs_for(views, &runs, length, direct_ok, scattered_ok) {
-            // Its buffers lie over copies of its pages, which join no import.
-            Ok(view) if copies => {
-                mapped = now();
-                Ok((view, None, None))
-            }
-            Ok(view) => {
-                mapped = now();
-                let held = trail::Held::over(Some(owner), Some(block), runs.iter().copied());
-                let import = match &imports {
-                    Some(imports) => {
-                        let make = || {
-                            known_import_over(
-                                imports,
-                                run_imports.as_ref(),
-                                device,
-                                &view,
-                                access,
-                                held,
-                            )
-                        };
-                        let res = if late {
-                            reims_vgpu_vulkan::rt_platform::buffer::without_small_page_staging(make)
-                        } else {
-                            make()
-                        };
-                        res.map(|(import, switch)| (import, Some(switch)))
-                    }
-                    None => import_over(device, &view, held).map(|import| (import, None)),
-                };
-                match import {
-                    Some((import, switch)) => Ok((view, Some(import), switch)),
-                    None if view.is_scattered() => {
-                        // Fallback if the Shared suballocator could not serve a scattered view:
-                        // remap contiguously and retry via the standard host-pointer path.
-                        Self::make_room_for(views, platform, runs.len(), length);
-                        match Self::map_runs(views, &runs, length) {
-                            Ok(fallback_view) => {
-                                let import = match &imports {
-                                    Some(imports) => known_import_over(
-                                        imports,
-                                        None,
-                                        device,
-                                        &fallback_view,
-                                        access,
-                                        held,
-                                    )
-                                    .map(|(import, switch)| (import, Some(switch))),
-                                    None => import_over(device, &fallback_view, held)
-                                        .map(|import| (import, None)),
-                                };
-                                match import {
-                                    Some((import, switch)) => {
-                                        Ok((fallback_view, Some(import), switch))
-                                    }
-                                    None => Err(PagesRefusal::NoBuffer),
-                                }
-                            }
-                            Err(why) => Err(why),
-                        }
-                    }
-                    None => Err(PagesRefusal::NoBuffer),
+            let roomed = now();
+            let mut mapped = None;
+            let made = match Self::map_runs_for(views, &runs, length, stage_ok && !copies) {
+                // Its buffers lie over copies of its pages, which join no import.
+                Ok(view) if copies => {
+                    mapped = now();
+                    Ok((view, None, None))
                 }
-            }
-            Err(why) => Err(why),
+                Ok(view) => {
+                    mapped = now();
+                    let held = trail::Held::over(Some(owner), Some(block), runs.iter().copied());
+                    let import = match &imports {
+                        Some(imports) => {
+                            known_import_over(imports, device, &view, access, held, late)
+                                .map(|(import, switch)| (import, Some(switch)))
+                        }
+                        None => import_over(device, &view, held).map(|import| (import, None)),
+                    };
+                    match import {
+                        Some((import, switch)) => Ok((view, Some(import), switch)),
+                        None => Err(PagesRefusal::NoBuffer),
+                    }
+                }
+                Err(why) => Err(why),
+            };
+            (roomed, mapped, made)
         };
         if let (Some(begun), Some(roomed), Some(mapped), Ok((view, import, _))) =
             (begun, roomed, mapped, &made)
         {
             let done = clock.now_mono();
-            let mappings = if view.has_mapping() {
-                (platform.vm().view_mappings(view.base, view.length))
-                    .map_or_else(|| "uncounted".to_owned(), |n| n.to_string())
-            } else {
-                "0".to_owned()
-            };
+            let mappings = (view.mappings(platform.vm()))
+                .map_or_else(|| "uncounted".to_owned(), |n| n.to_string());
             let imported = match import {
                 Some(_) => "imported in",
                 None => "no import, over copies, in",
@@ -2520,19 +2490,17 @@ impl<P: Platform> SurfaceViews<P> {
         let clock = platform.clock();
         let begun = views_debug().then(|| clock.now_mono());
         let held = trail::Held::over(Some(owner), Some(block), runs.iter().copied());
-        let made = match &imports {
-            Some(imports) => {
-                let make = || {
-                    known_import_over(imports, run_imports.as_ref(), device, &view, access, held)
-                };
-                let res = if late {
-                    reims_vgpu_vulkan::rt_platform::buffer::without_small_page_staging(make)
-                } else {
-                    make()
-                };
-                res.map(|(import, switch)| (import, Some(switch)))
+        let made = if view.is_scattered() {
+            run_imports.as_ref().and_then(|run_imports| {
+                known_import_runs_over(run_imports, device, &view, access, held)
+                    .map(|(import, switch)| (import, Some(switch)))
+            })
+        } else {
+            match &imports {
+                Some(imports) => known_import_over(imports, device, &view, access, held, late)
+                    .map(|(import, switch)| (import, Some(switch))),
+                None => import_over(device, &view, held).map(|import| (import, None)),
             }
-            None => import_over(device, &view, held).map(|import| (import, None)),
         };
         let imported = begun.map(|begun| clock.now_mono().saturating_duration_since(begun));
         let stamp = |what: &str| {
@@ -2570,11 +2538,9 @@ impl<P: Platform> SurfaceViews<P> {
             return None;
         };
         let known = imports.is_some();
-        let staged = (!late
-            && known
-            && stages_small_pages_for::<P>(view.length())
-            && !access.read_only())
-            || view.is_scattered();
+        let staged =
+            (!late && known && stages_small_pages_for::<P>(view.length()) && !access.read_only())
+                || view.is_scattered();
         p.view = Some((Arc::clone(&view), Some(import.clone_ref())));
         p.known = known;
         p.switch = switch.clone();
@@ -2660,6 +2626,28 @@ impl<P: Platform> SurfaceViews<P> {
         dropped
     }
 
+    /// A view of `runs`, `length` bytes, where they lie in the guest's RAM, which maps nothing;
+    /// found with `views` unlocked.
+    fn scattered_view(
+        views: &ViewsLock<P>,
+        runs: &[(u64, u64)],
+        length: u64,
+    ) -> Result<Arc<SurfaceView<P>>, PagesRefusal> {
+        let (memory, lease) = {
+            let v = views.lock();
+            let Some((memory, lease)) = v.memory.as_ref() else {
+                return Err(PagesRefusal::NoMemoryMap);
+            };
+            (Arc::clone(memory), Arc::clone(lease))
+        };
+        let host_runs = resolve_host_runs(&memory, runs).ok_or(PagesRefusal::NotMapped)?;
+        Ok(Arc::new(SurfaceView::of_runs(
+            host_runs.into_boxed_slice(),
+            length,
+            lease,
+        )))
+    }
+
     /// A view of `runs`, `length` bytes, through the views' memory map, mapped with `views`
     /// unlocked.
     pub(super) fn map_runs(
@@ -2667,18 +2655,15 @@ impl<P: Platform> SurfaceViews<P> {
         runs: &[(u64, u64)],
         length: u64,
     ) -> Result<Arc<SurfaceView<P>>, PagesRefusal> {
-        Self::map_runs_for(views, runs, length, false, false)
+        Self::map_runs_for(views, runs, length, false)
     }
 
-    /// [`Self::map_runs`], taking a direct zero-remap view over guest RAM when `direct_ok` holds
-    /// and the runs are contiguous in host RAM, or a zero-remap scattered view over multiple host
-    /// RAM runs when `scattered_ok` holds.
+    /// A staged single run can borrow the guest's contiguous RAM until its lease ends.
     fn map_runs_for(
         views: &ViewsLock<P>,
         runs: &[(u64, u64)],
         length: u64,
         direct_ok: bool,
-        scattered_ok: bool,
     ) -> Result<Arc<SurfaceView<P>>, PagesRefusal> {
         let (memory, lease, teardown) = {
             let v = views.lock();
@@ -2691,53 +2676,26 @@ impl<P: Platform> SurfaceViews<P> {
                 Arc::clone(&v.teardown),
             )
         };
-        if direct_ok {
-            if let &[(address, run_len)] = runs
-                && run_len == length
-            {
-                let host = memory.virtual_address_for_physical(address, length);
-                if !host.is_null() {
-                    return Ok(Arc::new(SurfaceView::new_direct(
-                        host, length, lease, teardown,
-                    )));
-                }
-            } else if scattered_ok
-                && let Some(host_runs) = in_order(&memory, runs)
-                && !host_runs.is_empty()
-            {
-                if host_runs.len() == 1 {
-                    let only = &host_runs[0];
-                    if only.end - only.start == length {
-                        let host = HostPtr::from_addr(only.start.to_usize());
-                        if !host.is_null() {
-                            return Ok(Arc::new(SurfaceView::new_direct(
-                                host, length, lease, teardown,
-                            )));
-                        }
-                    }
-                } else {
-                    let mut ptr_runs = Vec::with_capacity(host_runs.len());
-                    let mut total = 0_u64;
-                    let mut ok = true;
-                    for range in host_runs {
-                        let run_len = range.end.saturating_sub(range.start);
-                        let ptr = HostPtr::from_addr(range.start.to_usize());
-                        if ptr.is_null() {
-                            ok = false;
-                            break;
-                        }
-                        total = total.saturating_add(run_len);
-                        ptr_runs.push((ptr, run_len));
-                    }
-                    if ok && total == length {
-                        return Ok(Arc::new(SurfaceView::new_scattered(
-                            ptr_runs.into_boxed_slice(),
+        if direct_ok
+            && let &[(address, run_len)] = runs
+            && run_len == length
+        {
+            let first = memory.virtual_address_for_physical(address, length);
+            if !first.is_null() {
+                return Ok(Arc::new(SurfaceView {
+                    pages: Pages::Mapped {
+                        first,
+                        held: Arc::new(MappingHold {
+                            held: Some((None, lease)),
                             length,
-                            lease,
+                            runs: 1,
                             teardown,
-                        )));
-                    }
-                }
+                            here: AtomicBool::new(false),
+                        }),
+                    },
+                    length,
+                    life: MemoryLife::new(),
+                }));
             }
         }
         map_view(&memory, lease, teardown, runs, length)
@@ -2775,7 +2733,7 @@ impl<P: Platform> SurfaceViews<P> {
         runs: &[RgfxPageRun],
     ) -> Option<PagesOf> {
         self.known_imports.as_ref()?;
-        // Staged small/medium Windows RtPlatform views (<= 256 KiB) copy into the Shared
+        // Staged small/medium Windows RtPlatform views (<= 2 MiB) copy into the Shared
         // suballocator rather than calling `VK_EXT_external_memory_host`, so they never write
         // guest pages at import time and do not require `hold_importers` / `hold_surface_writers`
         // GPU drains.
@@ -3231,6 +3189,60 @@ fn in_order<P: Platform>(memory: &MemoryMap<P>, key: &[(u64, u64)]) -> Option<Ve
     Some(runs)
 }
 
+/// The longest view of a read-only block the platform's copy is made of the runs of, 1 MiB, where
+/// the copy is read again at each commit that uses it ([`copied_from_runs`]).
+const RUNS_READ_AGAIN: u64 = 1 << 20;
+
+/// Whether the platform's copy of the pages of a block of `access`, `length` bytes, is made from
+/// their runs, which saves the kernel's mapping of each and its teardown: an unchanging block's,
+/// read once, and a short one of another read-only block, read again at every commit that uses it.
+/// Read a page at a time from everywhere, a long copy goes slower than from one mapping, so a few
+/// commits take back what the mapping cost: **measured** 2026-12-27 on a Radeon 780M, of single 4 KiB
+/// pages, 5 us a commit either way for 64 KiB, 24 against 29 us for 1 MiB, whose mapping took 130
+/// us, and 1.0 against 2.2 ms for 16 MiB, whose mapping took 1.9 ms.
+fn copied_from_runs(access: PagesAccess, length: u64) -> bool {
+    match access {
+        PagesAccess::Writable => false,
+        PagesAccess::ReadOnly => length <= RUNS_READ_AGAIN,
+        PagesAccess::Unchanging { .. } => true,
+    }
+}
+
+/// Resolves guest physical `(address, length)` runs into merged contiguous host RAM `(HostPtr,
+/// length)` runs; `None` if any byte lies outside `memory`.
+fn resolve_host_runs<P: Platform>(
+    memory: &MemoryMap<P>,
+    key: &[(u64, u64)],
+) -> Option<Vec<(HostPtr, u64)>> {
+    let mut out: Vec<(HostPtr, u64)> = Vec::with_capacity(key.len());
+    for &(address, length) in key {
+        let end = address.checked_add(length)?;
+        let mut at = address;
+        while at < end {
+            let range = memory
+                .ranges()
+                .iter()
+                .find(|r| at >= r.physical_address && at < r.physical_end)?;
+            let step = (range.physical_end.min(end)) - at;
+            let host = memory.virtual_address_for_physical(at, step);
+            if host.is_null() {
+                return None;
+            }
+            match out.last_mut() {
+                Some((prev_ptr, prev_len))
+                    if prev_ptr.addr().to_u64().checked_add(*prev_len)
+                        == Some(host.addr().to_u64()) =>
+                {
+                    *prev_len = prev_len.checked_add(step)?;
+                }
+                _ => out.push((host, step)),
+            }
+            at += step;
+        }
+    }
+    Some(out)
+}
+
 /// A view of the runs `key` through `memory`, which holds `lease`, `length` bytes, let go of on
 /// `teardown`.
 fn map_view<P: Platform>(
@@ -3337,9 +3349,8 @@ fn over<P: Platform>(
             .is_some_and(|end| end <= view.length())
     );
     // SAFETY: the deallocator holds the view, so its pages stay mapped until the platform frees
-    // the buffer; the `length` bytes at `offset` lie in the view (or its Shared copy for a
-    // scattered view, pinned in `KnownBlocks`).
-    let bytes = unsafe { HostRange::new(view.buffer_base().wrapping_add(offset), length) };
+    // the buffer; the `length` bytes at `offset` lie in the view.
+    let bytes = unsafe { HostRange::new(view.buffer_first()?.wrapping_add(offset), length) };
     let keep = Arc::clone(view);
     super::unkept::Kind::PagesView.making(|| {
         device.new_buffer(BufferDesc {
@@ -3360,65 +3371,57 @@ fn over<P: Platform>(
     })
 }
 
-/// The platform's import of the whole of `view` as a block it knows (`imports`, [`ViewImports`]),
-/// asked as read-only where its block's process maps the pages so (`read_only`, the import then
-/// dropping the GPU's writes), and the Shared buffer over the whole of it at the import's
-/// address, the view's import buffer: a range of that block, which the buffer's deallocator
-/// forgets as the buffer goes (each buffer pinned in the block holds the block of its own, at
-/// rt), the import holding the view until the platform frees it, and what switches the block
-/// between known and not ([`KnownSwitch`]). The block is forgotten at once
-/// where the buffer is not made. A make of the view's ([`super::unkept::Kind::PagesView`]). The
-/// buffer's making and the import's free are each an event of the trail naming `held`, the block
-/// it is made for and the view's runs ([`crate::trail`]).
-fn known_import_over<P: Platform>(
-    imports: &ViewImports<P>,
-    run_imports: Option<&ViewRunImports<P>>,
+/// The platform's import of the pages of `view`, a view of runs, as a copy it knows as a block
+/// (`run_imports`, [`ViewRunImports`]), and the Shared buffer over the whole of it at the import's
+/// address, as [`known_import_over`]'s. While the import lives the view names its copy, for the
+/// buffers over the view to be pinned in it ([`SurfaceView::buffer_first`]).
+fn known_import_runs_over<P: Platform>(
+    run_imports: &ViewRunImports<P>,
     device: &P::Device,
     view: &Arc<SurfaceView<P>>,
     access: PagesAccess,
     held: trail::Held,
 ) -> Option<(P::Buffer, KnownSwitch)> {
+    let Pages::Runs { runs, copy, .. } = &view.pages else {
+        return None;
+    };
     let length = view.length();
+    let first = Arc::new(std::sync::OnceLock::new());
+    let freed = Arc::clone(&first);
     let keep = Arc::clone(view);
-    let then: Box<dyn FnOnce() + Send> = Box::new(move || {
+    let then = Box::new(move || {
         trail::record(trail::Kind::ImportFreed, held);
+        // The copy goes with the import; a later import's, made before this one was freed, stays.
+        if let (Pages::Runs { copy, .. }, Some(first)) = (&keep.pages, freed.get()) {
+            copy.lock().take_if(|copy| copy == first);
+        }
         drop(keep);
     });
     let kind = super::unkept::Kind::PagesView;
-    let made = if let (Some(runs), Some(run_imports)) = (view.scattered_runs(), run_imports) {
-        kind.making(|| known_import_runs::<P>(run_imports, device, view, runs, access, then))
-    } else {
-        let first = view.base();
-        // SAFETY: the import holds the view, so its pages stay mapped until the platform frees the
-        // import, after the buffer; the buffer is the whole view.
-        let bytes = unsafe { HostRange::new(first, length) };
-        kind.making(|| known_import::<P>(imports, device, bytes, access, then))
-    };
-    if made.is_some() {
-        trail::record(trail::Kind::ImportMade, held);
-    }
-    made
+    let made =
+        kind.making(|| known_import_runs::<P>(run_imports, device, runs, length, access, then));
+    let (buffer, at, switch) = made?;
+    let _ = first.set(at);
+    *copy.lock() = Some(at);
+    trail::record(trail::Kind::ImportMade, held);
+    Some((buffer, switch))
 }
 
-/// Imports a scattered multi-run `view` directly into a Shared suballocator copy block via
-/// `run_imports`, records the Shared copy host address on `view` for `BUFFER_OVER_PAGES`, and
-/// wraps the import in a Shared buffer pinned at the import's GPU address.
+/// [`known_import`] over non-contiguous host RAM runs (`run_imports`, [`ViewRunImports`]).
 fn known_import_runs<P: Platform>(
     run_imports: &ViewRunImports<P>,
     device: &P::Device,
-    view: &SurfaceView<P>,
     runs: &[(HostPtr, u64)],
+    length: u64,
     access: PagesAccess,
     then: Box<dyn FnOnce() + Send>,
-) -> Option<(P::Buffer, KnownSwitch)> {
-    let length = view.length();
+) -> Option<(P::Buffer, HostPtr, KnownSwitch)> {
     let (at, copy_ptr, forget, switch) = run_imports(device, runs, length, access, then)?;
-    view.set_copy_base(copy_ptr);
-    // SAFETY: `copy_ptr` is the Shared suballocator block's host mapping of at least `length`
-    // bytes, kept live by `KnownBlocks` until `forget()` runs from the buffer's deallocator.
-    let bytes = unsafe { HostRange::new(copy_ptr, length) };
     let forget = Arc::new(Mutex::new(Some(forget)));
     let on_free = Arc::clone(&forget);
+    // SAFETY: `copy_ptr` is the Shared copy block's contiguous mapping held by the known block
+    // until `on_free` runs, matching `KnownBlocks::contents_of` for `length` bytes.
+    let bytes = unsafe { HostRange::new(copy_ptr, length) };
     let made = device.new_buffer(BufferDesc {
         length,
         options: vec![OptionSet::ResourceOptions(0)],
@@ -3438,7 +3441,47 @@ fn known_import_runs<P: Platform>(
     {
         forget();
     }
-    made.map(|buffer| (buffer, switch))
+    made.map(|buffer| (buffer, copy_ptr, switch))
+}
+
+/// The platform's import of the whole of `view` as a block it knows (`imports`, [`ViewImports`]),
+/// asked as read-only where its block's process maps the pages so (`read_only`, the import then
+/// dropping the GPU's writes), and the Shared buffer over the whole of it at the import's
+/// address, the view's import buffer: a range of that block, which the buffer's deallocator
+/// forgets as the buffer goes (each buffer pinned in the block holds the block of its own, at
+/// rt), the import holding the view until the platform frees it, and what switches the block
+/// between known and not ([`KnownSwitch`]). The block is forgotten at once
+/// where the buffer is not made. A make of the view's ([`super::unkept::Kind::PagesView`]). The
+/// buffer's making and the import's free are each an event of the trail naming `held`, the block
+/// it is made for and the view's runs ([`crate::trail`]).
+fn known_import_over<P: Platform>(
+    imports: &ViewImports<P>,
+    device: &P::Device,
+    view: &Arc<SurfaceView<P>>,
+    access: PagesAccess,
+    held: trail::Held,
+    late: bool,
+) -> Option<(P::Buffer, KnownSwitch)> {
+    let (first, length) = (view.first()?, view.length());
+    let keep = Arc::clone(view);
+    let then = Box::new(move || {
+        trail::record(trail::Kind::ImportFreed, held);
+        drop(keep);
+    });
+    // SAFETY: the import holds the view, so its pages stay mapped until the platform frees the
+    // import, after the buffer; the buffer is the whole view.
+    let bytes = unsafe { HostRange::new(first, length) };
+    let kind = super::unkept::Kind::PagesView;
+    let make = || kind.making(|| known_import::<P>(imports, device, bytes, access, then));
+    let made = if late {
+        reims_vgpu_vulkan::rt_platform::buffer::without_small_page_staging(make)
+    } else {
+        make()
+    };
+    if made.is_some() {
+        trail::record(trail::Kind::ImportMade, held);
+    }
+    made
 }
 
 /// The platform's import of the pages `bytes` as a block it knows (`imports`, [`ViewImports`]), and
@@ -3586,10 +3629,10 @@ impl<P: Platform> super::GraphicsDecoder<P> {
         let Some((block, _)) = span else {
             return;
         };
-        let Some(bytes) = self.bytes_of(buffer_obj_id) else {
+        let Some(in_view) = self.entry(buffer_obj_id).and_then(|e| e.in_view_at) else {
             return;
         };
-        let at = bytes.at.saturating_add(offset);
+        let at = in_view.saturating_add(offset);
         let range = (self.shared.surface_views.lock()).read_only_range(block, at, len);
         if let Some(range) = range {
             whys::note_texture(desc, &range);
@@ -3658,7 +3701,7 @@ impl<P: Platform> super::GraphicsDecoder<P> {
             SurfaceViews::make_room_for(views, platform, runs.len(), length);
             match SurfaceViews::map_runs(views, runs, length) {
                 Ok(view) => Some(MappedPages {
-                    first: view.base(),
+                    first: view.first()?,
                     length: view.length(),
                     hold: Box::new(view),
                 }),
@@ -3719,7 +3762,40 @@ impl<P: Platform> super::GraphicsDecoder<P> {
             None => super::unkept::Kind::Pages,
         };
         let options = m.options.into();
-        let made = kind.making(|| buffer_over(device, &view, m.offset, m.length, options, pin));
+        // A view of runs has one address, its import's copy of them, whose bytes are the pages'
+        // only as of the last commit that used it, so only a buffer in that import lies over it:
+        // one at another address, and one the platform makes none of there (its import is a block
+        // the platform doesn't know now, whatever took it), lies over the runs mapped for it.
+        let mapped = || {
+            let runs = {
+                let v = views.lock();
+                let private = v.private.get(&m.block_offset);
+                private.map(|p| (p.runs.clone(), p.length))
+            };
+            let (runs, length) = runs.ok_or(super::DecodeError::Refused)?;
+            SurfaceViews::make_room_for(views, &*self.platform, runs.len(), length);
+            SurfaceViews::map_runs(views, &runs, length).map_err(|why| {
+                views.lock().refused(why);
+                super::DecodeError::Refused
+            })
+        };
+        let make = |view: &Arc<SurfaceView<P>>| {
+            kind.making(|| buffer_over(device, view, m.offset, m.length, options, pin))
+        };
+        let (view, made) = match view.is_scattered() {
+            true => match at_view.and_then(|_| make(&view)) {
+                Some(buffer) => (view, Some(buffer)),
+                None => {
+                    let view = mapped()?;
+                    let made = make(&view);
+                    (view, made)
+                }
+            },
+            false => {
+                let made = make(&view);
+                (view, made)
+            }
+        };
         let buffer = made.ok_or(super::DecodeError::Refused)?;
         let live = self.made_as(kind, pin, buffer.gpu_address());
         if at_view == Some(false) {
@@ -3736,13 +3812,13 @@ impl<P: Platform> super::GraphicsDecoder<P> {
             m.offset,
             m.options
         );
-        // Its contents are the view's bytes at the offset (or the Shared copy for a scattered view,
-        // which `KnownBlocks::mapping` + `Copied::Pending` sync against guest RAM).
-        let bytes = super::GuestBytes {
-            ram: Some(view.buffer_base()),
+        // Its contents are the view's bytes at the offset, which the buffer keeps mapped, where
+        // the view has an address.
+        let bytes = view.first().map(|first| super::GuestBytes {
+            ram: Some(first),
             at: m.offset,
             length: m.length,
-        };
+        });
         // A no-copy buffer, whose identity the guest notes as it escapes: over a copy of the
         // block's pages where its process maps them read-only.
         let read_only = (self.shared.surface_views.lock()).private_read_only(m.block_offset);
@@ -3760,7 +3836,8 @@ impl<P: Platform> super::GraphicsDecoder<P> {
         }
         let entry = super::tables::Entry::of(super::ObjHandle::Buffer(buffer))
             .over(Some((m.block_offset, m.block_size)))
-            .with_bytes(Some(bytes))
+            .with_bytes(bytes)
+            .in_view_at(m.offset)
             .escapes(escape)
             .counted(live);
         Ok(entry)
@@ -3906,13 +3983,13 @@ impl<P: Platform> super::GraphicsDecoder<P> {
                     super::DecodeError::Refused
                 })?;
             return Ok(OwnPages {
-                at: mapped.base(),
+                at: mapped.first().ok_or(super::DecodeError::Refused)?,
                 length: mapped.length(),
                 _view: Some(mapped),
             });
         }
         Ok(OwnPages {
-            at: view.base(),
+            at: view.first().ok_or(super::DecodeError::Refused)?,
             length: view.length(),
             _view: Some(view),
         })
@@ -7608,6 +7685,9 @@ pub(super) mod tests {
         let mut dec = GraphicsDecoder::<RtPlatform>::new(Arc::clone(&platform), region);
         dec.set_guest_memory(core, Arc::clone(&lease));
         dec.set_view_imports(imports);
+        if let Some(run_imports) = platform.view_run_imports() {
+            dec.set_view_run_imports(run_imports);
+        }
         (platform, device, ram, Box::new(lease), dec, page)
     }
 
@@ -8064,6 +8144,256 @@ pub(super) mod tests {
             assert!(looks < 10_000, "rt kept the oldest view's import 10 s");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        drop(dec);
+        drop(lease);
+        drop(ram);
+        drop(platform);
+    }
+
+    /// The platform's copy of a read-only block's pages is made of their runs, with nothing mapped,
+    /// where it reads them once, however long the block, or where the block is short; a long one
+    /// read again at each commit is mapped ([`copied_from_runs`]), as any block the process may
+    /// write is.
+    #[test]
+    fn a_long_read_only_view_read_at_each_commit_is_mapped() {
+        let from_runs = |access| {
+            [RUNS_READ_AGAIN, RUNS_READ_AGAIN + 4096].map(|length| copied_from_runs(access, length))
+        };
+        assert_eq!(from_runs(PagesAccess::ReadOnly), [true, false]);
+        assert_eq!(from_runs(PagesAccess::Writable), [false, false]);
+        for copy_on_write in [false, true] {
+            assert_eq!(
+                from_runs(PagesAccess::Unchanging { copy_on_write }),
+                [true, true]
+            );
+        }
+    }
+
+    /// On the rt platform, multi-run read-only and unchanging pages blocks are imported directly
+    /// from guest RAM runs without host VM remapping (`SurfaceView::is_scattered`), read the
+    /// scrambled pages in run order on the GPU, see CPU updates on `ReadOnly`, and re-import fresh
+    /// bytes without remapping when an `Unchanging` block is released and recreated over the same
+    /// runs.
+    #[test]
+    fn on_vulkan_scattered_read_only_and_unchanging_views_skip_remapping() {
+        use reims_vgpu_graphics::wire::{RgfxBufferOverPages, RgfxPageRun, RgfxSurfacePages};
+        use reims_vgpu_vulkan::RtPlatform;
+        use reims_vgpu_vulkan::answer::counted;
+        use reims_vgpu_vulkan::core::num::ToUsize as _;
+        use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
+        use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+        use reims_vgpu_vulkan::rt_platform::IMPORTS_SCATTERED;
+
+        let (platform, device, ram, lease, mut dec, page) = rt_pages_rig(8);
+        let queue = device.new_command_queue().expect("a queue");
+        let fill_page = |idx: u64, byte: u8| {
+            let at = ram.at.wrapping_add((idx * page).to_usize());
+            // SAFETY: within `ram`'s 8 pages.
+            unsafe { std::ptr::write_bytes(at, byte, page.to_usize()) };
+        };
+        fill_page(5, 0xaa);
+        fill_page(1, 0xbb);
+        fill_page(3, 0xcc);
+
+        let runs = [
+            RgfxPageRun {
+                address: super::guest_ram::RAM + 5 * page,
+                length: page,
+            },
+            RgfxPageRun {
+                address: super::guest_ram::RAM + page,
+                length: page,
+            },
+            RgfxPageRun {
+                address: super::guest_ram::RAM + 3 * page,
+                length: page,
+            },
+        ];
+        let total = 3 * page;
+
+        let read_gpu = |buf: &<RtPlatform as Platform>::Buffer| -> Vec<u8> {
+            let out = device.new_buffer_of_length(total, 0).expect("out");
+            let cb = queue.command_buffer().expect("cb");
+            let e = cb.blit_encoder().expect("blit");
+            e.encode(BlitCmd::CopyBufferToBuffer {
+                source_buffer: Some(buf),
+                source_offset: 0,
+                destination_buffer: Some(&out),
+                destination_offset: 0,
+                size: total,
+            })
+            .go_on();
+            e.encode(BlitCmd::EndEncoding).go_on();
+            cb.commit().expect("commit");
+            cb.wait_until_completed();
+            assert!(cb.error().is_none(), "{:?}", cb.error());
+            // SAFETY: Shared output buffer after GPU completion.
+            let slice = unsafe {
+                std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), total.to_usize())
+            };
+            [0, 1, 2].map(|i| slice[i * page.to_usize()]).to_vec()
+        };
+
+        // 1. Multi-run ReadOnly pages block: zero-remap scattered view + live CPU updates.
+        let before = counted(IMPORTS_SCATTERED);
+        let b1 = BLOCK + 0x8000;
+        let m1 = RgfxSurfacePages {
+            header: header(RGFX_CMD_SURFACE_PAGES),
+            context: 0,
+            run_count: 3,
+            block_offset: b1,
+            block_size: 0x2000,
+            runs_offset: b1 + 0x1000,
+            length: total,
+        };
+        assert_eq!(
+            dec.surface_pages(
+                &device,
+                &m1,
+                &runs,
+                RGFX_SURFACE_PAGES_PRIVATE | RGFX_SURFACE_PAGES_READ_ONLY
+            ),
+            RGFX_STATUS_OK
+        );
+        let at1 = dec.pages_address(&device, b1);
+        assert_ne!(at1, 0);
+        assert!(
+            counted(IMPORTS_SCATTERED) > before,
+            "ReadOnly multi-run view used scattered zero-remap import"
+        );
+        assert!(
+            dec.views_of_surfaces().private[&b1]
+                .view
+                .as_ref()
+                .expect("view")
+                .0
+                .is_scattered(),
+            "ReadOnly view must have no host VM mapping"
+        );
+        let over1 = RgfxBufferOverPages {
+            header: header(RGFX_CMD_BUFFER_OVER_PAGES),
+            obj_id: 101,
+            gpu_address: at1,
+            block_offset: b1,
+            block_size: 0x2000,
+            offset: 0,
+            length: total,
+            options: READ_ONLY_OPTION,
+            reserved_44: 0,
+        };
+        assert_eq!(dec.decode(&device, over1.as_bytes()).unwrap(), Ok(()));
+        let buf1 = match dec.object(101) {
+            Some(super::super::ObjHandle::Buffer(b)) => b.clone_ref(),
+            _ => panic!("no buffer 101"),
+        };
+        dec.end_message();
+        assert_eq!(buf1.gpu_address(), at1);
+        assert_eq!(read_gpu(&buf1), vec![0xaa, 0xbb, 0xcc]);
+
+        fill_page(1, 0xdd);
+        assert_eq!(read_gpu(&buf1), vec![0xaa, 0xdd, 0xcc]);
+        drop(buf1);
+
+        // 1b. The platform knows the import no more: a buffer over the block is not kept at its
+        // address, and lies over the pages mapped for it, never over the copy the import is, whose
+        // bytes no commit of its own brings up to date.
+        let switch = (dec.views_of_surfaces().private[&b1].switch.clone()).expect("a known import");
+        assert!(!switch(false));
+        let apart = RgfxBufferOverPages {
+            obj_id: 102,
+            ..over1
+        };
+        assert_eq!(dec.decode(&device, apart.as_bytes()).unwrap(), Ok(()));
+        let buf = match dec.object(102) {
+            Some(super::super::ObjHandle::Buffer(b)) => b.clone_ref(),
+            _ => panic!("no buffer 102"),
+        };
+        dec.end_message();
+        assert_ne!(buf.gpu_address(), at1);
+        assert_eq!(read_gpu(&buf), vec![0xaa, 0xdd, 0xcc]);
+        fill_page(1, 0xee);
+        assert_eq!(
+            read_gpu(&buf),
+            vec![0xaa, 0xee, 0xcc],
+            "the pages as they are now"
+        );
+        drop(buf);
+        assert!(switch(true));
+
+        // 2. Multi-run Unchanging block: release drops import, recreate re-imports scattered view
+        // via `import_again` and picks up fresh bytes without host VM remapping.
+        let b2 = BLOCK + 0x10000;
+        let flags_unch = RGFX_SURFACE_PAGES_PRIVATE
+            | RGFX_SURFACE_PAGES_READ_ONLY
+            | RGFX_SURFACE_PAGES_UNCHANGING;
+        let m2 = RgfxSurfacePages {
+            block_offset: b2,
+            runs_offset: b2 + 0x1000,
+            ..m1
+        };
+        assert_eq!(
+            dec.surface_pages(&device, &m2, &runs, flags_unch),
+            RGFX_STATUS_OK
+        );
+        let at2 = dec.pages_address(&device, b2);
+        assert_ne!(at2, 0);
+        assert!(
+            dec.views_of_surfaces().private[&b2]
+                .view
+                .as_ref()
+                .expect("view")
+                .0
+                .is_scattered()
+        );
+        dec.block_released(&device, b2, 0, || (), Box::new(|| ()), no_raise());
+        dec.flush_surfaces();
+
+        // Refill guest RAM pages and recreate an Unchanging block over the same runs.
+        fill_page(5, 0x12);
+        fill_page(1, 0x34);
+        fill_page(3, 0x56);
+        let b3 = BLOCK + 0x18000;
+        let m3 = RgfxSurfacePages {
+            block_offset: b3,
+            runs_offset: b3 + 0x1000,
+            ..m1
+        };
+        assert_eq!(
+            dec.surface_pages(&device, &m3, &runs, flags_unch),
+            RGFX_STATUS_OK
+        );
+        let at3 = dec.pages_address(&device, b3);
+        assert_ne!(at3, 0);
+        assert!(
+            dec.views_of_surfaces().private[&b3]
+                .view
+                .as_ref()
+                .expect("view")
+                .0
+                .is_scattered()
+        );
+        let over3 = RgfxBufferOverPages {
+            header: header(RGFX_CMD_BUFFER_OVER_PAGES),
+            obj_id: 103,
+            gpu_address: at3,
+            block_offset: b3,
+            block_size: 0x2000,
+            offset: 0,
+            length: total,
+            options: READ_ONLY_OPTION,
+            reserved_44: 0,
+        };
+        assert_eq!(dec.decode(&device, over3.as_bytes()).unwrap(), Ok(()));
+        let buf3 = match dec.object(103) {
+            Some(super::super::ObjHandle::Buffer(b)) => b.clone_ref(),
+            _ => panic!("no buffer 103"),
+        };
+        dec.end_message();
+        assert_eq!(read_gpu(&buf3), vec![0x12, 0x34, 0x56]);
+        drop(buf3);
+
         drop(dec);
         drop(lease);
         drop(ram);

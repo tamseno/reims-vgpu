@@ -46,10 +46,9 @@ pub type ViewImports<P> = Arc<
 /// over the view at that address goes, and its [`KnownSwitch`].
 pub type ViewImport = (u64, Box<dyn FnOnce() + Send>, KnownSwitch);
 
-/// A platform's import of a scattered multi-run pages block's view directly from guest RAM runs
-/// (`(ptr, len)` per contiguous host RAM run) into a Shared suballocator copy block known to the
-/// device, avoiding host VM remapping (`VirtualAlloc2`/`MapViewOfFile3`) and TLB shootdowns
-/// ([`ApiPlatform::view_run_imports`]).
+/// A platform's direct zero-remap import of a pages block's host RAM runs (`(ptr, len)` per
+/// contiguous run) as a Shared copy block it knows ([`ApiPlatform::view_run_imports`]), avoiding
+/// host VM remapping and teardown TLB shootdowns for views that are imported as copies.
 pub type ViewRunImports<P> = Arc<
     dyn Fn(
             &<P as Platform>::Device,
@@ -62,8 +61,9 @@ pub type ViewRunImports<P> = Arc<
         + Sync,
 >;
 
-/// Result of [`ViewRunImports`]: the import's GPU address, the contiguous Shared copy host address
-/// keyed in `KnownBlocks` for pinned `BUFFER_OVER_PAGES` buffers, what forgets the block, and its
+/// A pages block's scattered host RAM runs imported as a block the platform knows
+/// ([`ViewRunImports`]): the import's GPU address, the contiguous Shared copy host address keyed
+/// in `KnownBlocks` for pinned `BUFFER_OVER_PAGES` buffers, what forgets the block, and its
 /// [`KnownSwitch`].
 pub type ViewRunImport = (u64, HostPtr, Box<dyn FnOnce() + Send>, KnownSwitch);
 
@@ -356,8 +356,9 @@ pub trait ApiPlatform: Platform {
         None
     }
 
-    /// Optional scattered multi-run import path ([`ViewRunImports`]) that copies non-contiguous
-    /// guest RAM runs directly into a known Shared suballocator block without remapping host VM.
+    /// Optional direct zero-remap import path ([`ViewRunImports`]) that copies guest RAM runs
+    /// directly into a known Shared copy block without remapping host virtual memory. Used for
+    /// read-only and unchanging pages blocks, which the Vulkan platform always imports as copies.
     fn view_run_imports(&self) -> Option<ViewRunImports<Self>>
     where
         Self: Sized,

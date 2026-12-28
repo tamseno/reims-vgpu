@@ -527,16 +527,26 @@ is its transport:
   VM with an invariant TSC is not saved), so its CPUs stay together: the
   farthest of 40 loads is 30 ns apart (measured with a small Linux guest,
   [lessons.md](lessons.md)).
-- **The guest's time counter stands still over a save's stop.** KVM's runs on
+- **The guest's time counter stands still over a stop.** KVM's runs on
   while a VM stands still, and a guest that counted a second of it gives up
   waits it had only begun: macOS's video players then get no more frames
   ([lessons.md](lessons.md)). So QEMU sets it back, by the same step on every
   vCPU, as the VM runs on after a load (from the value it was saved with), after
-  a stop in which a save was made and refused or given up, and after a stop for
-  a disk that does not answer (`kvm_hold_tsc`, `target/i386/kvm/kvm.c`,
-  `qtest/load-tsc-test`). The guest's time of day is behind by the stop, until
-  the device has the guest set its clock ([graphics-kext/design.md](graphics-kext/design.md),
-  "The resume"). A pause and continue with no save in it changes no counter.
+  a stop in which a save was made and refused or given up, after a stop for a
+  disk that does not answer, and, in a VM with reims-graphics, after any other,
+  a pause of hours among them (`kvm_hold_tsc`, `target/i386/kvm/kvm.c`,
+  `qtest/load-tsc-test`). It is read by the first handler of a stop and set back
+  by the last one of a run, so the guest counts none of what QEMU does between
+  them: after a save given up, the end of the dirty log alone takes up to 60 ms
+  on a busy host (**measured**). The guest's time of day is behind by the stop,
+  until the device has the guest set its clock
+  ([graphics-kext/design.md](graphics-kext/design.md), "The resume"). A VM
+  without the device has nothing that sets it, so its counter counts a pause.
+  When suspend comes to Windows hosts, `whpx_cpu_update_state` has to stop the
+  guest's time (`WHvSuspendPartitionTime`) at every stop, not only at one for a
+  disk. This does not carry over to an arm64 guest: macOS there takes its time of
+  day from the counter alone, so a counter that stood still would leave the clock
+  behind for good.
 - **The machine:** macOS places every 64-bit prefetchable BAR below 4 GiB,
   where a 1 GiB BAR needs the window to start at or below 0x4000_0000. So a
   q35 machine with the device keeps at most 1 GiB of the guest's RAM below
@@ -3687,6 +3697,14 @@ that what it shows is the change's:
   boot with another commit's `reims-ctl` ran the older set and passed. The
   boot pipes the guest's `kextstat -l` to `scripts/internal/loaded_set.py`
   with the set's directory, and fails where that does.
+- **Our kext's lines are read with `sudo dmesg`, not `log show`.** What
+  ReimsGraphics logs in the guest's kernel reaches the message buffer alone.
+  On arm64 macOS 26.6.2, `log show --info --debug` had none of its lines, and
+  `dmesg` at the same time had the newest of them (**measured**, 2026-12-27);
+  27.0.1 was the same ([lessons.md](lessons.md)). The lines of the unified log
+  that name it are others': Graft's, IOPCIFamily's and the HID driver's. The
+  buffer is small and wraps, so a long run reads it again and again, and a
+  read counts only where it holds some line of the kext's.
 - **bluetoothd is asked how often it started.** A boot of five minutes or
   more reads `runs` in the guest's `sudo launchctl print
   system/com.apple.bluetoothd` at its end, and more than 2 fail it. In a VM
@@ -4449,7 +4467,8 @@ are `guest/prebuilt-arm64e` (`make -C guest prebuilt-arm64e`):
   holds (`POTLUCK_GPUS`), which it then names there; it stops where neither
   names one GPU, since on a host with several GPUs the library takes its
   own pick ([lessons.md](lessons.md)). An `--exclusive` run's lease lists every
-  GPU of the node, so it names its card: `--env
+  GPU of the node, and `dispatch.sh` gives the job the one its `--gpu` named
+  in `JOB_GPU`; the script doesn't read that, so the run names its card: `--env
   MESA_VK_DEVICE_SELECT=1002:1900!` for the 780M.
 - **The whole machine**, for a run that gates a change: `--exclusive
   --hold-line`, as for any boot whose timings decide its verdict ("Booting a

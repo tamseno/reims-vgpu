@@ -239,12 +239,6 @@ impl<T: Target> Surface<T> {
         self.update(|s| s.keepalive_dirty = true);
     }
 
-    /// The window's current screen refresh period (`Surface::set_refresh`).
-    #[cfg(target_os = "windows")]
-    pub(crate) fn refresh(&self) -> Duration {
-        self.state.lock().refresh
-    }
-
     /// The presenter is to look now, whether or not the window draws ([`crate::Window::look_now`]):
     /// a hidden window, which draws nothing, looks all the same, and one that draws first looks in
     /// that draw. Nothing where no presenter looks ([`Target::LOOKS`]).
@@ -264,6 +258,11 @@ impl<T: Target> Surface<T> {
     /// that often.
     pub(crate) fn set_refresh(&self, refresh: Duration) {
         self.update(|s| s.refresh = refresh);
+    }
+
+    /// A refresh of the window's screen ([`Surface::set_refresh`]).
+    pub(crate) fn refresh(&self) -> Duration {
+        self.state.lock().refresh
     }
 
     /// The window's end: the render thread ends.

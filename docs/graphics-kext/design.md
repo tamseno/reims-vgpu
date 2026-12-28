@@ -4302,6 +4302,15 @@ So the guest gets a mouse of its own, whose motion has no edge:
   WindowServer, NSEvent, CGEvent, event taps, GCMouse and IOHIDManager. Display
   0's driver starts it once its own start is done, only where the guest took
   the bit, so a guest without it sees no new device, and stops it at its stop.
+  It has a work loop of its own, and so has the scroller: IOHIDDevice handles a
+  report in the gate of the device's work loop, IOService's answer to which is
+  the provider's, so the display's, and the class holds that gate while a swap
+  or a mode change waits for a command's answer. The thread that takes the
+  answers hands the reports over too, so with the display's gate a
+  `POINTER_MOTION` ahead of a `SET_CURSOR`'s answer stopped both until the
+  command timed out, 5 s in which the guest showed no frame and took no input
+  (measured, arm64 macOS 27.3 with a game's lock; the x86-64 classes have the
+  same gates, read).
   Each `POINTER_MOTION` (0x105, `RgfxPointerMotion`) becomes one report, or
   several where its motion or wheel passes a report's range, the buttons in
   each.
@@ -4316,28 +4325,65 @@ So the guest gets a mouse of its own, whose motion has no edge:
   `POINTER_OVER`, so that hide, counted as a game's, drove the guest's mouse in
   the middle of captured drags across displays. A window's motion
   (`PointerLink::motion`) is owed as a `POINTER_MOTION` and posted at once;
-  while the completion ring is held, full or behind answers handed over, the
-  owed wait in order for the next refresh, a motion of the same buttons joining
-  the last owed and a change of buttons owed after it, so a press or a release
-  is never merged into a move; past 64 owed, the last takes the new buttons. A
-  reset forgets the hidden cursor and the owed motion.
+  while the completion ring is held, full or behind answers handed over, or the
+  guest has yet to take 32 events of the pointer's, the owed wait in order for
+  the next refresh, a motion of the same buttons joining the last owed, and a
+  change of buttons, notches of the wheel after a distance and a distance after
+  notches each owed after it, so all of it keeps its order; past 256 owed the
+  wheel joins the moves again, and past 512 the last takes the new buttons. The
+  32 count every event the pointer makes (`POINTER_MOTION`, `SCROLL`,
+  `SCROLL_STEP`, `POINTER_LOOK`, `POINTER_OVER`), so a mouse that reports 1,000
+  times a second leaves the 32 KiB ring's room to the answers and `VBLANK`s of a
+  guest that takes nothing for a while. A reset forgets the hidden cursor and
+  the owed motion.
+- **A guest that stands still.** The device counts how long the guest answers
+  within a hide where a window asks (`PointerLink::settle`): it posts a
+  `SUBMIT_ROOM` record, which the guest only has to take, looks at the ring's
+  guest count at each move and at each refresh of display 0, and where the
+  record is taken adds the time since it went, 20 ms of it at most, and posts
+  the next, until the time asked for is reached. So a guest that stood still
+  for any length has still to answer for most of that time once it goes on,
+  and a guest whose display is idle, with no `VBLANK` and nothing else on the
+  ring, answers as any other.
 - **The window.** While it has the keyboard and the pointer is over its image, a
   hide's first move goes to the tablet, as while the guest shows its cursor.
-  Once the guest's cursor has stayed hidden for 50 ms past that move, the
-  window's next move locks the host's pointer where it is and hands its motion
-  to the guest's mouse in the device's own counts, unaccelerated, so the guest
-  accelerates it once, as its mouse settings say: SDL's relative mode with
-  `SDL_MOUSE_RELATIVE_SYSTEM_SCALE` 0 on Linux, and on macOS
-  `CGAssociateMouseAndMouseCursorPosition(false)` with the events'
-  `kCGEventUnacceleratedPointerMovementX` and `Y`. A hide that outlives a move
-  is a game's: macOS hides the cursor while text is typed until the mouse moves.
-  Buttons and a mouse wheel's notches go to the guest's mouse too. At the
-  guest's next show of its cursor the pointer is the tablet's again; the release
-  chord, losing the keyboard and closing end the lock as well. A button comes up
-  by the route it went down by. How: `crates/reims-vgpu-window/src/game.rs`. On
-  a device of several displays, a pointer gone past a shared edge ("A drag
-  across displays") drives the guest's mouse from there once the guest hides its
-  cursor.
+  Once the guest's cursor has stayed hidden for 50 ms past that move, and the
+  guest has answered for 50 ms since (above), the window's next move locks the
+  host's pointer where it is and hands its motion to the guest's mouse in the
+  device's own counts, unaccelerated, so the guest accelerates it once, as its
+  mouse settings say: SDL's relative mode with `SDL_MOUSE_RELATIVE_SYSTEM_SCALE`
+  0 on Linux, and on macOS `CGAssociateMouseAndMouseCursorPosition(false)` with
+  the events' `kCGEventUnacceleratedPointerMovementX` and `Y`. A hide that
+  outlives a move is a game's: macOS hides the cursor while text is typed until
+  the mouse moves, and a guest that stands still at that move shows it only once
+  it goes on. A guest that answers may take longer over it too: an emulated
+  arm64 macOS 27.3 one showed the cursor up to 646 ms into a slow move of 1
+  pixel each 8 ms, and up to 199 ms into a quick one. So a hide that began
+  within 2 s of a key that types (no modifier, Escape or function key, and
+  neither Command nor Control held) settles for 1 s, in which the pointer has to
+  move and the guest to answer. macOS hides the hardware cursor as well where the
+  person shakes the pointer to find it, and draws a large one into the picture:
+  the arm64e kext sees the swap of a game's hide, a layer 1 without a surface
+  (read, macOS 27.0.1). Measured on an arm64 macOS 27.3 guest: the hide comes at
+  the shake's tenth turn, in 6 of 25 shakes, and the cursor is back 0.3 s after
+  the last turn at the latest; on an x86-64 26.7.2 one none of 20 shakes hid it.
+  The window therefore counts the pointer's turns, as macOS
+  does (`crates/reims-vgpu-window/src/shake.rs`): a hide that began in a shake, or
+  within 2 s after, settles only once the shake is over, and then for the same
+  1 s. Buttons and a mouse wheel's notches go to the
+  guest's mouse too. At the guest's next show of its cursor the pointer is the
+  tablet's again; the release chord, losing the keyboard and closing end the
+  lock as well, and so does a guest that takes nothing off the ring for 5 s
+  while there is motion to take (`PointerLink::unanswered_for`), as long as a
+  desktop waits before it calls a program not responding: a game that hitches or
+  compiles leaves its guest's kernel taking events. The rest of that hide is the
+  tablet's, as after the release chord. However a lock ends, the device forgets
+  the distances it still owes (`PointerLink::end_motion`), so a guest that goes
+  on does not move its cursor away from the pointer; the presses and releases
+  owed still go. A button comes up by the route it went down by. How:
+  `crates/reims-vgpu-window/src/game.rs`. On a device of several displays, a
+  pointer gone past a shared edge ("A drag across displays") drives the guest's
+  mouse from there once the guest hides its cursor.
 - **The hidden cursor's place.** A hide whose cursor the tablet does not move is
   no game's. macOS hides the hardware cursor for as long as the guest's screen
   is recorded and draws the cursor into the recording itself: the framebuffer
@@ -4607,10 +4653,12 @@ the clock its firmware keeps. The resume does the same:
   `system/host-wake.c`, and looks at nothing meanwhile). Whether the guest's
   counter counted that time depends on the host: KVM's guests lose a sleep in
   which the host's TSC began again at zero (ACPI S3), and none of one in which
-  it ran on (s2idle), nor of a pause; of a stop for a save that was then
-  refused, or for a disk that does not answer, QEMU has it count nothing
+  it ran on (s2idle), while QEMU has it count no stop
   ([../qemu.md](../qemu.md)). The guest is told each time, as it keeps a
   clock that is right.
+- **The second.** The machine's clock counts whole seconds, so a guest that
+  reads it is up to a second behind. QEMU tells it once more as the host's next
+  second begins, after a load, a stop and a wake alike.
 - **arm64 guests** are told nothing: an arm64 kernel's `clock_wakeup_calendar`
   takes the time asleep from the counter itself (read from xnu's source), so
   QEMU has the counter count it. Under HVF the counter follows
@@ -5610,26 +5658,55 @@ its kext sets that bit and the device took the feature.
   `RGFX_PRIVATE_HOLDS_ANYTHING`. The bundle takes one kind for its Private
   buffers and its Managed buffers' GPU copies and the other for its heaps, and
   picks an object's address only in the blocks of its kind, so a heap and a
-  buffer never share one. A process that makes no heap takes the blocks it would
-  without the two kinds. One that makes both takes more, as its buffers no
-  longer fill what its heaps leave of their blocks: a guest running a test
-  program of heaps of 9 and 40 MiB among buffers of 0.25 to 20 MiB held 549 MiB
-  of blocks at most, and 457 MiB before, where its desktop alone held no more
-  (**measured** on an Iris Xe, a macOS 14.8.10 guest). The word is a promise
-  that lets the host give the buffers' blocks memory that a texture of the GPU's
-  own layout cannot lie in. The textures over a buffer's bytes can: they are
-  linear, or images of their own the host copies the bytes into. A driver may
-  keep the memory of the other blocks compressed, and then read a buffer's bytes
-  there raw through the texture over them. The host keeps the word with the
-  block, a suspended VM's too, and refuses a `HEAP_CREATE` any byte of which
-  lies in a block of the sender's for buffers alone, on every platform, so that
-  a bundle that broke its promise shows on any host. The word has no feature
-  bit: a host that does not know it reads it nowhere and gives a block that
-  holds anything, and 0, what a guest that does not know it sends, asks for one,
-  as does any value the host does not know. The user client's `PrivateTake`
-  carries it as a second input, which a kext that takes it says with its feature
-  bit 1 << 33 `PrivateHolds`. A texture over a buffer placed in a heap keeps the
-  heap's memory.
+  buffer never share one. Few GPUs need that, so a host that has no use for two
+  kinds of memory says in each take's answer that it mixes (`PRIVATE_BLOCK`'s
+  `mixes`, `RGFX_PRIVATE_MIXES`): the bundle then lays both kinds in the blocks
+  for anything, that one among them, whatever it was taken for, and the host
+  keeps each block as one for anything. The word is each answer's, no feature
+  bit: a VM resumed on a host of the other sort learns it at its next take. The
+  blocks it holds stay as they were given, so where it had mixed before, a
+  texture over a buffer in one of them may still lie in memory a driver
+  compresses, which the runtime counts (`rt-textures-over-compressible-block`),
+  while its next blocks for buffers hold buffers alone. Kept apart, a process
+  that makes no heap takes the blocks it would without the two kinds. One that
+  makes both takes more, as its buffers no longer fill what its heaps leave of
+  their blocks: a guest running a test program of heaps of 9 and 40 MiB among
+  buffers of 0.25 to 20 MiB held 549 MiB of blocks at most, and 457 MiB before,
+  where its desktop alone held no more (**measured** on an Iris Xe, a macOS
+  14.8.10 guest). On a host that mixes, the same program held what it did before
+  the two kinds (**measured** on a Radeon RX 7900 XTX: 561 MiB of blocks at
+  most, and 674 MiB kept apart). In ordinary use, on a card that needs them
+  apart, it is 32 to 64 MiB of blocks (**measured** on a GeForce RTX 2080 of 8
+  GiB, a macOS 14.8.10 guest, the memory read at the same moments of both runs):
+
+  | in use | blocks before, now | the process's memory by the driver's account before, now |
+  |---|---|---|
+  | the desktop | 160, 208 MiB | 609, 657 MiB |
+  | and Safari with three pages | 768, 832 MiB | 822, 928 MiB |
+  | and a full-HD film in a fourth, after 20 s | 784, 848 MiB | 1073, 1173 MiB |
+  | after 45 s | 784, 816 MiB | 1073, 1153 MiB |
+  | after 70 s | 784, 816 MiB | 1076, 1156 MiB |
+
+  It was one boot of each. At the desktop two boots of one version differed by
+  as much as 48 MiB, and the build of before was older in more than this,
+  metal2vulkan's version too, so not all of the difference need be the two
+  kinds'.
+
+  The word is a promise that lets the host give the buffers' blocks memory that
+  a texture of the GPU's own layout cannot lie in. The textures over a buffer's
+  bytes can: they are linear, or images of their own the host copies the bytes
+  into. A driver may keep the memory of the other blocks compressed, and then
+  read a buffer's bytes there raw through the texture over them. The host keeps
+  the word with the block, a suspended VM's too, and refuses a `HEAP_CREATE` any
+  byte of which lies in a block of the sender's for buffers alone, but where it
+  mixes. The word has no feature bit: a host that does not know it reads it
+  nowhere and gives a block that holds anything, and 0, what a guest that does
+  not know it sends, asks for one, as does any value the host does not know. The
+  user client's `PrivateTake` carries it as a second input and the answer's word
+  as a third output, which a kext that takes them says with its feature bits 1
+  << 33 `PrivateHolds` and 1 << 35 `PrivateMixes`; a bundle beside a kext
+  without the latter keeps the kinds apart, as does one beside a host that says
+  nothing. A texture over a buffer placed in a heap keeps the heap's memory.
 - **Picks.** The bundle picks an object's address in its blocks of the object's
   kind as it picks one in its range: next fit through the blocks in address
   order, each pick holding its span on the 32 KiB granule (its pages and a

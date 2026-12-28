@@ -620,7 +620,9 @@ VM](wireless.md)):
   but couldn't send it any ([AirDrop](wireless.md#airdrop)). `reims-ctl show` says whether a VM has
   it. The guest has to be discoverable by Everyone, unless it has an Apple Account.
 - Sharing a card with the computer's own Wi-Fi connection is limited to the Intel AX200
-  (`iwlmvm`) on channel 6 or 149 at 20 MHz. AirDrop stays off beside other connections and hotspots.
+  (`iwlmvm`) on channel 6 at 20 MHz or channel 149 at 20 or 80 MHz. At 80 MHz the primary
+  must be 149 and the driver must allow starting transmissions on all four channels.
+  AirDrop stays off beside other connections and hotspots.
   Run `reims-ctl bluetooth-sharing install` to renew the services after updating.
   See [AirDrop](wireless.md#airdrop) for the limits and the setup with Ethernet.
 - With a MediaTek Wi-Fi card, AirDrop and AirPlay in a VM are off for now, whether your computer
@@ -746,6 +748,17 @@ part of the model's lighting into a texture format that Metal lets programs writ
 that reports an Apple GPU family. Our virtual GPU doesn't report one, because it reports a family
 only once it can do everything that family promises. Intel Mac guests aren't affected: Preview
 shows 3D models there.
+
+## A Cycles render on the GPU never starts in Blender 3.6
+
+With an AMD or Intel GPU, a render with Cycles on the graphics card in Blender 3.6 waits for ever
+instead of starting. This happens with the nightly builds from December 25 to December 28, and with
+the weekly release of December 28 (2026-12-28.5b25cbd). The weekly release of December 22 doesn't
+have the problem. With an NVIDIA GPU you won't see it, because Blender 3.6 renders on the processor
+there.
+
+Until it's fixed, render on the processor: in Blender's Render Properties, set "Device" to "CPU".
+We're testing a fix.
 
 ## Some OpenGL games could run very slowly
 
@@ -1194,6 +1207,8 @@ can't save a VM it says why, and the VM runs on as it was. These are the usual c
 - **An app keeps GPU commands that each choose their own shaders.** Metal calls them an indirect
   command buffer, and a game or a 3D app can use one. reims-ctl then says that an app uses graphics
   memory that a suspend can't save: quit that app and suspend again.
+- **The VM runs on VMware SVGA**, set with `--graphics vmware-svga`. Only a VM with reims-vgpu's own
+  graphics can be suspended.
 - **The VM has one of your disks:** a whole disk of the host's, or a USB disk. Take it back first.
 - **The VM has your Wi-Fi or Bluetooth.** Their connections can't be saved. Shut the VM down instead,
   or turn wireless off with `reims-ctl set mac --wireless false`, start it again and suspend it then.
@@ -1298,6 +1313,8 @@ download:
   Apple menu.
 - a VM whose macOS keeps snapshots of its own disk, as Time Machine does. Delete them in Terminal
   with `tmutil deletelocalsnapshots /`.
+- a VM made of one you had in UTM (`create --disk Mac.utm`). Update that one in UTM, and
+  [make a new VM of it](using-reims-ctl.md#from-a-vm-you-have-in-utm).
 
 It takes the releases that Apple offers as an IPSW, which are fewer than Software Update's: of macOS
 26, the last is 26.6.2, so 26.7.5 is out of its reach.

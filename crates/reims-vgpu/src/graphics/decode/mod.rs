@@ -2969,7 +2969,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.shared.surface_views.lock().set_view_imports(imports);
     }
 
-    /// Sets the platform's optional zero-remap scattered multi-run view import hook.
+    /// Optional zero-remap scattered multi-run import path for read-only and unchanging pages
+    /// blocks ([`crate::platform::ViewRunImports`]).
     pub(crate) fn set_view_run_imports(&self, imports: crate::platform::ViewRunImports<P>) {
         self.shared
             .surface_views
@@ -4893,6 +4894,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 *holder = None;
             }
         }
+        self.shared.stands.closed(context);
         let mut dropped = 0;
         let mut objects = Vec::new();
         let queues = self.shared.surface_order.lock().queues_of(context);

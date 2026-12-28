@@ -265,8 +265,16 @@ struct CopyBufferHold<P: Platform> {
     obj_id: u64,
     /// Taken as it goes.
     buffer: Option<P::Buffer>,
+    /// A writable scattered CPU copy needs real guest pages until its deallocator runs.
+    mapping: Option<Arc<super::surface_pages::SurfaceView<P>>>,
     worker: Arc<Worker>,
 }
+
+/// Live CPU bytes and the extra mapping they need when the block has no single address.
+type CopyBytes<P> = (
+    GuestBytes,
+    Option<Arc<super::surface_pages::SurfaceView<P>>>,
+);
 
 impl<P: Platform> Drop for CopyBufferHold<P> {
     fn drop(&mut self) {
@@ -557,12 +565,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         let zero_from = read_at::<RgfxManagedBufferZero>(message, RGFX_MANAGED_BUFFER_ZERO_OFFSET)
             .map(|zero| zero.zero_from)
             .filter(|&from| from < m.length);
-        let (Some(ObjHandle::Buffer(cpu)), Some(bytes)) = (
-            self.named(m.cpu_buffer_obj_id),
-            self.bytes_of(m.cpu_buffer_obj_id),
-        ) else {
+        let Some(ObjHandle::Buffer(cpu)) = self.named(m.cpu_buffer_obj_id) else {
             return Err(DecodeError::BadReference.into());
         };
+        let (bytes, mapped_view) =
+            self.copy_bytes("MANAGED_BUFFER_CREATE", m.cpu_buffer_obj_id, cpu.length())?;
         if m.length > bytes.length {
             return Err(DecodeError::BadReference.into());
         }
@@ -592,6 +599,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let keep = CopyBufferHold {
             obj_id: m.cpu_buffer_obj_id,
             buffer: Some(cpu),
+            mapping: mapped_view,
             worker: Arc::clone(&self.shared.surface_worker),
         };
         let made = kind.making(|| {
@@ -654,16 +662,24 @@ impl<P: Platform> GraphicsDecoder<P> {
         // region, which `region` keeps mapped; the deallocator holds both until the platform runs
         // it.
         let range = unsafe { HostRange::new(first, length) };
-        device.new_buffer_or_cause(BufferDesc {
-            length,
-            options: vec![OptionSet::ResourceOptions(options)],
-            pinned_gpu_address: pin,
-            pin_block: self.pin_block(pin, length),
-            contents: Some(range),
-            no_copy: true,
-            deallocator: Some(Box::new(move |_, _| drop((keep, region)))),
-            zero_from,
-        })
+        let staged = keep.mapping.is_some();
+        let make = || {
+            device.new_buffer_or_cause(BufferDesc {
+                length,
+                options: vec![OptionSet::ResourceOptions(options)],
+                pinned_gpu_address: pin,
+                pin_block: self.pin_block(pin, length),
+                contents: Some(range),
+                no_copy: true,
+                deallocator: Some(Box::new(move |_, _| drop((keep, region)))),
+                zero_from,
+            })
+        };
+        if staged {
+            reims_vgpu_vulkan::rt_platform::buffer::with_staged_alias(first, length, make)
+        } else {
+            make()
+        }
     }
 
     /// Stores the `Managed` buffer `obj_id`, whose CPU copy is `bytes`, lying over the region's
@@ -780,6 +796,51 @@ impl<P: Platform> GraphicsDecoder<P> {
         bytes
     }
 
+    /// The CPU copy needs the live bytes of a writable block. A scattered import's
+    /// device copy only reflects its last commit, so map the actual pages on demand.
+    fn copy_bytes(
+        &self,
+        name: &str,
+        cpu_buffer: u64,
+        length: u64,
+    ) -> Result<CopyBytes<P>, DecodeError> {
+        if let Some(bytes) = self.bytes_of(cpu_buffer) {
+            return Ok((bytes, None));
+        }
+        let span = self.span_of(cpu_buffer);
+        if !self.copy_admitted(name, span) {
+            return Err(DecodeError::Refused);
+        }
+        let (block, _) = span.ok_or(DecodeError::BadReference)?;
+        let at = self
+            .entry(cpu_buffer)
+            .and_then(|e| e.in_view_at)
+            .ok_or(DecodeError::BadReference)?;
+        let views = &self.shared.surface_views;
+        let (runs, size) = views
+            .lock()
+            .private_scattered_runs(block)
+            .ok_or(DecodeError::BadReference)?;
+        if at.checked_add(length).is_none_or(|end| end > size) {
+            return Err(DecodeError::BadReference);
+        }
+        super::surface_pages::SurfaceViews::make_room_for(views, &*self.platform, runs.len(), size);
+        let mapped =
+            super::surface_pages::SurfaceViews::map_runs(views, &runs, size).map_err(|why| {
+                views.lock().refused(why);
+                DecodeError::Refused
+            })?;
+        let first = mapped.first().ok_or(DecodeError::Refused)?;
+        Ok((
+            GuestBytes {
+                ram: Some(first),
+                at,
+                length,
+            },
+            Some(mapped),
+        ))
+    }
+
     /// Whether a `Managed` object `name` makes may take the CPU copy that lies over `span` (its
     /// buffer's block): not where that is a block of pages its process maps read-only, whose
     /// copies (a synchronize, a texture's writes over its CPU copy) would write them
@@ -855,12 +916,11 @@ impl<P: Platform> GraphicsDecoder<P> {
             return Err(DecodeError::Refused.into());
         }
         let layout = LinearLayout::of(&m).ok_or(DecodeError::Malformed)?;
-        let (Some(ObjHandle::Buffer(cpu)), Some(mut bytes)) = (
-            self.named(m.cpu_buffer_obj_id),
-            self.bytes_of(m.cpu_buffer_obj_id),
-        ) else {
+        let Some(ObjHandle::Buffer(cpu)) = self.named(m.cpu_buffer_obj_id) else {
             return Err(DecodeError::BadReference.into());
         };
+        let (bytes, mapped_view) =
+            self.copy_bytes("MANAGED_TEXTURE_CREATE", m.cpu_buffer_obj_id, cpu.length())?;
         if layout.size() > bytes.length {
             return Err(DecodeError::BadReference.into());
         }
@@ -870,36 +930,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         if !self.copy_admitted("MANAGED_TEXTURE_CREATE", span) {
             return Err(DecodeError::Refused.into());
         }
-        // If the CPU copy buffer lies over a zero-remap scattered pages view, materialize a
-        // contiguous host mapping on demand so `replace_region` / `Refill` read live guest RAM.
-        let scattered = span.and_then(|(block, _)| {
-            self.shared
-                .surface_views
-                .lock()
-                .private_scattered_runs(block)
-        });
-        let mapped_view = match scattered {
-            Some((runs, length)) => {
-                super::surface_pages::SurfaceViews::make_room_for(
-                    &self.shared.surface_views,
-                    &*self.platform,
-                    runs.len(),
-                    length,
-                );
-                let mapped = super::surface_pages::SurfaceViews::map_runs(
-                    &self.shared.surface_views,
-                    &runs,
-                    length,
-                )
-                .map_err(|why| {
-                    self.shared.surface_views.lock().refused(why);
-                    DecodeError::Refused
-                })?;
-                bytes.ram = Some(mapped.base());
-                Some(mapped)
-            }
-            None => None,
-        };
         let cpu = cpu.clone_ref();
         let desc = texture_desc(&m.desc, m.resource_id);
         // Over the CPU copy; `None` where the host picks two copies. `Some(None)` where the

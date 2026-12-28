@@ -89,6 +89,7 @@ mod pace;
 mod present;
 pub mod screens;
 pub mod scroll;
+mod shake;
 mod surface;
 #[cfg_attr(
     target_os = "macos",
@@ -118,7 +119,7 @@ pub use config::{
 };
 pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, ImagePlace, PixelRect, Window};
 pub use keys::{guest_resumed, guest_started};
-pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
+pub use present::{Drawn, Look, PresentTimes, Presenter, Screened, VulkanTarget, WindowSystem};
 pub use screens::HostScreen;
 
 #[cfg(test)]

@@ -651,7 +651,7 @@ impl Input {
         }
         if !down {
             if let Some(event) = self.guest.keys.key_up(usage) {
-                self.guest.out.push(ToHost::Key(event));
+                self.guest.send_keys([event]);
             }
             return Reaction::default();
         }
@@ -667,7 +667,7 @@ impl Input {
                 CAPS_LOCK.pressed();
             }
             self.end_glide();
-            self.guest.out.push(ToHost::Key(event));
+            self.guest.send_keys([event]);
         }
         if self.grab.release_chord(
             self.guest.keys.held_modifiers(),
@@ -694,7 +694,7 @@ impl Input {
         }
         if CAPS_LOCK.follows(on) {
             let pressed = KeyEvent::caps_lock_pressed();
-            self.guest.out.extend(pressed.map(ToHost::Key));
+            self.guest.send_keys(pressed);
         }
     }
 

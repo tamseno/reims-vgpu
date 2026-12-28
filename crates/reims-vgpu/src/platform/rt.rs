@@ -102,21 +102,22 @@ impl ApiPlatform for RtPlatform {
         Some(Arc::new(import_view))
     }
 
-    /// rt's zero-remap scattered multi-run import of a pages block's view ([`import_view_runs`]).
+    /// rt's zero-remap import of a pages block's host RAM runs directly into a known Shared copy
+    /// block ([`import_view_runs`]).
     fn view_run_imports(&self) -> Option<ViewRunImports<RtPlatform>> {
         Some(Arc::new(import_view_runs))
     }
 
-    /// Whether importing host pages by pointer writes to those pages during `vkAllocateMemory`.
-    ///
-    /// On Windows, the kernel's `MmProbeAndLockPages` / WDDM lock path may read and write back
-    /// the first byte of each page on some drivers (**measured** on Intel UHD; see
-    /// `graphics::decode::surface_cache::shapes`, "The hold"). Rather than unconditionally
-    /// assuming every Windows driver clobbers imported pages (which disables
-    /// `RGFX_FEATURE_IMPORT_ADDRESSES_LATER` and stalls `SURFACE_PAGES` on every view import),
-    /// probe the live Vulkan device once at startup using `VirtualAlloc(MEM_WRITE_WATCH)`, a
-    /// sentinel pattern check, and a concurrent byte-0 writer check across real
-    /// `import_host_memory` calls. Returns `false` only if all three checks prove clean.
+    /// On Windows, where the first byte of each page a driver imports by its pointer is read and
+    /// written back, at every import of it (**measured** on an Intel GPU, with Vulkan alone;
+    /// `graphics::decode::surface_cache::shapes`, "The hold"). That it is Windows' kernel, as it
+    /// probes the pages for writing, and so the same for every driver, is supposed: no other
+    /// driver was measured, and every Windows host is taken to do it. So a second import of pages
+    /// undoes the GPU's writes through the first too. Not on
+    /// Linux: with the GPU filling pages through one import while a second of them was made, none
+    /// of 18,419 rounds lost a byte on RADV (Radeon 780M) nor of 7,127 on NVIDIA's driver
+    /// (RTX 2080), nor did a CPU's write during the import on either (**measured**). Not run on
+    /// ANV, nor on macOS.
     fn imports_write_pages(&self) -> bool {
         #[cfg(windows)]
         {
@@ -306,8 +307,8 @@ fn import_view(
     Some((at, forget, switch))
 }
 
-/// rt's zero-remap import of scattered guest RAM runs `runs` (`length` bytes total) directly into
-/// a Shared suballocator copy block known to `device` (`rt_platform::import_known_runs`).
+/// rt's zero-remap import of guest RAM runs `runs` (`length` bytes total) directly into a known
+/// Shared copy block (`rt_platform::import_known_runs`).
 fn import_view_runs(
     device: &<RtPlatform as Platform>::Device,
     runs: &[(HostPtr, u64)],
@@ -325,10 +326,10 @@ fn import_view_runs(
     Some((at, copy_ptr, forget, switch))
 }
 
-/// Builds the `forget` closure and `KnownSwitch` for an imported known view block `block` at `at`.
+/// Builds the `forget` closure and [`KnownSwitch`] for a known view import `block` at `at`.
 fn known_view_controls(
     device: &<RtPlatform as Platform>::Device,
-    block: reims_vgpu_vulkan::rt_platform::RtBlock,
+    block: rt_platform::RtBlock,
     at: u64,
 ) -> (Box<dyn FnOnce() + Send>, KnownSwitch) {
     let (known, id) = (device.known_blocks().clone(), block.id);
@@ -473,8 +474,12 @@ fn run_windows_import_probe(
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32)
-        -> *mut c_void;
+        fn VirtualAlloc(
+            addr: *mut c_void,
+            size: usize,
+            alloc_type: u32,
+            protect: u32,
+        ) -> *mut c_void;
         fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
         fn ResetWriteWatch(base: *mut c_void, region_size: usize) -> u32;
         fn GetWriteWatch(
@@ -629,9 +634,8 @@ fn run_windows_import_probe(
     let writer_stop = Arc::clone(&stop);
     let writer_lost = Arc::clone(&lost_writes);
     let writer_total = Arc::clone(&total_writes);
-    let writer = crate::singleton::spawn_off_wake_path(
-        "reims-vgpu.import-probe".to_owned(),
-        move || {
+    let writer =
+        crate::singleton::spawn_off_wake_path("reims-vgpu.import-probe".to_owned(), move || {
             let mut expected = [0u64; PAGES];
             for (page, slot) in expected.iter_mut().enumerate() {
                 let init = (page as u64).wrapping_add(1);
@@ -666,8 +670,7 @@ fn run_windows_import_probe(
                 }
             }
             writer_total.store(writes, Ordering::Relaxed);
-        },
-    );
+        });
     let mut import_failed = false;
     if let Ok(handle) = writer {
         for _ in 0..CONCURRENT_ROUNDS {

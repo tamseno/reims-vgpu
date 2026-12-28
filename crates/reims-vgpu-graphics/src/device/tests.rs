@@ -168,6 +168,8 @@ struct TestHost {
     refreshes: Arc<AtomicU32>,
     seen: Arc<Mutex<Vec<Seen>>>,
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
+    /// The types of the commands whose answers the device told as late.
+    late: Arc<Mutex<Vec<u32>>>,
     by_display: ByDisplay,
     scanout_log: Arc<Mutex<ScanoutLog>>,
 }
@@ -196,6 +198,9 @@ impl Host for TestHost {
     }
     fn ring_degraded(&self, kind: RingDegradation) {
         self.degraded.lock().push(kind);
+    }
+    fn answer_late(&self, kind: u32, _took_ns: u64) {
+        self.late.lock().push(kind);
     }
     fn present_surface(
         &self,
@@ -254,6 +259,8 @@ struct Rig {
     seen: Arc<Mutex<Vec<Seen>>>,
     /// What the device told the host of the control completion ring.
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
+    /// The types of the commands whose answers the device told as late.
+    late: Arc<Mutex<Vec<u32>>>,
     /// What the host was handed, by display.
     by_display: ByDisplay,
     /// Display 0's screen shows the scanout (`Screen::shows_scanout`): true at first.
@@ -316,6 +323,7 @@ impl Rig {
         let refreshes = Arc::new(AtomicU32::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let degraded = Arc::new(Mutex::new(Vec::new()));
+        let late = Arc::new(Mutex::new(Vec::new()));
         let by_display = Arc::new(Mutex::new(Vec::new()));
         let scanout_log = Arc::new(Mutex::new(ScanoutLog::default()));
         let host = TestHost {
@@ -324,6 +332,7 @@ impl Rig {
             refreshes: Arc::clone(&refreshes),
             seen: Arc::clone(&seen),
             degraded: Arc::clone(&degraded),
+            late: Arc::clone(&late),
             by_display: Arc::clone(&by_display),
             scanout_log: Arc::clone(&scanout_log),
         };
@@ -333,6 +342,7 @@ impl Rig {
         rig.refreshes = refreshes;
         rig.seen = seen;
         rig.degraded = degraded;
+        rig.late = late;
         rig.by_display = by_display;
         rig.scanout_log = scanout_log;
         rig
@@ -440,6 +450,7 @@ impl Rig {
             refreshes: Arc::new(AtomicU32::new(0)),
             seen: Arc::new(Mutex::new(Vec::new())),
             degraded: Arc::new(Mutex::new(Vec::new())),
+            late: Arc::new(Mutex::new(Vec::new())),
             by_display: Arc::new(Mutex::new(Vec::new())),
             shows,
             settled,
@@ -2303,6 +2314,73 @@ fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks(
     assert_eq!((v.header.r#type, v.count), (RGFX_EVT_VBLANK, 4));
     assert_eq!(rig.degraded.lock().len(), told.len());
     assert_eq!(full_since(&rig), 0, "the spell is over");
+}
+
+/// A command answered as it is taken is timed from its take to its answer's post: none is late, and
+/// with nothing in time, each one's type is told to the host, once, and no event's
+#[test]
+fn a_late_answer_is_told_to_the_host() {
+    let mut rig = Rig::new();
+    rig.start();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert_eq!(*rig.late.lock(), []);
+    let times = &rig.device.shared.control_times;
+    times.late_ns.store(0, Ordering::Relaxed);
+    let s = rig.send(vblank(0));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert!(eventually(|| !rig.late.lock().is_empty()), "none told");
+    assert_eq!(*rig.late.lock(), [RGFX_CMD_SET_VBLANK]);
+}
+
+/// The log's line of a full spell says how the control completion ring stands: the guest's `armed`,
+/// both counts, and how long ago the guest last took from it and its interrupt was last raised
+#[test]
+fn a_full_control_ring_says_how_it_stands() {
+    let mut rig = Rig::new();
+    rig.start();
+    let stands = |rig: &Rig| {
+        let shared = &rig.device.shared;
+        let completion = shared.completion.lock();
+        (shared.control_seen).stands(&shared.region, completion.produced())
+    };
+    assert_eq!(
+        stands(&rig).to_string(),
+        "armed 0, producer 0, consumer 0, no take yet, no interrupt yet"
+    );
+
+    // An answer that raises, taken; then nothing is taken nor armed, and the ring fills.
+    rig.arm();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    for _ in 0..1400u64 {
+        rig.send(vblank(1));
+    }
+    assert!(
+        eventually(|| !rig.degraded.lock().is_empty()),
+        "the ring never filled"
+    );
+    let full = stands(&rig);
+    assert_eq!((full.armed, full.consumer), (0, rig.consumed));
+    // Less room left than an answer's 24 bytes.
+    let used = full.producer - full.consumer;
+    assert!(used + 24 > RGFX_CONTROL_RING_DATA_SIZE as u64, "{used}");
+    // The next post saw the take, after the first one raised.
+    let (taken, raised) = (full.taken_ago.unwrap(), full.raised_ago.unwrap());
+    assert!(raised >= taken, "raised {raised}, taken {taken}");
+
+    let said = ControlRingStands {
+        armed: 0,
+        producer: 65_536,
+        consumer: 32_792,
+        taken_ago: Some(5_012_300_000),
+        raised_ago: Some(5_012_900_000),
+    };
+    assert_eq!(
+        said.to_string(),
+        "armed 0, producer 65536, consumer 32792, last take 5012.3 ms ago, last interrupt \
+         5012.9 ms ago"
+    );
 }
 
 /// A post waiting for room on ring 0's full completion ring, driven as the guest's kext drives
@@ -7738,7 +7816,9 @@ impl Host for PrivateHost {
     fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
         (self.seen.lock()).push((RGFX_CMD_PRIVATE_TAKE, take.context, take.length));
         let length = take.length.next_multiple_of(RGFX_PRIVATE_BLOCK_ALIGN);
-        answer.answer(RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + length, length);
+        // It mixes for a take that says it is for buffers alone, so a test sees both answers.
+        let mixes = take.holds == RGFX_PRIVATE_HOLDS_BUFFERS;
+        answer.answer(RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + length, length, mixes);
     }
     fn private_give(&self, give: &RgfxPrivateGive, answer: CompleteAnswer) {
         (self.seen.lock()).push((RGFX_CMD_PRIVATE_GIVE, give.context, give.gpu_address));
@@ -7808,6 +7888,19 @@ fn a_private_take_and_give_go_to_the_host_where_the_driver_took_private_blocks()
         private_block(&mut rig, private_take(5, 0x2_8000)),
         (RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000)
     );
+    // Whether the host mixes heaps and buffers is said in the answer.
+    for (holds, mixes) in [
+        (RGFX_PRIVATE_HOLDS_ANYTHING, 0),
+        (RGFX_PRIVATE_HOLDS_BUFFERS, RGFX_PRIVATE_MIXES),
+    ] {
+        let mut take = RgfxPrivateTake::read_from_bytes(&private_take(5, 0x1_0000)).unwrap();
+        take.holds = holds;
+        rig.send(take.as_bytes().to_vec());
+        let event = rig.event().expect("a PRIVATE_BLOCK");
+        let block = RgfxPrivateBlock::read_from_bytes(&event).unwrap();
+        assert_eq!((block.status, block.mixes), (RGFX_STATUS_OK, mixes));
+        (host.seen.lock()).pop();
+    }
     let seqno = rig.send(private_give(5, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000));
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     let mut short = private_take(6, 0x1_0000);
@@ -7840,7 +7933,7 @@ fn a_refused_private_take_reads_no_block() {
             RGFX_FEATURE_PRIVATE_BLOCKS
         }
         fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
-            answer.answer(RGFX_STATUS_REFUSED, 1 << 44, take.length);
+            answer.answer(RGFX_STATUS_REFUSED, 1 << 44, take.length, true);
         }
     }
     struct NoBlocks;

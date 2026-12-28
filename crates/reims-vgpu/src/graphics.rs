@@ -221,6 +221,7 @@ mod fault_walk;
 mod gather;
 pub(crate) mod gpu_check;
 mod guest_drivers;
+mod late_frames;
 mod makes;
 #[cfg(windows)]
 mod media_foundation;
@@ -1316,9 +1317,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let vt = config.vt.clone().unwrap_or(vt);
             // Each display's presented surface, display `i`'s at index `i`.
             let presented: Vec<Arc<Presented<P>>> = (0..count)
-                .map(|_| {
+                .map(|display| {
                     let clock = Arc::clone(&platform);
-                    Arc::new(Presented::new(Box::new(move || clock.clock().now_mono())))
+                    let now = Box::new(move || clock.clock().now_mono());
+                    Arc::new(Presented::new(now, display))
                 })
                 .collect();
             // No surface's image moves under a texture over it that a display holds
@@ -2978,8 +2980,9 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// counted since the process began, where any was and where it changed since it was last
     /// written, and the log's count of its repeated lines; then, as neither of those writes them,
     /// the library's build line (`reims-vgpu: build <commit> on metal2vulkan <pin>`,
-    /// `reims_vgpu_vulkan::stamp::line`) and, where the ask before this one was from 2 to 60 s
-    /// earlier, the pacing line of the span between them (`reims_vgpu_vulkan::pacing`). What the
+    /// `reims_vgpu_vulkan::stamp::line`), the lines of each window's late frames, where one showed
+    /// frames ([`late_frames`]), and, where the ask before this one was from 2 to 60 s earlier, the
+    /// pacing line of the span between them (`reims_vgpu_vulkan::pacing`). What the
     /// C API's `rvg_write_counts` does, for a host asked for them while its guest runs: QEMU's
     /// device's `x-write-counts` property, which `reims-ctl report` sets twice, 10 s apart, before
     /// it zips QEMU's log. It waits for no thread of the library's.
@@ -2988,6 +2991,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             reims_vgpu_vulkan::answer::write_counts();
             let build = reims_vgpu_vulkan::stamp::line();
             reims_vgpu_vulkan::core::logging::write_stderr(&build);
+            // Ahead of the pacing line, which `reims-ctl report` waits for before it takes the log.
+            late_frames::write();
             reims_vgpu_vulkan::pacing::write_at_ask();
         });
     }
@@ -3501,6 +3506,8 @@ pub(crate) struct Presented<P: Platform> {
     refused: AtomicBool,
     /// The presents' answers, owed until the device's display shows them.
     answers: PresentAnswers<PresentAnswer>,
+    /// The late frames of its window ([`late_frames`]).
+    late: Arc<late_frames::LateFrames>,
     /// The last (surface, drawable) pixel formats logged.
     formats: Mutex<Option<(u64, u64)>>,
     /// The display's colour (`color`), and how many times a present or the reset changed it,
@@ -3519,16 +3526,17 @@ pub(crate) struct Presented<P: Platform> {
 #[cfg(test)]
 impl<P: Platform> Default for Presented<P> {
     fn default() -> Self {
-        Presented::new(Box::new(
-            reims_vgpu_vulkan::core::platform::os::clock::MonoTime::default,
-        ))
+        Presented::new(
+            Box::new(reims_vgpu_vulkan::core::platform::os::clock::MonoTime::default),
+            0,
+        )
     }
 }
 
 impl<P: Platform> Presented<P> {
-    /// Nothing shown yet: the scanout, with every colour stage off; the presents' timing lines
-    /// read `now`, the platform's monotonic clock.
-    fn new(now: compile::Now) -> Self {
+    /// Nothing shown yet on display `display`: the scanout, with every colour stage off; the
+    /// presents' timing lines read `now`, the platform's monotonic clock.
+    fn new(now: compile::Now, display: usize) -> Self {
         Presented {
             texture: Mutex::new(None),
             retired: Mutex::default(),
@@ -3540,6 +3548,7 @@ impl<P: Platform> Presented<P> {
             refused: AtomicBool::new(false),
             formats: Mutex::new(None),
             answers: PresentAnswers::new(now),
+            late: late_frames::LateFrames::new(display),
             color: Mutex::new((0, Arc::default())),
             copies: OnceLock::new(),
             copy_view: Mutex::new(Weak::new()),
@@ -3923,6 +3932,7 @@ impl<P: Platform> Presented<P> {
             Shows::Surface(_, Some(shown)) if summary::on() => Some(Arc::clone(&shown.hold)),
             _ => None,
         };
+        let anew = matches!(shows, Shows::Surface(..));
         let hold = match shows {
             Shows::Kept => None,
             Shows::Surface(id, texture) => self.swap(id, texture),
@@ -3958,7 +3968,7 @@ impl<P: Platform> Presented<P> {
         }
         match window {
             Some(window) => {
-                let shown = self.answers.shown(answer, taken);
+                let shown = self.answers.shown_as(answer, taken, anew);
                 if let Some(stamped) = stamped {
                     stamped.stamps.shown(taken.at(), shown);
                 }
@@ -4937,9 +4947,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     /// ([`PrivateBlocks::take`]): the host's pick answered at once, the source's block on the
     /// context's take worker, after its earlier takes; invalid for a length of 0 or past the
     /// wire's longest, refused where no block or address is left for it. Its word of what the block
-    /// holds goes with it, an unknown one as none.
+    /// holds goes with it, an unknown one as none, and the answer says whether the blocks hold
+    /// anything all the same ([`PrivateBlocks::mixes`]).
     fn take_private_block(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
         let (context, asked) = (take.context, take.length);
+        let mixes = self.private_blocks.mixes();
         let answer: PrivateTakeAnswer = Box::new(move |taken| match taken {
             Ok((gpu_address, length)) => {
                 if first_time!() {
@@ -4948,15 +4960,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                          {gpu_address:#x}"
                     );
                 }
-                answer.answer(RGFX_STATUS_OK, gpu_address, length);
+                answer.answer(RGFX_STATUS_OK, gpu_address, length, mixes);
             }
-            Err(PrivateTakeError::Invalid) => answer.answer(RGFX_STATUS_INVALID_ARGUMENT, 0, 0),
+            Err(PrivateTakeError::Invalid) => {
+                answer.answer(RGFX_STATUS_INVALID_ARGUMENT, 0, 0, false);
+            }
             Err(PrivateTakeError::Refused) => {
                 log::warn!(
                     "context {context} asked for a Private block of {asked:#x} bytes, for which \
                      no block or address is left: refused"
                 );
-                answer.answer(RGFX_STATUS_REFUSED, 0, 0);
+                answer.answer(RGFX_STATUS_REFUSED, 0, 0, false);
             }
         });
         let holds = match take.holds {
@@ -5495,8 +5509,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         }
         // A pipeline create waits for its reply from its take, here (`create_waits`).
         if create_waits::is_pipeline_create(r#type) {
-            let (_, seqno, obj_id) = message_identity(message);
-            self.create_waits.taken(obj_id, seqno);
+            let (ty, seqno, obj_id) = message_identity(message);
+            let me = Arc::downgrade(self);
+            self.create_waits.taken(obj_id, seqno, move || {
+                let place = (me.upgrade()).map_or_else(String::new, |me| me.pool.place(obj_id));
+                format!(
+                    "context {}'s create of {} pipeline {obj_id:#x} waits for its reply: {place}",
+                    decode::context_of(obj_id),
+                    pipeline_create_kind(ty)
+                )
+            });
         }
         if r#type == RGFX_CMD_BUFFER_OVER_PAGES && self.start_over_pages(poster, message) {
             return;
@@ -7136,13 +7158,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 return;
             }
         };
-        let of = CompileOf::new(CompileKind::Library, job.obj_id);
+        let obj_id = job.obj_id;
+        let of = CompileOf::new(CompileKind::Library, obj_id);
         let me = Arc::clone(self);
         let poster = poster.clone();
-        if let Err(make) = self
-            .pool
-            .submit(of, Box::new(move || me.make(job, &poster)))
-        {
+        // Its process waits for the answer, said in the log where it stands.
+        let owed = open_wait::owed("library-create", move || {
+            let context = decode::context_of(obj_id);
+            format!("context {context}'s create of library {obj_id:#x} waits for its make")
+        });
+        if let Err(make) = self.pool.submit(
+            of,
+            Box::new(move || {
+                me.make(job, &poster);
+                drop(owed);
+            }),
+        ) {
             make();
         }
     }
@@ -7475,6 +7506,10 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
 
     fn answer_slow(&self, kind: u32, took_ns: u64) {
         slow_answers::slow(kind, took_ns);
+    }
+
+    fn answer_late(&self, kind: u32, took_ns: u64) {
+        slow_answers::late(kind, took_ns);
     }
 
     /// Counted on the rt platform's timed take parts' line, which a walk reads for how many of a
