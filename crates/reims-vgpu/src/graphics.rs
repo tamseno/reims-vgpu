@@ -1302,6 +1302,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     awaited_video = Some(Arc::clone(&video));
                 } else {
                     choose_video_caches(&decoder, &*video, &reset_gate);
+                    decoder.start_export_retirement();
                 }
                 decoder.set_video(video);
             }

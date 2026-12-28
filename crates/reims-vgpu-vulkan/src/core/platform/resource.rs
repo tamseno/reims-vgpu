@@ -298,6 +298,11 @@ pub struct SurfacePlaneLayout {
 /// No Metal counterpart: an exported surface's memory, which its planes' textures lie in
 /// ([`ExportedSurface`]), and what another API does with it.
 pub trait SurfaceMemory: Send + Sync {
+    /// The exact allocation size where holding just this handle keeps one in-place opaque
+    /// export. No driver query, handle duplication or wait. None opts out of delayed retirement.
+    fn in_place_export_size(&self) -> Option<u64> {
+        None
+    }
     /// The memory as a new descriptor of the surface's handle, with what an import names: the
     /// whole allocation from its first byte ([`ExportedMemory::offset`] 0), and whether it is a
     /// dedicated allocation. `Err` says why not.

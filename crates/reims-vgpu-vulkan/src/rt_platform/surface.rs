@@ -236,6 +236,10 @@ fn surface_memory(
 }
 
 impl SurfaceMemory for RtObj<RtSurfaceMemory> {
+    fn in_place_export_size(&self) -> Option<u64> {
+        (self.in_place && self.handle == SurfaceHandle::Opaque).then_some(self.size)
+    }
+
     /// The memory, once its planes are the other API's to write: rt's surface make leaves the
     /// planes' move out of the undefined layout to its next submission, which may discard what
     /// the memory holds, so the other API takes the memory only after that move

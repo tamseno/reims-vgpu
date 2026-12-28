@@ -440,6 +440,8 @@ impl<P: Platform> PooledExported<P> {
 /// Bounded recycle pool of retired exported 2-plane video surfaces (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT` / dma-buf), eliminating per-frame `vkAllocateMemory`/`vkFreeMemory` and
 /// `rt-submissions-during-frees` stalls while keeping CUDA `MemoryLife` imports warm.
 pub(super) struct ExportedPool<P: Platform> {
+    /// A separate, non-reusable reference to the memory of some already evicted exports.
+    pub(super) retirements: super::retire::Retire,
     entries: VecDeque<PooledExported<P>>,
     bytes: u64,
 }
@@ -447,6 +449,7 @@ pub(super) struct ExportedPool<P: Platform> {
 impl<P: Platform> Default for ExportedPool<P> {
     fn default() -> Self {
         ExportedPool {
+            retirements: super::retire::Retire::default(),
             entries: VecDeque::new(),
             bytes: 0,
         }
@@ -454,12 +457,18 @@ impl<P: Platform> Default for ExportedPool<P> {
 }
 
 impl<P: Platform> ExportedPool<P> {
+    pub(super) fn trim_retirements(&self, room: u64) {
+        self.retirements.trim(room.saturating_sub(self.bytes));
+    }
+
     /// Parks `surface` in the pool once its owning `SurfaceCache` is released. Returns any
     /// surfaces evicted to stay within [`MAX_EXPORTED_POOL_SURFACES`] / [`MAX_EXPORTED_POOL_BYTES`]
     /// (or `surface` itself if pooling is disabled or the surface exceeds the byte cap) so the
     /// caller drops them outside the cache lock.
     pub(super) fn retire(
         &mut self,
+        device: &P::Device,
+        cache_room: u64,
         surface: PlaneSurface<P>,
         waits: Vec<(P::SharedEvent, u64)>,
         landings: Vec<Arc<super::Landing>>,
@@ -474,6 +483,19 @@ impl<P: Platform> ExportedPool<P> {
         {
             if let Some(old) = self.entries.pop_front() {
                 self.bytes = self.bytes.saturating_sub(old.surface.pool_bytes);
+                // No extra driver reads under the cache lock. Even a previously outstanding
+                // queue wait disqualifies this entry. Reuse still has its own full checks.
+                if old.waits.is_empty()
+                    && old.landings.iter().all(|landing| landing.landed())
+                    && Arc::strong_count(&old.surface.memory) == 1
+                    && old.surface.pool_key.recoveries == device.recoveries()
+                {
+                    let spare = cache_room
+                        .saturating_sub(self.bytes)
+                        .saturating_sub(surface.pool_bytes);
+                    self.retirements
+                        .offer(&old.surface.memory, spare, || device.export_retire_room());
+                }
                 evicted.push(old.surface);
             }
         }
@@ -505,6 +527,7 @@ impl<P: Platform> ExportedPool<P> {
     /// Drains every pooled surface (called on device reset), returning them for drop inside a
     /// refusal scope.
     pub(super) fn clear(&mut self) -> Vec<PlaneSurface<P>> {
+        self.retirements.clear(false);
         self.bytes = 0;
         self.entries.drain(..).map(|e| e.surface).collect()
     }

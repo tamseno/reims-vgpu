@@ -188,6 +188,11 @@ pub trait GpuDevice<P: Platform>: Handle {
         let _ = desc;
         None
     }
+    /// Unused local memory for pacing a burst of retired video exports. Called with the cache
+    /// lock held, so it must never query the driver or wait. None disables pacing.
+    fn export_retire_room(&self) -> Option<u64> {
+        None
+    }
     /// No Metal counterpart: a surface of `planes`, each plane a texture of the platform's over
     /// the shared Direct3D 11 texture its handle names, which another API writes
     /// ([`ImportedSurface`](super::resource::ImportedSurface)). The host's video on Windows

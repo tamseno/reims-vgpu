@@ -580,6 +580,7 @@ use crate::runs;
 
 pub(super) mod exported;
 mod images_ahead;
+mod retire;
 pub(crate) mod saved;
 pub(crate) mod shapes;
 mod spares;
@@ -4276,6 +4277,7 @@ impl<P: Platform> SurfaceCaches<P> {
             return;
         }
         self.recoveries = now;
+        self.exported_pool.retirements.trim(0);
         self.unlocked.recoveries.store(now, Ordering::Release);
         // Each shape's image lost what it held: it is filled from its buffer again, by the fill
         // below where the buffer is, else before what uses it next ([`Self::fill_shapes`]), its
@@ -4937,6 +4939,8 @@ impl<P: Platform> SurfaceCaches<P> {
     /// budget").
     pub(crate) fn set_cache_budget(&mut self, budget: u64) {
         self.cache_budget = Some(budget);
+        self.exported_pool
+            .trim_retirements(budget.saturating_sub(self.cache_bytes));
         #[cfg(not(test))]
         self.spares.set_cap(spare_bytes_for_budget(budget));
     }
@@ -8115,7 +8119,13 @@ impl<P: Platform> SurfaceCaches<P> {
                 {
                     pool_landings.push(Arc::clone(&out.landing));
                 }
-                let mut evicted = self.exported_pool.retire(surface, waits, pool_landings);
+                let room = self
+                    .cache_budget
+                    .unwrap_or(0)
+                    .saturating_sub(self.cache_bytes);
+                let mut evicted =
+                    self.exported_pool
+                        .retire(device, room, surface, waits, pool_landings);
                 // A surface evicted (or refused) by the pool goes back on the released cache,
                 // so it drops off this lock on the let-go worker, as it did before pooling.
                 if let Some(first) = evicted.pop() {
@@ -11576,6 +11586,14 @@ impl<P: Platform> Caches<P> {
     /// `imports` is the caches' buffers alone, no cache takes a surface (`exported`).
     pub(crate) fn set_exportable(&self, imports: CacheImports) {
         self.lock().exportable = imports;
+    }
+
+    /// At device creation only, outside snapshot replay.
+    pub(crate) fn start_export_retirement(&self) {
+        let mut state = self.lock();
+        if state.exportable == CacheImports::Surfaces && exported::exported_pool_enabled() {
+            state.exported_pool.retirements.start();
+        }
     }
 
     /// Makes each laid-out cache of two planes from now on with its memory a dma-buf where the

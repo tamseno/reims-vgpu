@@ -130,6 +130,13 @@ static LOOKED: Mutex<(u64, Option<Looked>)> = Mutex::new((0, None));
 pub(super) struct Watch(u64);
 
 impl Watch {
+    /// A cached look only. The driver may currently be serving another look.
+    pub(super) fn recent_local_room(&self) -> Option<u64> {
+        let looked = LOOKED.try_lock()?;
+        let device = looked.1.as_ref().filter(|device| device.watch == self.0)?;
+        local_room(&device.seen, rt::host_time())
+    }
+
     /// Space still available on the heap of rt's Private memory type. A device no longer
     /// watched, or a driver that gives no budget, has no room to promise for optional blocks.
     pub(super) fn private_room(&self, private: u32) -> Option<u64> {
@@ -140,6 +147,19 @@ impl Watch {
         let (memory, heaps) = unsafe { heaps_of(device.instance.raw().1, device.physical) };
         room_for_type(memory.memory_types_as_slice(), &heaps, private)
     }
+}
+
+/// An in-place image can use either of two local memory types. Use the least room on
+/// any local heap and decline when the gauges thread missed a look.
+fn local_room(seen: &Seen, now: u64) -> Option<u64> {
+    if now.saturating_sub(seen.at) > 6_000_000_000 {
+        return None;
+    }
+    seen.heaps
+        .iter()
+        .filter(|h| h.local)
+        .map(|h| h.size.min(h.budget).saturating_sub(h.used))
+        .min()
 }
 
 fn room_for_type(types: &[vk::MemoryType], heaps: &[Heap], private: u32) -> Option<u64> {
@@ -264,6 +284,21 @@ mod tests {
             budget,
             used,
         }
+    }
+
+    #[test]
+    fn retirement_uses_the_tightest_recent_local_budget() {
+        let mut seen = Seen::default();
+        let shared = heap(8000, false, 0, 0);
+        let a = heap(8000, true, 7000, 1000);
+        let b = heap(4000, true, 5000, 700);
+        seen.look(1, vec![shared]);
+        assert_eq!(local_room(&seen, 1), None);
+        seen.look(2, vec![shared, a, b]);
+        assert_eq!(local_room(&seen, 2), Some(3300 * MIB));
+        assert_eq!(local_room(&seen, 6_000_000_003), None);
+        seen.look(3, vec![a, heap(4000, true, 0, 10)]);
+        assert_eq!(local_room(&seen, 3), Some(0));
     }
 
     #[test]

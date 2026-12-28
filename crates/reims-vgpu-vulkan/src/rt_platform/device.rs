@@ -916,6 +916,8 @@ pub struct RtDevice {
     tiled_takes: crate::core::sync::Mutex<()>,
     /// Its heaps' budgets looked at while it lives (`super::heaps`).
     heaps: Option<super::heaps::Watch>,
+    /// Vulkan allocation count limit. Leave room for new work when pacing video exports.
+    max_allocations: u64,
 }
 
 /// Where a device's GPU lies on the host, as Vulkan answers it, which the host's video opens its
@@ -1402,12 +1404,13 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
     super::gauge_log::start();
     let mut facts = facts(&device, floor, &uuid, page_size);
     facts.shared_limit = shared_limit;
-    let driver = {
+    let (driver, max_allocations) = {
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut asked = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: the instance listed the device and is alive; rt's instance is at Vulkan 1.3,
         // where the structure is core.
         unsafe { raw.get_physical_device_properties2(physical.raw(), &mut asked) };
+        let max_allocations = u64::from(asked.properties.limits.max_memory_allocation_count);
         let text = |name: Result<&std::ffi::CStr, _>| {
             name.map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default()
@@ -1416,7 +1419,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         let info = text(driver.driver_info_as_c_str());
         let both = format!("{name} {info}");
         facts.driver = if info.is_empty() { name } else { info };
-        both
+        (both, max_allocations)
     };
     // The alignment of rt's buffers on the device, as Vulkan's memory requirements answered it
     // (rt's `Device::buffer_alignment`), so a user's log shows it.
@@ -1500,6 +1503,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         owed_merges: Arc::default(),
         tiled_takes: crate::core::sync::Mutex::new(()),
         heaps,
+        max_allocations,
     }))
 }
 
@@ -2535,6 +2539,24 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         // SAFETY: the instance and physical device are rt's, read only, while the device lives.
         let budget = unsafe { identity::device_local_budget_of(raw.instance, raw.physical_device) };
         within_limit(budget, self.facts.shared_limit)
+    }
+
+    fn export_retire_room(&self) -> Option<u64> {
+        // Limit this to the WDDM path. No holds on shared memory, during recording or replay,
+        // after a spill or where new work may run out of allocation slots.
+        if !cfg!(windows) || self.facts.unified_memory || crate::recorder::on() {
+            return None;
+        }
+        let room = self.heaps.as_ref()?.recent_local_room()?;
+        let g = self.rt.counters().gauges();
+        if g.spilled_bytes != 0
+            || g.managed_spilled_bytes != 0
+            || g.blocks >= self.max_allocations * 3 / 4
+        {
+            return None;
+        }
+        // A look can predate the burst. Conservatively deduct even the exports it saw.
+        Some(room.saturating_sub(g.export_bytes))
     }
 
     /// Every heap's size, as the Vulkan platform answers.

@@ -1444,6 +1444,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.shared.surface_caches.set_exportable(imports);
     }
 
+    /// Only for a new device, after choosing its video caches.
+    pub(crate) fn start_export_retirement(&self) {
+        self.shared.surface_caches.start_export_retirement();
+    }
+
     /// Makes the device's laid-out caches of two planes dma-bufs from now on, for the host's video
     /// to write into ([`GraphicsVideo::writes_into_device_caches`]): once, at the device's make,
     /// before any cache.
