@@ -240,6 +240,10 @@ public:
 	/// Whether postLater() holds messages to go together (setBatch).
 	bool batches() const { return m_later != nullptr; }
 
+	/// Post one prevalidated pair now, after the held messages. Never held for a later call.
+	uint32_t postTilePair(const void *pair, uint32_t size);
+	bool prepareTileGrant();
+
 	/// Posts a message no one waits for (a destroy, a create that names no block) together with
 	/// others where the writer batches (setBatch): held, to go in the order held before anything
 	/// the writer posts after it (each tryPost, tryPostKnown and tryPostShared posts the held first),

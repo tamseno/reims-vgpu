@@ -606,6 +606,13 @@ enum {
 	// PrivateTake's (18) third output, whether the device's blocks hold anything whatever they are
 	// taken for (RGFX_PRIVATE_MIXES); the x86-64 and arm64e kexts.
 	kRgfxKextFeaturePrivateMixes = 1ull << 35,
+	// SubmitBatch also accepts exactly a pages buffer and its first tiled texture
+	// together, posted now, where the device takes neither create answered.
+	kRgfxKextFeatureTiledPair = 1ull << 36,
+	// Extended PagesBlock, 5 in (as before, then the region floor and limit)
+	// and a tiled pair template inline. Its fourth scalar out counts the
+	// messages in the grant run, 0 if the grant was posted the ordinary way.
+	kRgfxKextFeatureTiledGrant = 1ull << 37,
 };
 
 // PoolTake's flags.
@@ -674,7 +681,7 @@ static inline int rgfxAccelCallTakes(unsigned selector, unsigned ins, unsigned o
 	case kRgfxAccelMethodSurfaceBlock:
 		return (ins == 3 || ins == 4 || ins == 6) && (outs == 4 || outs == 5);
 	case kRgfxAccelMethodPagesBlock:
-		return ins == 3 && (outs == 2 || outs == 3);
+		return (ins == 3 && (outs == 2 || outs == 3)) || (ins == 5 && outs == 4);
 	case kRgfxAccelMethodPagesChunked:
 		return ins == 1 && outs == 3;
 	case kRgfxAccelMethodSurfaceSeeds:

@@ -384,16 +384,34 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		// of the client's goes after its close.
 		UInt32 ctx = 0;
 		Ask ask = {this, beginAsk(&ctx)};
+		if (!ask.begun)
+			return kIOReturnBadArgument;
+		RgfxTiledGrant grant = {};
+		const bool paired = a->scalarInputCount == 5;
+		if (paired) {
+			if (!rgfxTiledGrantOffered(owner->featureWord()) || owner->surfaceHold() ||
+			    !(owner->featureExtTaken() & RGFX_FEATURE_EXT_TEXTURE_CREATOR) ||
+			    in[2] != kRgfxPagesWritable || a->structureInputDescriptor ||
+			    !a->structureInput || a->structureInputSize != sizeof(grant.pair))
+				return kIOReturnBadArgument;
+			memcpy(&grant.pair, a->structureInput, sizeof(grant.pair));
+			grant.floor = in[3];
+			grant.limit = in[4];
+			grant.byteInPage = in[0] & 4095;
+			if (!rgfxTiledGrantTemplate(grant, ctx, in[1]))
+				return kIOReturnBadArgument;
+		}
 		UInt64 offset = 0, size = 0, gpuAddress = 0;
-		IOReturn r = ask.begun ? owner->pagesBlock(this, ctx, task, in[0], in[1], in[2], &offset,
-		                                           &size, &gpuAddress)
-		                       : kIOReturnBadArgument;
+		IOReturn r = owner->pagesBlock(this, ctx, task, in[0], in[1], in[2], &offset,
+		                               &size, &gpuAddress, paired ? &grant : nullptr);
 		if (r != kIOReturnSuccess)
 			return r;
 		out[0] = offset;
 		out[1] = size;
-		if (a->scalarOutputCount == 3)
+		if (a->scalarOutputCount >= 3)
 			out[2] = gpuAddress;
+		if (paired)
+			out[3] = rgfxSubmitBatchOut(grant.posted, owner->memoryRoom());
 		return kIOReturnSuccess;
 	}
 	case kRgfxAccelMethodPagesChunked: {
@@ -450,6 +468,11 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		kext = rgfxHoldKextWord(rgfxShtexKextWord(kext, owner->featureExt()),
 		                        owner->surfaceHold() ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0);
 		const uint32_t taken = owner->featureExtTaken();
+		if (!owner->surfaceHold() && (taken & RGFX_FEATURE_EXT_TEXTURE_CREATOR)) {
+			kext |= kRgfxKextFeatureTiledPair;
+			if (rgfxTiledGrantOffered(out[0]))
+				kext |= kRgfxKextFeatureTiledGrant;
+		}
 		out[1] = rgfxPiecesKextWord(
 		    rgfxManagedPlaceKextWord(rgfxCreatorKextWord(kext, taken), taken), taken);
 		out[2] = kRgfxSelectorMap;
@@ -629,19 +652,28 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 	if (size < kObjIdOffset + sizeof(UInt64) || size % 8 ||
 	    size > ReimsGraphics::kLifecycleMessageMax)
 		return kIOReturnBadArgument;
-	UInt8 *message = static_cast<UInt8 *>(IOMalloc(size));
-	if (!message)
-		return kIOReturnNoMemory;
+	// An in-line structure is the kernel's copy for this call, as in submitBatchMethod.
+	// The descriptor route still needs a private, stable copy before validation.
+	const UInt8 *message = static_cast<const UInt8 *>(a->structureInput);
+	UInt8 *owned = nullptr;
 	IOReturn r = kIOReturnSuccess;
 	if (desc) {
+		owned = static_cast<UInt8 *>(IOMalloc(size));
+		if (!owned)
+			return kIOReturnNoMemory;
 		r = desc->prepare(kIODirectionOut);
 		if (r == kIOReturnSuccess) {
-			if (desc->readBytes(0, message, size) != size)
+			if (desc->readBytes(0, owned, size) != size)
 				r = kIOReturnBadArgument;
 			desc->complete(kIODirectionOut);
 		}
-	} else {
-		memcpy(message, a->structureInput, size);
+		if (r != kIOReturnSuccess) {
+			IOFree(owned, size);
+			return r;
+		}
+		message = owned;
+	} else if (!message) {
+		return kIOReturnBadArgument;
 	}
 	UInt32 type = 0;
 	UInt64 objId = 0;
@@ -663,7 +695,8 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 	// block the client then frees and another process takes. A destroy of any other object names
 	// one only the host tracks, and is posted as it is.
 	if (r == kIOReturnSuccess && rgfxSubmitRoutesQueueDestroy(type) && destroyQueueIfTracked(objId)) {
-		IOFree(message, size);
+		if (owned)
+			IOFree(owned, size);
 		a->scalarOutput[0] = 0;
 		a->structureOutputSize = 0;
 		return kIOReturnSuccess;
@@ -748,7 +781,8 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 		if (r == kIOReturnSuccess && pipeline)
 			owner->learnSharedPipeline(reply, replyLength);
 	}
-	IOFree(message, size);
+	if (owned)
+		IOFree(owned, size);
 	// Posted where postLifecycle answered, or where its wait for the answer ended at the thread's
 	// abort (kIOReturnAborted: its process is ending). Whether the context closed since the check:
 	// its CONTEXT_CLOSE may then have gone before this create, which the device's close then never
@@ -812,6 +846,36 @@ IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments 
 	    (publishes && (a->scalarInput[2] & ~static_cast<uint64_t>(kRgfxPublishFlags)) != 0))
 		return kIOReturnBadArgument;
 	const UInt8 *messages = static_cast<const UInt8 *>(a->structureInput);
+	// A tiled pair is never part of an ordinary batch. Validate both messages
+	// and pin the pages block as Submit does, through the post and close check.
+	if (a->scalarInputCount == 0 && size == sizeof(RgfxTiledSubmit)) {
+		RgfxTiledSubmit pair;
+		memcpy(&pair, messages, sizeof(pair));
+		if (pair.buffer.header.type == RGFX_CMD_BUFFER_OVER_PAGES) {
+			if (owner->surfaceHold() ||
+			    !(owner->featureExtTaken() & RGFX_FEATURE_EXT_TEXTURE_CREATOR) ||
+			    !rgfxTiledSubmitValid(pair, ctx))
+				return kIOReturnBadArgument;
+			RgfxBlockPin pin = {};
+			if (!owner->pinRange(this, pair.buffer.block_offset, pair.buffer.block_size, &pin))
+				return kIOReturnBadArgument;
+			UInt32 done = 0;
+			// postRun reports the exact prefix posted, also when it ran out of room.
+			(void)owner->postRun(0, &pair, 0, 2, &done);
+			IOLockLock(listLock);
+			const bool closed = !hasContext || context != ctx;
+			IOLockUnlock(listLock);
+			if (closed) {
+				if (done == 2)
+					owner->destroyObject(pair.texture.obj_id);
+				if (done != 0)
+					owner->destroyObject(pair.buffer.obj_id);
+			}
+			owner->unpinBlock(pin);
+			a->scalarOutput[0] = rgfxSubmitBatchOut(done, owner->memoryRoom());
+			return kIOReturnSuccess;
+		}
+	}
 	// Each message of a type the batch takes, of that type's size, its obj_id the context's.
 	UInt32 count = 0;
 	for (UInt64 at = 0; at < size; count++) {

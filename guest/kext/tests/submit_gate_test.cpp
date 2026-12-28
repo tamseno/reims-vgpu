@@ -15,6 +15,100 @@
 
 int main()
 {
+	{
+		RgfxTiledSubmit p = {};
+		auto &b = p.buffer;
+		auto &t = p.texture;
+		b.header = {RGFX_CMD_BUFFER_OVER_PAGES, sizeof(b), 0};
+		t.header = {RGFX_CMD_TEXTURE_FROM_BUFFER, sizeof(t) + sizeof(p.creator), 0};
+		b.obj_id = (uint64_t{1} << RGFX_CONTEXT_OBJ_ID_SHIFT) + 1;
+		b.gpu_address = 0x10000;
+		b.length = 16384;
+		b.block_size = 4096;
+		t.obj_id = b.obj_id + 1;
+		t.resource_id = 1;
+		t.buffer_obj_id = b.obj_id;
+		p.creator.creator = RGFX_TEXTURE_CREATOR_TILED;
+		t.desc.pixel_format = 80;
+		t.desc.texture_type = 2;
+		t.desc.width = t.desc.height = 54;
+		t.desc.mipmap_level_count = 6;
+		t.desc.array_length = t.desc.sample_count = t.desc.depth = 1;
+		t.bytes_per_row = 256;
+		check(rgfxTiledSubmitValid(p, 1), "a paired first tile");
+		t.desc.pixel_format = 70;
+		check(!rgfxTiledSubmitValid(p, 1), "pair with a different pixel format");
+		t.desc.pixel_format = 80;
+		t.desc.mipmap_level_count = 7;
+		check(!rgfxTiledSubmitValid(p, 1), "pair with too many levels");
+		t.desc.mipmap_level_count = 6;
+		t.bytes_per_row = 215;
+		check(!rgfxTiledSubmitValid(p, 1), "pair with a short row");
+		t.bytes_per_row = 256;
+		t.offset = 2600;
+		check(rgfxTiledSubmitValid(p, 1), "last byte exactly in bounds");
+		t.offset++;
+		check(!rgfxTiledSubmitValid(p, 1), "last byte outside the buffer");
+		t.offset = 0;
+		b.options = 1u << 24;
+		check(!rgfxTiledSubmitValid(p, 1), "pair over read-only pages");
+		b.options = 0;
+		RgfxTiledGrant g = {};
+		g.pair = p;
+		g.floor = 4096;
+		g.limit = 16384;
+		g.byteInPage = 12;
+		auto &d = g.pair.texture.desc;
+		auto valid = [&] { return rgfxTiledGrantTemplate(g, 1, 16384); };
+		check(!valid(), "the caller cannot supply a view address");
+		g.pair.buffer.gpu_address = 0;
+		g.pair.buffer.block_size = 0;
+		check(valid(), "a checked fresh template");
+		check(!rgfxTiledGrantTemplate(g, 2, 16384), "foreign context template");
+		check(!rgfxTiledGrantTemplate(g, 1, 16383), "wrong length");
+		g.pair.buffer.options = 1u << 24;
+		check(!valid(), "read-only bit");
+		g.pair.buffer.options = 0;
+		d.mipmap_level_count = 7;
+		check(!valid(), "too many levels");
+		d.mipmap_level_count = 6;
+		g.pair.texture.offset = 3000;
+		check(!valid(), "image crosses the buffer");
+		g.pair.texture.offset = 256;
+		check(valid(), "offset with room");
+		check(!rgfxTiledGrantAt(g, 1, 4096, 4096, 0, 20480), "no immediate address");
+		check(!rgfxTiledGrantAt(g, 1, 0, 4096, 65536, 20480), "below floor");
+		check(!rgfxTiledGrantAt(g, 1, 14336, 4096, 65536, 20480), "crosses limit");
+		check(!rgfxTiledGrantAt(g, 1, 4096, 4096, UINT64_MAX - 9, 20480), "address wrap");
+		check(!rgfxTiledGrantAt(g, 1, 4096, 4096, 65536, 16384), "view too short");
+		check(rgfxTiledGrantAt(g, 1, 4096, 4096, 65536, 20480), "bind the actual address");
+		check(g.grant.context == 1 && g.grant.header.type == RGFX_CMD_BLOCK_GRANT &&
+		          g.grant.offset == 4096 && g.grant.size == 4096 &&
+		          g.pair.buffer.gpu_address == 65548 && g.pair.buffer.offset == 12 &&
+		          g.pair.texture.offset == 256 && !valid(), "three separate offsets");
+		check(!rgfxTiledGrantOffered(RGFX_FEATURE_IMPORT_ADDRESSES |
+		                             RGFX_FEATURE_IMPORT_ADDRESSES_LATER), "no late import");
+		check(!rgfxTiledGrantOffered(0), "no import capability");
+		check(!rgfxTiledSubmitValid(p, 2), "foreign names");
+		t.header.seqno = 42;
+		check(!rgfxTiledSubmitValid(p, 1), "unexpected sequence");
+		t.header.seqno = 0;
+		b.length = 65537;
+		check(!rgfxTiledSubmitValid(p, 1), "too large");
+		b.length = 65536;
+		check(rgfxTiledSubmitValid(p, 1), "at limit");
+		b.block_size = 0;
+		check(!rgfxTiledSubmitValid(p, 1), "empty pinned range");
+		b.block_size = 4096;
+		t.buffer_obj_id++;
+		check(!rgfxTiledSubmitValid(p, 1), "a different backing");
+		t.buffer_obj_id = b.obj_id;
+		t.header.size -= 8;
+		check(!rgfxTiledSubmitValid(p, 1), "wrong tail size");
+		t.header.size += 8;
+		b.header.type = RGFX_CMD_BLOCK_GRANT;
+		check(!rgfxTiledSubmitValid(p, 1), "not a pages buffer");
+	}
 	// The boundaries: QUEUE_CREATE is made through its own selector, CONTEXT_CLOSE and the
 	// block messages above it are the kext's; neither end is accepted through submit.
 	check(!rgfxSubmitAdmitted(RGFX_CMD_QUEUE_CREATE), "QUEUE_CREATE is not a submit message");

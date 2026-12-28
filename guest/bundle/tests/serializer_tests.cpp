@@ -1354,7 +1354,7 @@ void test_buffer_over_pages_at_the_host_s_address()
 	RgfxSerializer ser(writer, ids);
 	const uint64_t view = 1ull << 43;
 	RgfxCreated at = ser.createBufferOverPagesAt(0x3000, 0, 0x60000, 0x1000, 0x123, view);
-	CHECK(at.posted && at.obj_id != 0 && at.gpu_address == view);
+	CHECK(at.posted && at.obj_id != 0 && at.gpu_address == view && at.sharesAddress);
 	const RgfxBufferOverPages m =
 	    expectMessage<RgfxBufferOverPages>(ring, RGFX_CMD_BUFFER_OVER_PAGES);
 	CHECK(m.obj_id == at.obj_id && m.gpu_address == view + 0x123 && m.offset == 0x123 &&
@@ -1362,6 +1362,7 @@ void test_buffer_over_pages_at_the_host_s_address()
 	// A pick of the process's lies in its own range, not at the host's address.
 	RgfxCreated picked = ser.createBufferOverPages(0x3000, 0, 0x60000, 0x1000, 0x123);
 	CHECK(picked.posted && picked.gpu_address != 0 && picked.gpu_address != view);
+	CHECK(!picked.sharesAddress);
 	CHECK(expectMessage<RgfxBufferOverPages>(ring, RGFX_CMD_BUFFER_OVER_PAGES).gpu_address ==
 	      picked.gpu_address + 0x123);
 	RgfxCreated none = ser.createBufferOverPagesAt(0x3000, 0, 0x60000, 0x1000, 0x123, 0);
@@ -5567,6 +5568,176 @@ uint32_t kextSubmitBatch(void *context, const void *messages, uint32_t bytes)
 	return taken;
 }
 
+RgfxCreatorTextureMessage tiledTestMessage(uint64_t offset)
+{
+	RgfxCreatorTextureMessage tile = {};
+	tile.creator.creator = RGFX_TEXTURE_CREATOR_TILED;
+	tile.texture.offset = offset;
+	tile.texture.bytes_per_row = 256;
+	auto &d = tile.texture.desc;
+	d.pixel_format = 80;
+	d.texture_type = 2;
+	d.width = d.height = 54;
+	d.mipmap_level_count = 6;
+	d.array_length = d.sample_count = d.depth = 1;
+	return tile;
+}
+
+// Every prefix is accounted for on the creating serializer. Reservation
+// without a grant never reaches the wire and returns the resource id.
+void test_tiled_grant_prefixes()
+{
+	for (uint32_t n : {0u, 1u, 2u, 3u}) {
+		KextLog log;
+		RgfxRingWriter writer(&kextSubmit, &log, 4096);
+		writer.setBatch(&kextSubmitBatch, 4096, 600ull * 1000000000);
+		RgfxIdSpace ids;
+		RgfxSerializer ser(writer, ids);
+		ser.setTilePairs(true);
+		ser.setCarriesTextureCreator(true);
+		auto tile = tiledTestMessage(256);
+		RgfxTiledCreation request = {nullptr, &tile, 0, {}};
+		RgfxTiledOffer offer = {};
+		CHECK(!ser.reserveTileGrant(16384, request, offer));
+		request.owner = &ser;
+		CHECK(!ser.reserveTileGrant(65537, request, offer));
+		request.options = 1u << 24;
+		CHECK(!ser.reserveTileGrant(16384, request, offer));
+		request.options = 0;
+		RgfxObjectDestroy older = {};
+		older.obj_id = 300;
+		CHECK(writer.postLater(RGFX_CMD_OBJECT_DESTROY, &older, sizeof(older)));
+		log.batchTakes = 0;
+		CHECK(!ser.reserveTileGrant(16384, request, offer));
+		CHECK(log.calls.empty());
+		log.batchTakes = 1;
+		CHECK(ser.reserveTileGrant(16384, request, offer));
+		CHECK(offer.first.texture.resource_id == 1);
+		CHECK(log.calls.size() == 1 && log.calls[0].objs == std::vector<RgfxObjId>{300});
+		CHECK(offer.buffer.gpu_address == 0 && offer.buffer.block_size == 0);
+		CHECK(offer.buffer.obj_id == offer.first.texture.buffer_obj_id);
+		ser.finishTileGrant(offer, n, 65536, request);
+		CHECK(request.made.obj_id == (n ? offer.buffer.obj_id : 0));
+		CHECK(request.made.posted == (n >= 2));
+		CHECK(tile.texture.buffer_obj_id == (n >= 2 ? offer.buffer.obj_id : 0));
+		CHECK(tile.texture.resource_id == (n == 3 ? 1u : 0u));
+		CHECK(tile.texture.offset == 256);
+		CHECK(ids.allocResourceId() == (n == 3 ? 2u : 1u));
+		if (n)
+			CHECK(request.made.sharesAddress && request.made.gpu_address == 65536);
+	}
+}
+
+// Materialize all reservations before any finishes. No token or address
+// may migrate to the wrong thread, including when the replies run backwards.
+void test_tiled_grant_threads()
+{
+	KextLog log;
+	RgfxRingWriter writer(&kextSubmit, &log, 4096);
+	writer.setBatch(&kextSubmitBatch, 4096);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	ser.setTilePairs(true);
+	ser.setCarriesTextureCreator(true);
+	constexpr size_t count = 8;
+	RgfxCreatorTextureMessage tiles[count] = {};
+	RgfxTiledCreation requests[count] = {};
+	RgfxTiledOffer offers[count] = {};
+	bool ok[count] = {};
+	std::vector<std::thread> workers;
+	for (size_t i = 0; i != count; ++i)
+		workers.emplace_back([&, i] {
+			tiles[i] = tiledTestMessage(i * 4);
+			requests[i] = {&ser, &tiles[i], 0, {}};
+			ok[i] = ser.reserveTileGrant(16384, requests[i], offers[i]);
+		});
+	for (auto &worker : workers)
+		worker.join();
+	std::vector<uint64_t> objects, resources;
+	for (size_t i = count; i-- > 0;) {
+		CHECK(ok[i]);
+		objects.push_back(offers[i].buffer.obj_id);
+		objects.push_back(offers[i].first.texture.obj_id);
+		resources.push_back(offers[i].first.texture.resource_id);
+		ser.finishTileGrant(offers[i], 3, (i + 1) * 65536, requests[i]);
+		CHECK(tiles[i].texture.buffer_obj_id == offers[i].buffer.obj_id);
+		CHECK(tiles[i].texture.offset == i * 4);
+		CHECK(requests[i].made.gpu_address == (i + 1) * 65536);
+	}
+	for (auto *list : {&objects, &resources}) {
+		std::sort(list->begin(), list->end());
+		CHECK(std::adjacent_find(list->begin(), list->end()) == list->end());
+	}
+	CHECK(log.calls.empty());
+}
+
+// A short post must never be retried: a one-message prefix owns exactly the
+// buffer. Both failures give back the texture resource id.
+void test_tiled_pages_pair()
+{
+	struct TileLog : KextLog {
+		RgfxTiledSubmit seen = {};
+		unsigned pairs = 0;
+	};
+	const auto pairPost = [](void *context, const void *data, uint32_t bytes) -> uint32_t {
+		auto *log = static_cast<TileLog *>(context);
+		if (bytes != sizeof(log->seen))
+			return kextSubmitBatch(log, data, bytes);
+		log->pairs++;
+		std::memcpy(&log->seen, data, bytes);
+		return log->batchTakes;
+	};
+	for (uint32_t n : {0u, 1u, 2u}) {
+		TileLog log;
+		RgfxRingWriter writer(&kextSubmit, &log, 4096);
+		writer.setBatch(pairPost, 4096, 600ull * 1000000000);
+		// Deliberately overlap the fake host address with a live pick. With two
+		// slots and the cursor wrapped, only the second may be picked again.
+		const uint64_t span = RgfxIdSpace::addressSpan(16384);
+		RgfxIdSpace ids(0x10000, 2 * span);
+		const uint64_t live = ids.allocAddress(16384, 1);
+		const uint64_t second = ids.allocAddress(16384, 1);
+		CHECK(live == 0x10000 && second == live + span);
+		ids.freeAddress(second);
+		RgfxSerializer ser(writer, ids);
+		ser.setTilePairs(true);
+		CHECK(!ser.tilePairs());
+		ser.setCarriesTextureCreator(true);
+		ser.setPagesLater(true);
+		CHECK(!ser.tilePairs());
+		ser.setPagesLater(false);
+		CHECK(ser.tilePairs());
+		auto tile = tiledTestMessage(4);
+		log.batchTakes = n;
+		if (n == 2) {
+			RgfxObjectDestroy older = {};
+			older.obj_id = 300;
+			CHECK(writer.postLater(RGFX_CMD_OBJECT_DESTROY, &older, sizeof(older)));
+			CHECK(log.calls.empty());
+		}
+		const auto made = ser.createBufferOverPagesAt(16384, 0, 0x60000, 4096, 12, 0x10000, &tile);
+		CHECK(log.pairs == 1);
+		if (n == 2)
+			CHECK(log.calls.size() == 1 && log.calls[0].objs == std::vector<RgfxObjId>{300});
+		else
+			CHECK(log.calls.empty());
+		CHECK(rgfxTiledSubmitValid(log.seen, log.seen.buffer.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT));
+		CHECK(log.seen.buffer.gpu_address == 0x1000c && log.seen.buffer.offset == 12);
+		CHECK(log.seen.texture.offset == 4 && log.seen.texture.bytes_per_row == 256);
+		CHECK(log.seen.texture.desc.mipmap_level_count == 6);
+		CHECK(made.posted == (n > 0));
+		CHECK(ser.refused(made) == (n == 0));
+		CHECK(ids.allocAddress(16384, 1) == second);
+		CHECK(made.sharesAddress);
+		CHECK(tile.texture.buffer_obj_id == (n ? made.obj_id : 0));
+		CHECK(tile.texture.resource_id == (n == 2 ? log.seen.texture.resource_id : 0));
+		if (n != 2)
+			CHECK(ids.allocResourceId() == log.seen.texture.resource_id);
+		writer.setAnswered(&kextSubmit);
+		CHECK(!ser.tilePairs());
+	}
+}
+
 // The memory left (setMemoryRoom) comes with each batch, so a texture of 16 MiB or more sends its
 // own at once and goes by what that brought, not by what an earlier one did: before a resume, or
 // before other processes took the memory. A smaller one stays held.
@@ -7390,13 +7561,21 @@ void test_region_pages_joins()
 	} src;
 	region.setBlockSource(&Source::alloc, &Source::release, &src);
 	region.setPagesBlockSource(&Source::block, &src);
+	region.setTiledPagesSource([](void *c, const void *where, uint64_t n, uint64_t, uint64_t,
+	                              uint64_t *off, uint64_t *bytes, uint64_t *gpu,
+	                              RgfxTiledCreation &request) {
+		++request.made.seqno;
+		return Source::block(c, where, n, RgfxRegion::kPagesWritable, off, bytes, gpu);
+	});
+	RgfxTiledCreation first = {}, joined = {};
 	// Written, so every page has its object, as the kext's wire of a block faults them in.
 	static uint8_t bytes[0x8000];
 	std::memset(bytes, 0x5a, sizeof(bytes));
 	const uint32_t join = 1;
 
-	RgfxRegion::Block a = region.acquirePages(bytes, 0x4000, true, join);
-	RgfxRegion::Block b = region.acquirePages(bytes, 0x4000, true, join);
+	RgfxRegion::Block a = region.acquirePages(bytes, 0x4000, true, join, &first);
+	RgfxRegion::Block b = region.acquirePages(bytes, 0x4000, true, join, &joined);
+	CHECK(first.made.seqno == 1 && joined.made.seqno == 0);
 	CHECK(a.ok && b.ok && a.offset == b.offset && a.size == b.size && b.ptr == nullptr);
 	CHECK(src.asked == 1);
 	// The address the device gave the block's view, which the join shares.
@@ -8441,6 +8620,9 @@ int main(int argc, char **argv)
 	test_heap_over_host_memory_at_the_host_s_address();
 	test_a_buffer_over_pages_asks_whether_it_was_made_where_a_copy_would_not_fit();
 	test_textures_ask_whether_they_were_made_where_little_memory_is_left();
+	test_tiled_pages_pair();
+	test_tiled_grant_prefixes();
+	test_tiled_grant_threads();
 	test_a_large_texture_goes_by_the_memory_left_as_it_is_made();
 	test_managed_texture_place();
 	test_caps_features();

@@ -25,6 +25,7 @@
 #include <memory>
 
 class RgfxMemoryShadow;
+struct RgfxCreatorTextureMessage;
 class RgfxRegion;
 class RgfxSerializer;
 class RgfxSlabs;
@@ -175,6 +176,19 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
                                          slabs:(nullable RgfxSlabs *)slabs
                                         device:(nullable id<MTLDevice>)device
                                     serializer:(nullable RgfxSerializer *)serializer;
+
+/// The tiled creator's internal buffer, with an optional first texture posted on the
+/// same call. A partial prefix is reported in the message.
++ (nullable instancetype)bufferWithBytesNoCopy:(nullable void *)pointer
+                                        length:(NSUInteger)length
+                                       options:(MTLResourceOptions)options
+                                   deallocator:(nullable void (^)(void *_Nullable, NSUInteger))deallocator
+                                     maxLength:(NSUInteger)maxLength
+                                        region:(nullable RgfxRegion *)region
+                                         slabs:(nullable RgfxSlabs *)slabs
+                                        device:(nullable id<MTLDevice>)device
+                                    serializer:(nullable RgfxSerializer *)serializer
+                                          tile:(nullable RgfxCreatorTextureMessage *)tile;
 
 /// The GPU's copy of app memory the buffer lies over (a no-copy buffer's outside the device
 /// region), null for any other.

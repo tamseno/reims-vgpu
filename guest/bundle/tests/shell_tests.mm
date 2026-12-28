@@ -29363,6 +29363,17 @@ int main(int argc, char **argv)
 		return rgfxQueueDiesCase(argv[2]);
 	if (argc == 3 && std::strcmp(argv[1], "--queue-lock") == 0)
 		return rgfxQueueLockCase(argv[2]);
+	// Texture creation and CPU views without the shader fixtures.
+	if (argc == 2 && std::strcmp(argv[1], "--tile-roundtrips") == 0) {
+		@autoreleasepool {
+			test_tiled_texture_over_backing();
+			test_texture_over_buffer_names_its_creator();
+			test_buffer_texture_buffers();
+			test_texture_cpu_copies();
+		}
+		std::printf("shell_tests --tile-roundtrips: OK (%d checks)\n", g_checks.load());
+		return 0;
+	}
 	// Exercise encoder lifetime and render attachments without shader fixtures.
 	if (argc == 2 && std::strcmp(argv[1], "--encoder-holds") == 0) {
 		@autoreleasepool {

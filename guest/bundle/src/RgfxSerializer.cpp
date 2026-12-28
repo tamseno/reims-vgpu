@@ -709,16 +709,107 @@ RgfxCreated RgfxSerializer::createBufferOverPages(uint64_t length, uint32_t opti
 	return out;
 }
 
+// The reservation is made only for a fresh block. Reusing an existing
+// block never calls this function and uses the ordinary tile pair instead.
+bool RgfxSerializer::reserveTileGrant(uint64_t length, const RgfxTiledCreation &request,
+                                      RgfxTiledOffer &offer)
+{
+	if (!tilePairs() || request.owner != this || !request.tile || length == 0 || length > 65536 ||
+	    (RgfxHostResourceOptions(request.options) & ~0x30fu) != 0)
+		return false;
+	const uint64_t resource = m_ids.allocResourceId();
+	if (!resource)
+		return false;
+	if (!m_control.prepareTileGrant()) {
+		m_ids.freeResourceId(resource);
+		return false;
+	}
+	offer = {};
+	auto &b = offer.buffer;
+	b.header = {RGFX_CMD_BUFFER_OVER_PAGES, sizeof(b), 0};
+	b.obj_id = m_ids.allocObjId();
+	b.length = length;
+	b.options = RgfxHostResourceOptions(request.options);
+	offer.first = *request.tile;
+	auto &t = offer.first.texture;
+	t.header = {RGFX_CMD_TEXTURE_FROM_BUFFER, sizeof(offer.first), 0};
+	t.obj_id = m_ids.allocObjId();
+	t.resource_id = resource;
+	t.buffer_obj_id = b.obj_id;
+	return true;
+}
+
+// Counts include the grant. 0: no run, 1: grant alone (the buffer was
+// refused), 2: buffer posted but no texture, 3: both. Reuse the ordinary
+// tile-pair rollback paths. Never release a host-owned GPU address.
+void RgfxSerializer::finishTileGrant(const RgfxTiledOffer &offer, uint32_t posted,
+                                     uint64_t address, RgfxTiledCreation &request)
+{
+	if (posted < 3)
+		m_ids.freeResourceId(offer.first.texture.resource_id);
+	if (posted == 0)
+		return;
+	request.made.obj_id = offer.buffer.obj_id;
+	request.made.posted = posted >= 2;
+	request.made.gpu_address = address;
+	request.made.sharesAddress = true;
+	if (posted == 2)
+		request.tile->texture.buffer_obj_id = offer.buffer.obj_id;
+	else if (posted == 3)
+		*request.tile = offer.first;
+}
+
 RgfxCreated RgfxSerializer::createBufferOverPagesAt(uint64_t length, uint32_t options,
                                                     uint64_t block_offset, uint64_t block_size,
-                                                    uint64_t offset, uint64_t gpu_address)
+                                                    uint64_t offset, uint64_t gpu_address,
+                                                    RgfxCreatorTextureMessage *tile)
 {
 	RgfxCreated out = {};
 	if (gpu_address == 0 || length > UINT64_MAX - offset ||
 	    gpu_address > UINT64_MAX - (length + offset))
 		return out;
 	out.gpu_address = gpu_address;
+	out.sharesAddress = true; // The block owns the host's view, even on a refused post.
 	out.obj_id = m_ids.allocObjId();
+	if (tile != nullptr && tilePairs() && length != 0 && length <= 65536) {
+		const uint64_t resource = m_ids.allocResourceId();
+		if (resource != 0) {
+			struct Pair {
+				RgfxBufferOverPages buffer;
+				RgfxCreatorTextureMessage first;
+			};
+			static_assert(sizeof(Pair) == sizeof(RgfxBufferOverPages) + sizeof(*tile));
+			Pair pair = {};
+			auto &b = pair.buffer;
+			b.header = {RGFX_CMD_BUFFER_OVER_PAGES, sizeof(b), 0};
+			b.obj_id = out.obj_id;
+			b.gpu_address = gpu_address + offset;
+			b.block_offset = block_offset;
+			b.block_size = block_size;
+			b.offset = offset;
+			b.length = length;
+			b.options = RgfxHostResourceOptions(options);
+			pair.first = *tile;
+			auto &t = pair.first.texture;
+			t.header = {RGFX_CMD_TEXTURE_FROM_BUFFER, sizeof(*tile), 0};
+			t.obj_id = m_ids.allocObjId();
+			t.resource_id = resource;
+			t.buffer_obj_id = b.obj_id;
+			const uint32_t done = m_control.postTilePair(&pair, sizeof(pair));
+			out.posted = done != 0;
+			if (done == 2) {
+				*tile = pair.first;
+			} else {
+				m_ids.freeResourceId(resource);
+				// One posted: the buffer exists and the texture was refused.
+				// Never retry a partially posted run. Zero follows the usual
+				// buffer refusal path, including the ordinary shadow fallback.
+				if (done == 1)
+					tile->texture.buffer_obj_id = b.obj_id;
+			}
+			return out;
+		}
+	}
 	postBufferOverPages(out, length, options, block_offset, block_size, offset);
 	return out;
 }

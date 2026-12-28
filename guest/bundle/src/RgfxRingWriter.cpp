@@ -246,6 +246,22 @@ void RgfxRingWriter::setBatch(RgfxForwardBatch post, uint32_t max_bytes, uint64_
 	m_later = std::move(later);
 }
 
+uint32_t RgfxRingWriter::postTilePair(const void *pair, uint32_t size)
+{
+	if (!m_later || answers() || size > m_later->maxBytes || !flushLater())
+		return 0;
+	storeFence();
+	return m_later->post(m_later->context, pair, size);
+}
+
+bool RgfxRingWriter::prepareTileGrant()
+{
+	if (!m_later || answers() || !flushLater())
+		return false;
+	storeFence();
+	return true;
+}
+
 bool RgfxRingWriter::postLater(uint32_t type, const void *message, uint32_t size)
 {
 	RgfxRingLater *later = m_later.get();

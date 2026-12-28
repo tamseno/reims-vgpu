@@ -256,6 +256,23 @@ struct RgfxCreated {
 	uint32_t queueFlags = 0;
 };
 
+/// Per-creation state, never shared between calls. A nonzero made.obj_id
+/// means the kext attempted the two creates after its grant.
+class RgfxSerializer;
+struct RgfxTiledCreation {
+	RgfxSerializer *owner;
+	RgfxCreatorTextureMessage *tile;
+	uint32_t options;
+	RgfxCreated made;
+};
+
+struct RgfxTiledOffer {
+	RgfxBufferOverPages buffer;
+	RgfxCreatorTextureMessage first;
+};
+static_assert(sizeof(RgfxTiledOffer) == sizeof(RgfxBufferOverPages) +
+                                          sizeof(RgfxCreatorTextureMessage));
+
 /// A rasterization rate map's descriptor (MTLRasterizationRateMapDescriptor) as RATE_MAP_CREATE
 /// and RATE_MAP_RESET carry it: its screen size, its private mutability where set, and its layers
 /// from index 0, each its sample counts and its samples, horizontal then vertical.
@@ -407,6 +424,16 @@ public:
 	/// once, before the first texture; off by default, and then each message goes as before it.
 	void setCarriesTextureCreator(bool carries) { m_textureCreator = carries; }
 	bool carriesTextureCreator() const { return m_textureCreator; }
+	void setTilePairs(bool on) { m_tilePairs = on; }
+	bool reserveTileGrant(uint64_t length, const RgfxTiledCreation &request,
+	                      RgfxTiledOffer &offer);
+	void finishTileGrant(const RgfxTiledOffer &offer, uint32_t posted, uint64_t address,
+	                     RgfxTiledCreation &request);
+	bool tilePairs() const
+	{
+		return m_tilePairs && m_textureCreator && !m_pagesLater && m_control.batches() &&
+		       !m_control.answers();
+	}
 	/// Whether the host makes rasterization rate maps (createRateMap, resetRateMap and
 	/// queryRateMap): it took RGFX_FEATURE_RATE_MAPS. Set once, before the first map; off by
 	/// default.
@@ -563,7 +590,8 @@ public:
 	/// or the buffer's end would wrap.
 	RgfxCreated createBufferOverPagesAt(uint64_t length, uint32_t options, uint64_t block_offset,
 	                                    uint64_t block_size, uint64_t offset,
-	                                    uint64_t gpu_address);
+	                                    uint64_t gpu_address,
+	                                    RgfxCreatorTextureMessage *tile = nullptr);
 
 	/// createBufferOverPages at the host's address (RGFX_FEATURE_IMPORT_ADDRESSES_LATER, whose
 	/// block's answer carries none), with no pick: its message names `gpu_address` 0, which the
@@ -1054,6 +1082,7 @@ private:
 	EventTakeFn m_eventTake = nullptr;
 	bool m_privateRenderState = false;
 	bool m_textureCreator = false;
+	bool m_tilePairs = false;
 	bool m_asksManagedPlace = false;
 	bool m_rateMaps = false;
 	bool m_managedAtCopy = false;

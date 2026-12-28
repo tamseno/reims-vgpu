@@ -121,6 +121,7 @@ constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
 
 class RgfxAccelerator;
 class RgfxAcceleratorUserClient;
+struct RgfxTiledGrant;
 struct RgfxSurfaceEntry;
 // How a SURFACE_PAGES naming a block's pages ended (RgfxSurfaceBlocks.hpp).
 enum RgfxPagesNaming : uint32_t;
@@ -595,7 +596,7 @@ public:
 	// its release is answered OK, or once freeBlocks frees it after the owner's close.
 	IOReturn pagesBlock(RgfxAcceleratorUserClient *owner, UInt32 context, task_t task,
 	                    UInt64 address, UInt64 length, UInt64 how, UInt64 *offset,
-	                    UInt64 *size, UInt64 *gpuAddress);
+	                    UInt64 *size, UInt64 *gpuAddress, RgfxTiledGrant *tile = nullptr);
 	// A chunked pages block (kRgfxAccelMethodPagesChunked) of `owner` of context `context`: the
 	// `length` bytes of the kext's own chunks, mapped into `task` at `*address`, and the block of
 	// their runs, its offset and size. The block holds the chunks and their mapping: freeBlock
@@ -850,7 +851,7 @@ private:
 	IOReturn pagesBlockOver(RgfxAcceleratorUserClient *owner, UInt32 context,
 	                        IOMemoryDescriptor *md, UInt64 length, void *wired, UInt64 *offset,
 	                        UInt64 *size, UInt32 flags, UInt64 *gpuAddress,
-	                        bool writableMake = false);
+	                        bool writableMake = false, RgfxTiledGrant *tile = nullptr);
 	// The new deferred block of entry `e`, pending, held by its asker of context `context` alone,
 	// `total` bytes with its runs' room, its surface laid out as `layout`: makes its surface's
 	// device cache and reads the surface (rgfxSurfaceLocksDefer); fresh, asks the host to defer

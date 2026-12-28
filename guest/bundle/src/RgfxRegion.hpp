@@ -56,6 +56,8 @@
 
 #include "reims_graphics_wire.h"
 
+struct RgfxTiledCreation;
+
 class RgfxRegion {
 public:
 	/// A block handed out of the region. `offset` is its place in the region (always
@@ -301,6 +303,10 @@ public:
 	                             uint32_t how, uint64_t *offset, uint64_t *size,
 	                             uint64_t *gpuAddress);
 	void setPagesBlockSource(PagesBlockFn acquire, void *context);
+	using TiledPagesFn = bool (*)(void *context, const void *address, uint64_t length,
+	                              uint64_t floor, uint64_t limit, uint64_t *offset,
+	                              uint64_t *size, uint64_t *gpuAddress, RgfxTiledCreation &tile);
+	void setTiledPagesSource(TiledPagesFn acquire) { m_tiledPages = acquire; }
 
 	/// Whether a pages block source is set.
 	bool hasPagesBlocks() const { return m_pagesBlock != nullptr; }
@@ -378,7 +384,7 @@ public:
 	/// asked read-only with why not (kPagesWhyShift; RGFX_PAGES_WHY_REFUSED for the kext's
 	/// refusal).
 	Block acquirePages(const void *address, uint64_t length, bool writable,
-	                   uint32_t join = kPagesOwn);
+	                   uint32_t join = kPagesOwn, RgfxTiledCreation *tile = nullptr);
 
 	/// How many times acquirePages found a joinable block for the bytes asked whose memory is
 	/// other memory now, which it then joined no longer (a diagnostic).
@@ -435,6 +441,7 @@ private:
 	SurfacePagesLookFn m_pagesLook = nullptr; // the one that looks at the pages, where set
 	uint64_t m_pagesAlignment = 0;
 	void *m_pagesContext = nullptr;
+	TiledPagesFn m_tiledPages = nullptr;
 	PagesBlockFn m_pagesBlock = nullptr; // the pages block source, where set (the kext)
 	void *m_pagesBlockContext = nullptr;
 	bool m_unchangingPages = false; // unchangingPages()

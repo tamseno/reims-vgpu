@@ -148,6 +148,18 @@ const RgfxTextureShareLink *_Nullable rgfxOfferedTextureShare(uint64_t kextFeatu
                                         device:(nullable id<MTLDevice>)device
                                     serializer:(nullable RgfxSerializer *)serializer;
 
+/// Wrap a texture already posted over this same buffer.
++ (nullable instancetype)rgfxWrapBufferTexture:(uint64_t)objId
+                                    resourceId:(uint64_t)resourceId
+                                          desc:(const RgfxTextureDescriptor &)desc
+                                    descriptor:(MTLTextureDescriptor *)descriptor
+                                        buffer:(RgfxResource<MTLBuffer> *)buffer
+                                        offset:(uint64_t)offset
+                                   bytesPerRow:(uint64_t)bytesPerRow
+                                       creator:(uint32_t)creator
+                                        device:(nullable id<MTLDevice>)device
+                                    serializer:(RgfxSerializer *)serializer;
+
 /// As textureWithDescriptor:buffer:offset:bytesPerRow:device:serializer:, by Metal's linear form
 /// (newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:), which takes a 2D array:
 /// serialises an `RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER` carrying `bytesPerImage`.

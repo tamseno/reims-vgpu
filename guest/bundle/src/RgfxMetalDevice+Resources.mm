@@ -22,6 +22,7 @@
 
 #include "RgfxObjectModel.hpp" // RGFX_OBJ_NONE
 #include "RgfxRegion.hpp"
+#include <objc/runtime.h>
 #include "RgfxSerializer.hpp"
 
 #import <objc/message.h>
@@ -33,6 +34,43 @@
 #include <string>
 
 namespace {
+
+// A strict subset of the buffer's ordinary tiled creator. Unrecognized storage,
+// custom descriptors and out-of-range requests take the full validation path.
+// This copies descriptor metadata only. Every memory access uses the real pages.
+MTLTextureDescriptor *pairDescriptor(MTLTextureDescriptor *descriptor, NSUInteger length,
+                                     NSUInteger offset, NSUInteger pitch, id<MTLDevice> device)
+{
+	static Class ordinary = object_getClass([MTLTextureDescriptor new]);
+	if (ordinary == Nil || object_getClass(descriptor) != ordinary ||
+	    descriptor.textureType != MTLTextureType2D ||
+	    descriptor.pixelFormat != MTLPixelFormatBGRA8Unorm)
+		return nil;
+	// Only prevalidate descriptors that cannot trigger Metal's assertion.
+	// Every other descriptor still waits for a successful buffer creation
+	// before the original creation path validates it.
+	const NSUInteger width = descriptor.width, height = descriptor.height;
+	const NSUInteger levels = descriptor.mipmapLevelCount;
+	constexpr NSUInteger usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+	                             MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+	if (width == 0 || width > 16384 || height == 0 || height > 16384 ||
+	    descriptor.depth != 1 || descriptor.arrayLength != 1 || descriptor.sampleCount != 1 ||
+	    (descriptor.usage & ~usage) != 0 || levels == 0 || levels > 15 ||
+	    ((width | height) >> (levels - 1)) == 0)
+		return nil;
+	const MTLStorageMode storage = descriptor.storageMode;
+	if (storage != MTLStorageModeShared && storage != MTLStorageModeManaged &&
+	    storage != MTLStorageModePrivate)
+		return nil;
+	const NSUInteger row = width * 4;
+	if (pitch < row || offset > length || row > length - offset ||
+	    height - 1 > (length - offset - row) / pitch)
+		return nil;
+	rgfxEndAtInvalidTextureDescriptor(descriptor, device);
+	MTLTextureDescriptor *copy = [descriptor copy];
+	copy.storageMode = MTLStorageModeShared;
+	return copy;
+}
 
 // A nil the device's creator `creator` answers for `cause`, asked for `asked` (rgfxNoteNil).
 void noteNil(const char *creator, const char *cause, const std::string &asked)
@@ -382,10 +420,78 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 	}
 	const MTLResourceOptions options =
 	    (descriptor.resourceOptions & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
-	id<MTLBuffer> buffer = [self newBufferWithBytesNoCopy:bytes
-	                                               length:length
-	                                              options:options
-	                                          deallocator:deallocator];
+	RgfxSerializer *serializer = [self serializer];
+	MTLTextureDescriptor *tile = nil;
+	if (serializer && serializer->tilePairs() && deallocator == nil && bytes != nullptr &&
+	    length > 0 && length <= 65536)
+		tile = pairDescriptor(descriptor, length, offset, bytesPerRow, self);
+	RgfxCreatorTextureMessage first = {};
+	id<MTLBuffer> buffer;
+	if (tile != nil) {
+		first.creator.creator = RGFX_TEXTURE_CREATOR_TILED;
+		first.creator.descriptor_storage_mode = static_cast<uint16_t>(descriptor.storageMode);
+		first.texture.offset = offset;
+		first.texture.bytes_per_row = bytesPerRow;
+		first.texture.desc = rgfxTextureDescriptorFromMTL(tile);
+		buffer = [RgfxBuffer bufferWithBytesNoCopy:bytes
+		                                    length:length
+		                                   options:options
+		                               deallocator:nil
+		                                 maxLength:[self maxBufferLength]
+		                                    region:[self region]
+		                                     slabs:[self slabs]
+		                                    device:self
+		                                serializer:serializer
+		                                      tile:&first];
+		buffer = RgfxCounted(self, buffer);
+	} else {
+		buffer = [self newBufferWithBytesNoCopy:bytes
+		                                 length:length
+		                                options:options
+		                            deallocator:deallocator];
+	}
+	if (first.texture.buffer_obj_id != 0) {
+		// The kext posted the first message. A missing second one is a failed
+		// texture create. The real buffer releases its block in the usual order.
+		const auto &posted = first.texture;
+		if (posted.resource_id == 0) {
+			noteNil(creator, "the texture's post failed", textureAsked(descriptor));
+			return nil;
+		}
+		RgfxBuffer *under = (RgfxBuffer *)buffer;
+		RgfxTexture *made = nil;
+		if (under != nil && [under rgfxObjId] == posted.buffer_obj_id) {
+			RgfxEndDrawCopies(under);
+			made = [RgfxTexture rgfxWrapBufferTexture:posted.obj_id
+			                               resourceId:posted.resource_id
+			                                     desc:posted.desc
+			                               descriptor:tile
+			                                   buffer:under
+			                                   offset:offset
+			                              bytesPerRow:bytesPerRow
+			                                  creator:RGFX_TEXTURE_CREATOR_TILED
+			                                   device:self
+			                               serializer:serializer];
+		}
+		if (made == nil) {
+			const uint64_t idToRelease = posted.resource_id;
+			// The buffer must outlive even a refused texture destroy.
+			serializer->destroy(posted.obj_id, [serializer, idToRelease, backing = under] {
+				(void)backing; // The callback owns the hold through retirement.
+				serializer->releaseResourceId(idToRelease);
+			}, true);
+			noteNil(creator, "no texture wrapper", textureAsked(descriptor));
+		} else {
+			// Like the regular tiled creator, report the first one only. This
+			// distinguishes an actual 2/2 post from a guard falling back.
+			static std::once_flag logged;
+			std::call_once(logged, [&] {
+				rgfxLogLine(@"RGFX: paired tiled texture posted 2/2 (%u x %u, %u levels)",
+				            posted.desc.width, posted.desc.height, posted.desc.mipmap_level_count);
+			});
+		}
+		return made;
+	}
 	if (![(id)buffer isKindOfClass:[RgfxBuffer class]]) {
 		noteNil(creator, "no buffer over the bytes", textureAsked(descriptor));
 		return nil;

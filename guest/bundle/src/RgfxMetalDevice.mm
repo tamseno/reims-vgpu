@@ -788,6 +788,43 @@ bool rgfxKextPagesBlock(void *context, const void *address, uint64_t length, uin
 	return true;
 }
 
+// A fresh writable small tile. The allocation, the checked pages ACK,
+// and the grant stay in the original call. Only addresses the kext obtained
+// itself are substituted into the two commands sent with the grant.
+bool rgfxKextTiledPages(void *context, const void *address, uint64_t length,
+                        uint64_t floor, uint64_t limit, uint64_t *offset, uint64_t *size,
+                        uint64_t *gpuAddress, RgfxTiledCreation &tile)
+{
+	auto *link = static_cast<RgfxKextLink *>(context);
+	RgfxTiledOffer offer = {};
+	if (!(link->kextFeatures & kRgfxKextFeatureTiledGrant) || !link->serializer ||
+	    !rgfxRoomToWire(length) || !link->serializer->reserveTileGrant(length, tile, offer))
+		return rgfxKextPagesBlock(context, address, length, RgfxRegion::kPagesWritable,
+		                          offset, size, gpuAddress);
+	const uint64_t in[5] = {reinterpret_cast<uintptr_t>(address), length, kRgfxPagesWritable,
+	                        floor, limit};
+	uint64_t out[4] = {};
+	uint32_t outCount = 4;
+	const kern_return_t kr =
+	    IOConnectCallMethod(link->conn, kRgfxAccelMethodPagesBlock, in, 5, &offer, sizeof(offer),
+	                        out, &outCount, nullptr, nullptr);
+	if (kr != KERN_SUCCESS || outCount != 4) {
+		link->serializer->finishTileGrant(offer, 0, 0, tile);
+		*size = kr == kIOReturnCannotWire ? RgfxRegion::kPagesCannotWire : 0;
+		return false;
+	}
+	*offset = out[0];
+	*size = out[1];
+	*gpuAddress = out[2];
+	const uint32_t posted = rgfxKextBatchPosted(link, out[3]);
+	link->serializer->finishTileGrant(offer, posted, *gpuAddress, tile);
+	if (posted == 3) {
+		static std::once_flag logged;
+		std::call_once(logged, [] { rgfxLogLine(@"RGFX: tiled grant posted 3/3"); });
+	}
+	return true;
+}
+
 // The region's chunked pages source (RgfxRegion::setChunkedPagesSource): the kext's chunks and
 // their pages block (kRgfxAccelMethodPagesChunked), false where it makes none, for any reason.
 bool rgfxKextPagesChunked(void *context, uint64_t length, uint8_t **bytes, uint64_t *offset,
@@ -1409,6 +1446,8 @@ RGFX_LOG_UNRECOGNIZED
 		_region->setPagesPage((_caps.features() & RGFX_FEATURE_PAGES_16K) != 0 ? 0x4000 : 0x1000);
 #endif
 		_region->setPagesBlockSource(&rgfxKextPagesBlock, connContext);
+		if ((_caps.kextFeatures() & kRgfxKextFeatureTiledGrant) != 0)
+			_region->setTiledPagesSource(&rgfxKextTiledPages);
 		// Read-only memory that cannot change, which the host reads once, where it took the
 		// feature (RgfxFilePages.hpp); it offers it with READ_ONLY_PAGES.
 		_region->setUnchangingPages(
@@ -1472,6 +1511,9 @@ RGFX_LOG_UNRECOGNIZED
 	// Buffers over pages blocks at the host's address, asked where it is read, where the host
 	// answers a block before its view has one (RgfxBuffer's bufferOverPagesOf).
 	_serializer->setPagesLater((_caps.features() & RGFX_FEATURE_IMPORT_ADDRESSES_LATER) != 0);
+#if defined(__x86_64__)
+	_serializer->setTilePairs((_caps.kextFeatures() & kRgfxKextFeatureTiledPair) != 0);
+#endif
 	// Shared events cross processes by their tokens, which the kext names their events by.
 	_shareLink.kext = &_link;
 	_shareLink.context = ctx[0];

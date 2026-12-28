@@ -60,6 +60,110 @@ inline bool rgfxSubmitRoutesQueueDestroy(uint32_t type)
 	return type == RGFX_CMD_OBJECT_DESTROY;
 }
 
+// The only run that may name a pages block. Its texture must name this
+// buffer, and both names must be the sender's. No change to the wire.
+struct RgfxTiledSubmit {
+	RgfxBufferOverPages buffer;
+	RgfxTextureFromBuffer texture;
+	RgfxTextureFromBufferCreator creator;
+};
+static_assert(__builtin_offsetof(RgfxTiledSubmit, texture) == sizeof(RgfxBufferOverPages));
+static_assert(__builtin_offsetof(RgfxTiledSubmit, creator) ==
+              sizeof(RgfxBufferOverPages) + RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET);
+static_assert(sizeof(RgfxTiledSubmit) ==
+              sizeof(RgfxBufferOverPages) + sizeof(RgfxTextureFromBuffer) +
+                  sizeof(RgfxTextureFromBufferCreator));
+
+inline bool rgfxTiledSubmitFields(const RgfxTiledSubmit &pair, uint32_t context,
+                                 bool beforeGrant)
+{
+	const auto &b = pair.buffer;
+	const auto &t = pair.texture;
+	return b.header.type == RGFX_CMD_BUFFER_OVER_PAGES && b.header.size == sizeof(b) &&
+	       t.header.type == RGFX_CMD_TEXTURE_FROM_BUFFER &&
+	       t.header.size == sizeof(t) + sizeof(pair.creator) &&
+	       (b.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) == context &&
+	       (t.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) == context &&
+	       b.obj_id != t.obj_id && t.buffer_obj_id == b.obj_id && t.resource_id != 0 &&
+	       (beforeGrant ? b.gpu_address == 0 && b.block_offset == 0 &&
+	                          b.block_size == 0 && b.offset == 0
+	                    : b.gpu_address != 0 && b.block_size != 0) &&
+	       b.length != 0 && b.length <= 65536 &&
+	       b.header.seqno == 0 && t.header.seqno == 0 &&
+	       pair.creator.creator == RGFX_TEXTURE_CREATOR_TILED && pair.creator.flags == 0;
+}
+
+// The same two creates in either call. A grant first validates the pair
+// without its addresses, and only the kext fills those in after the ACK.
+inline bool rgfxTiledSubmitValid(const RgfxTiledSubmit &pair, uint32_t context,
+                                bool beforeGrant = false)
+{
+	const auto &b = pair.buffer;
+	const auto &t = pair.texture;
+	const auto &d = t.desc;
+	// MTLPixelFormatBGRA8Unorm, MTLTextureType2D and Shared storage.
+	// The guest's original Metal validation still runs on the creating device.
+	if (!rgfxTiledSubmitFields(pair, context, beforeGrant) || b.obj_id == 0 ||
+	    t.obj_id == 0 || (b.options & ~0x30fu) != 0 || b.reserved_44 != 0 ||
+	    pair.creator.descriptor_storage_mode > 2 ||
+	    d.pixel_format != 80 || d.texture_type != 2 || (d.options & 0xf0u) != 0 ||
+	    (d.usage & ~0x17u) != 0 || d.reserved_2c != 0 || d.depth != 1 ||
+	    d.array_length != 1 || d.sample_count != 1 || d.width == 0 || d.width > 16384 ||
+	    d.height == 0 || d.height > 16384 || d.mipmap_level_count == 0 ||
+	    d.mipmap_level_count > 15 || ((d.width | d.height) >> (d.mipmap_level_count - 1)) == 0)
+		return false;
+	const uint64_t length = b.length, row = 4ull * d.width;
+	return t.bytes_per_row >= row && t.offset <= length && row <= length - t.offset &&
+	       d.height - 1 <= (length - t.offset - row) / t.bytes_per_row;
+}
+
+// The guest's existing three wire records only. The caller supplies the two
+// creates without addresses, never a grant, a physical run or a block name.
+struct RgfxTiledGrant {
+	RgfxBlockGrant grant;
+	RgfxTiledSubmit pair;
+	uint64_t floor, limit, byteInPage;
+	uint32_t posted;
+};
+static_assert(__builtin_offsetof(RgfxTiledGrant, pair) == sizeof(RgfxBlockGrant));
+
+inline bool rgfxTiledGrantOffered(uint64_t word)
+{
+#if defined(__x86_64__)
+	return (word & RGFX_FEATURE_IMPORT_ADDRESSES) != 0 &&
+	       (word & RGFX_FEATURE_IMPORT_ADDRESSES_LATER) == 0;
+#else
+	(void)word;
+	return false;
+#endif
+}
+
+inline bool rgfxTiledGrantTemplate(const RgfxTiledGrant &g, uint32_t ctx, uint64_t length)
+{
+	return g.floor <= g.limit && g.byteInPage < 4096 && g.pair.buffer.length == length &&
+	       rgfxTiledSubmitValid(g.pair, ctx, true);
+}
+
+inline bool rgfxTiledGrantAt(RgfxTiledGrant &g, uint32_t ctx, uint64_t at, uint64_t size,
+                             uint64_t base, uint64_t wired)
+{
+	auto &b = g.pair.buffer;
+	if (base == 0 || size == 0 || at < g.floor || at > g.limit || size > g.limit - at ||
+	    g.byteInPage > wired || b.length > wired - g.byteInPage ||
+	    g.byteInPage > UINT64_MAX - base || b.length > UINT64_MAX - base - g.byteInPage)
+		return false;
+	g.grant.header = {RGFX_CMD_BLOCK_GRANT, sizeof(g.grant), 0};
+	g.grant.context = ctx;
+	g.grant.offset = at;
+	g.grant.size = size;
+	b.block_offset = at;
+	b.block_size = size;
+	b.offset = g.byteInPage;
+	b.gpu_address = base + g.byteInPage;
+	// Only the buffer's location changed in the checked private template.
+	return rgfxTiledSubmitFields(g.pair, ctx, false);
+}
+
 // The size of a message of `type` kRgfxAccelMethodSubmitBatch takes, 0 for a type it does not
 // take: an OBJECT_DESTROY; the creates no one waits for that name no block, a BUFFER_CREATE (a
 // buffer the device makes, at a GPU address the bundle picked), a BUFFER_AT_OFFSET

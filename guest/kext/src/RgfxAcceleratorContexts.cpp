@@ -67,6 +67,7 @@
 #include "RgfxLatency.hpp"
 #include "RgfxBlockZero.hpp"
 #include "RgfxPagesBlock.hpp"
+#include "RgfxSubmitGate.hpp"
 #include "RgfxIdChunks.hpp"
 #include "RgfxTrace.hpp"
 #include "RgfxReleaseTable.hpp"
@@ -3523,7 +3524,8 @@ IOReturn RgfxAccelerator::postPages(UInt32 context, UInt64 offset, UInt64 total,
 
 IOReturn RgfxAccelerator::pagesBlock(RgfxAcceleratorUserClient *client, UInt32 context,
                                      task_t task, UInt64 address, UInt64 length, UInt64 how,
-                                     UInt64 *offset, UInt64 *size, UInt64 *gpuAddress)
+                                     UInt64 *offset, UInt64 *size, UInt64 *gpuAddress,
+                                     RgfxTiledGrant *tile)
 {
 	if (!contextLock)
 		return kIOReturnNotReady;
@@ -3591,9 +3593,14 @@ IOReturn RgfxAccelerator::pagesBlock(RgfxAcceleratorUserClient *client, UInt32 c
 		md->release();
 		return kIOReturnNotPermitted;
 	}
+	// Only read-only memory outside WindowServer can carry REFUSABLE.
+	// Query the live MMIO register only where this bit can affect the result.
+	const bool server = client->isWindowServer();
+	const uint32_t ext =
+	    !server && (wiring.flags & RGFX_SURFACE_PAGES_READ_ONLY) ? featureExt() : 0;
 	return pagesBlockOver(client, context, md, range.length, md, offset, size,
-	                      rgfxPagesFlagsSent(wiring.flags, client->isWindowServer(), featureExt()),
-	                      gpuAddress, writableMake);
+	                      rgfxPagesFlagsSent(wiring.flags, server, ext), gpuAddress, writableMake,
+	                      tile);
 }
 
 IOReturn RgfxAccelerator::pagesChunked(RgfxAcceleratorUserClient *client, UInt32 context,
@@ -3659,7 +3666,8 @@ IOReturn RgfxAccelerator::pagesChunked(RgfxAcceleratorUserClient *client, UInt32
 IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt32 context,
                                          IOMemoryDescriptor *md, UInt64 length, void *wired,
                                          UInt64 *offset, UInt64 *size, UInt32 flags,
-                                         UInt64 *gpuAddress, bool writableMake)
+                                         UInt64 *gpuAddress, bool writableMake,
+                                         RgfxTiledGrant *tile)
 {
 	auto segment = [md](uint64_t at, uint64_t *bytes) -> uint64_t {
 		IOByteCount n = 0;
@@ -3667,9 +3675,16 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 		*bytes = n;
 		return phys;
 	};
-	const uint32_t count = rgfxPagesRuns(length, segment, nullptr, 0);
+	// A 64 KiB range can straddle seventeen 4 KiB pages. Keep the runs of this
+	// already wired descriptor for the copy to its block, just until that copy.
+	// Longer or unusually fragmented ranges use the full counting path.
+	constexpr uint32_t small = 17;
+	RgfxPageRun local[small];
+	const uint32_t listed =
+	    length <= small * 4096ull ? rgfxPagesRuns(length, segment, local, small) : 0;
+	const uint32_t count = listed ? listed : rgfxPagesRuns(length, segment, nullptr, 0);
 	uint64_t firstBytes = 0;
-	const UInt64 first = segment(0, &firstBytes);
+	const UInt64 first = listed ? local[0].address : segment(0, &firstBytes);
 	if (!count) {
 		unwire(wired);
 		if (writableMake) {
@@ -3706,7 +3721,12 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 	bool written = false;
 	IOMemoryMap *own = nullptr;
 	if (auto *runs = static_cast<RgfxPageRun *>(writeBackSpan(region, at, bytes, &own))) {
-		written = rgfxPagesRuns(length, segment, runs, count) == count;
+		if (listed) {
+			memcpy(runs, local, listed * sizeof(*runs));
+			written = true;
+		} else {
+			written = rgfxPagesRuns(length, segment, runs, count) == count;
+		}
 		if (own)
 			own->release();
 	}
@@ -3729,8 +3749,24 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 		unwire(dropped);
 		return status == RGFX_STATUS_NO_MEMORY ? kIOReturnCannotWire : kIOReturnUnsupported;
 	}
-	if (r == kIOReturnSuccess)
+	// The device has answered SURFACE_PAGES. Its actual address and the
+	// kext's actual allocation are now known. Keep this ask and the block's
+	// original pin through all three records. No waits under contextLock.
+	if (r == kIOReturnSuccess && tile && writableMake &&
+	    flags == RGFX_SURFACE_PAGES_PRIVATE && !surfaceHold() &&
+	    rgfxTiledGrantAt(*tile, context, at, bytes, viewAddress, length)) {
+		UInt32 posted = 0;
+		r = postRun(0, tile, 0, 3, &posted);
+		tile->posted = posted;
+		// If the grant went, the process owns the block even where one
+		// create did not go. Return the exact prefix for retirement there.
+		if (posted != 0)
+			r = kIOReturnSuccess;
+		else if (r == kIOReturnSuccess)
+			r = kIOReturnNoResources;
+	} else if (r == kIOReturnSuccess) {
 		r = tellBlock(RGFX_CMD_BLOCK_GRANT, context, at, bytes);
+	}
 	IOLockLock(contextLock);
 	rgfxBlockUnpin(blockTable, pin);
 	// Pages not answered, or a grant not posted: the device may have a view of the pages, so the

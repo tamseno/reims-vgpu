@@ -514,6 +514,29 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
                                device:(id<MTLDevice>)device
                            serializer:(RgfxSerializer *)serializer
 {
+	return [self bufferWithBytesNoCopy:pointer
+	                            length:length
+	                           options:options
+	                       deallocator:deallocator
+	                         maxLength:maxLength
+	                            region:region
+	                             slabs:slabs
+	                            device:device
+	                        serializer:serializer
+	                              tile:nullptr];
+}
+
++ (instancetype)bufferWithBytesNoCopy:(void *)pointer
+                               length:(NSUInteger)length
+                              options:(MTLResourceOptions)options
+                          deallocator:(void (^)(void *, NSUInteger))deallocator
+                            maxLength:(NSUInteger)maxLength
+                               region:(RgfxRegion *)region
+                                slabs:(RgfxSlabs *)slabs
+                               device:(id<MTLDevice>)device
+                           serializer:(RgfxSerializer *)serializer
+                                 tile:(RgfxCreatorTextureMessage *)tile
+{
 	if (maxLength != 0 && length > maxLength)
 		return nil;
 	RgfxBuffer *buffer = [RgfxBuffer bufferOverBytes:pointer
@@ -523,7 +546,8 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
 	                                          region:region
 	                                           slabs:slabs
 	                                          device:device
-	                                      serializer:serializer];
+	                                      serializer:serializer
+	                                             tile:tile];
 	if (buffer != nil) {
 		buffer->_allocatedSize = rgfxPagesSpanned(buffer->_contents, length);
 		buffer->_noCopy = YES;
@@ -540,6 +564,7 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
                           slabs:(RgfxSlabs *)slabs
                          device:(id<MTLDevice>)device
                      serializer:(RgfxSerializer *)serializer
+                            tile:(RgfxCreatorTextureMessage *)tile
 {
 	if (length == 0 || !rgfxCpuStorage(options) || region == nullptr || slabs == nullptr ||
 	    serializer == nullptr)
@@ -590,9 +615,14 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
 		                                        deallocator:appDeallocator
 		                                             region:region
 		                                             device:device
-		                                         serializer:serializer];
+		                                         serializer:serializer
+	                                             tile:tile];
 		if (inPlace != nil)
 			return inPlace;
+		// A posted buffer whose paired texture failed is not a refused buffer.
+		// It was retired below. A shadow would post the pair a second time.
+		if (tile != nullptr && tile->texture.buffer_obj_id != 0)
+			return nil;
 		// The guest has too little memory left to wire, or the host too little for its copy: nil,
 		// as Metal answers a buffer it cannot place. A shadow would take the bytes again.
 		if (cannotWire) {
@@ -693,10 +723,16 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
                            region:(RgfxRegion *)region
                            device:(id<MTLDevice>)device
                        serializer:(RgfxSerializer *)serializer
+                            tile:(RgfxCreatorTextureMessage *)tile
 {
 	const MTLResourceOptions hostOptions = writable ? options : options | kBit24;
 	const uint32_t join = (hostOptions & kBit24) != 0 ? kPagesJoinBit24 : kPagesJoin;
-	RgfxRegion::Block block = region->acquirePages(pointer, length, writable, join);
+	RgfxTiledCreation request = {serializer, tile, static_cast<uint32_t>(hostOptions), {}};
+	const bool offer = tile && writable && appDeallocator == nil &&
+	                   (hostOptions & (MTLResourceStorageModeMask | kBit24)) == 0 &&
+	                   serializer->tilePairs();
+	RgfxRegion::Block block =
+	    region->acquirePages(pointer, length, writable, join, offer ? &request : nullptr);
 	*cannotWire = !block.ok && block.cannotWire;
 	if (!block.ok)
 		return nil;
@@ -718,18 +754,29 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
 	const bool later = serializer->pagesLater();
 	const bool hostAddress = later || block.gpuAddress != 0;
 	RgfxCreated created =
-	    later ? serializer->createBufferOverPagesLater(length, static_cast<uint32_t>(overPages),
+	    request.made.obj_id != 0 ? request.made
+	    : later ? serializer->createBufferOverPagesLater(length, static_cast<uint32_t>(overPages),
 	                                                   block.offset, block.size, offset)
 	    : block.gpuAddress != 0
 	        ? serializer->createBufferOverPagesAt(length, static_cast<uint32_t>(overPages),
 	                                              block.offset, block.size, offset,
-	                                              block.gpuAddress)
+	                                              block.gpuAddress,
+	                                              writable && !managed && appDeallocator == nil && !(hostOptions & kBit24)
+	                                                  ? tile : nullptr)
 	        : serializer->createBufferOverPages(length, static_cast<uint32_t>(overPages),
 	                                            block.offset, block.size, offset);
 	const uint64_t at = block.offset;
 	if (created.obj_id == 0 || serializer->refused(created)) {
 		region->leavePages(at);
 		region->release(at); // no buffer lies over the block
+		return nil;
+	}
+	// A short pair posted only the backing buffer. It never acquired an
+	// Objective-C owner. End its joinable life before its destroy, and do not
+	// release its pages until the destroy actually reaches the ring.
+	if (tile != nullptr && tile->texture.buffer_obj_id != 0 && tile->texture.resource_id == 0) {
+		region->leavePages(at);
+		serializer->destroy(created.obj_id, [region, at] { region->release(at); }, true);
 		return nil;
 	}
 	// A Managed one's CPU copy: the Shared buffer over the pages, destroyed once the Managed
@@ -792,6 +839,19 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
 	                                            serializer:serializer];
 	if (buffer == nil) {
 		region->leavePages(at);
+		if (tile != nullptr && tile->texture.buffer_obj_id != 0) {
+			// The two creates went, but no wrapper can retire either object.
+			// Drop the texture first, and only release the block after the
+			// buffer's destroy, including when either post has to be retried.
+			const uint64_t bufferId = created.obj_id;
+			const uint64_t resource = tile->texture.resource_id;
+			serializer->destroy(tile->texture.obj_id, [serializer, region, at, bufferId, resource] {
+				serializer->releaseResourceId(resource);
+				serializer->destroy(bufferId, [region, at] { region->release(at); }, true);
+			}, true);
+			// Let the regular shadow fallback create its own buffer and texture.
+			tile->texture = {};
+		}
 		return nil;
 	}
 	// The host's address of the block's view is the block's, not the process's to give back; a

@@ -255,7 +255,7 @@ bool rgfxPagesIdentity(const void *address, uint64_t length, std::vector<uint64_
 }
 
 RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length, bool writable,
-                                           uint32_t join)
+                                           uint32_t join, RgfxTiledCreation *tile)
 {
 	Block out = {};
 	if (m_pagesBlock == nullptr)
@@ -319,6 +319,12 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 			given = m_pagesBlock(m_pagesBlockContext, address, length, readOnly, &offset, &size,
 			                     &gpuAddress);
 		}
+	} else if (writable && tile && m_tiledPages) {
+		// Both identity checks are unchanged. This path runs only after a
+		// miss, with no pages lock held. The kext checks the very same bounds
+		// as below before it may issue any create.
+		given = m_tiledPages(m_pagesBlockContext, address, length, m_floor, m_size,
+		                     &offset, &size, &gpuAddress, *tile);
 	} else {
 		given = m_pagesBlock(m_pagesBlockContext, address, length, how, &offset, &size,
 		                     &gpuAddress);

@@ -1588,9 +1588,32 @@ bool rgfxShadersReadBorders(void)
 		                    [serializer, resourceId] { serializer->releaseResourceId(resourceId); });
 		return nil;
 	}
-	RgfxTexture *t = [[RgfxTexture alloc] initWithObjId:created.obj_id
+	return [self rgfxWrapBufferTexture:created.obj_id
+	                       resourceId:created.resource_id
+	                             desc:desc
+	                       descriptor:descriptor
+	                           buffer:buffer
+	                           offset:offset
+	                      bytesPerRow:bytesPerRow
+	                          creator:creator
+	                           device:device
+	                       serializer:serializer];
+}
+
++ (instancetype)rgfxWrapBufferTexture:(uint64_t)objId
+                                    resourceId:(uint64_t)resourceId
+                                          desc:(const RgfxTextureDescriptor &)desc
+                                    descriptor:(MTLTextureDescriptor *)descriptor
+                                        buffer:(RgfxResource<MTLBuffer> *)buffer
+                                        offset:(uint64_t)offset
+                                   bytesPerRow:(uint64_t)bytesPerRow
+                                       creator:(uint32_t)creator
+                                        device:(id<MTLDevice>)device
+                                    serializer:(RgfxSerializer *)serializer
+{
+	RgfxTexture *t = [[RgfxTexture alloc] initWithObjId:objId
 	                                         gpuAddress:0
-	                                         resourceId:created.resource_id
+	                                         resourceId:resourceId
 	                                         descriptor:desc
 	                                             device:device
 	                                         serializer:serializer];

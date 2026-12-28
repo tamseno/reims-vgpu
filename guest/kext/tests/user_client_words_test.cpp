@@ -338,6 +338,8 @@ static void features()
 		kRgfxKextFeaturePrivateHolds,
 		uint64_t(1) << 34, // not used
 		kRgfxKextFeaturePrivateMixes,
+		kRgfxKextFeatureTiledPair,
+		kRgfxKextFeatureTiledGrant,
 	};
 	for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++)
 		CHECK(bits[i] == uint64_t(1) << i);
@@ -433,6 +435,7 @@ static const Call kReleased[] = {
 };
 // This bundle's calls with more of both than those.
 static const Call kGrown[] = {
+	{kRgfxAccelMethodPagesBlock, 5, 4},
 	{kRgfxAccelMethodPrivateTake, 2, 3},
 };
 
@@ -475,6 +478,9 @@ static void callCounts()
 	// The counts between: a queue's flags need their output, a shared create its key.
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodQueueCreate, 7, 1));
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodQueueCreate, 6, 2));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodPagesBlock, 5, 3));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodPagesBlock, 3, 4));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodPagesBlock, 4, 4));
 	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSubmit, 2, 1));
 	// A publish with the surfaces its buffer writes: its seqno, and two words for each of 1 to 6,
 	// the most scalars a call has.
