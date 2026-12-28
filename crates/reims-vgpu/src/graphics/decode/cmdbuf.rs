@@ -242,7 +242,7 @@ use super::super::completion::{
 use super::super::standstill::{Committed, Standstill};
 use super::super::{present, rt_now};
 use super::commit_order::Until;
-use super::completions::{CompletionTurn, Completions, Post};
+use super::completions::{CompletionTurn, Completions};
 use super::early::{Early, Recording};
 use super::early_copy::EarlyCopy;
 use super::helpers::{Hand, Slots};
@@ -287,11 +287,12 @@ fn posted_behind(
     synced: Option<SyncLanding>,
     completed: bool,
     before: SyncsBefore,
-    end: Box<dyn FnOnce() + Send>,
+    end: impl FnOnce() + Send + 'static,
 ) {
     match synced {
-        Some(synced) => synced.then(completed, Box::new(move || before.then(end))),
-        None => before.then(end),
+        Some(synced) => synced.then(completed, Box::new(move || before.then(Box::new(end)))),
+        None if before.is_empty() => end(),
+        None => before.then(Box::new(end)),
     }
 }
 
@@ -1112,12 +1113,27 @@ pub(crate) struct Begun<P: Platform> {
 /// and its post at its decode ([`video::Landed`]), which posts its record.
 type TurnCell = Arc<Mutex<Option<CompletionTurn>>>;
 
+/// Only a decode that can finish ahead of its platform end has two contenders.
+enum EndTurn {
+    Owned(CompletionTurn),
+    Shared(TurnCell),
+}
+
+impl EndTurn {
+    fn take(self) -> Option<CompletionTurn> {
+        match self {
+            Self::Owned(turn) => Some(turn),
+            Self::Shared(cell) => cell.lock().take(),
+        }
+    }
+}
+
 /// What a command buffer's completion handler ends besides its record: its turn of its completion
 /// post ([`TurnCell`]), and, where it may post its completion at its decode, its decode's place
 /// among those completed ahead of their ends ([`super::surface_order::CompletedAhead`]) and what
 /// its end tells once that post is on its ring ([`BothDone`], [`super::AheadSinks::finished`]).
 struct Ending<P: Platform> {
-    turn: TurnCell,
+    turn: EndTurn,
     entry: Option<AheadEntry<P>>,
     after: Option<(Arc<BothDone>, FinishedSink)>,
 }
@@ -1127,7 +1143,7 @@ impl<P: Platform> Ending<P> {
     /// ahead.
     fn of(turn: CompletionTurn) -> Self {
         Ending {
-            turn: Arc::new(Mutex::new(Some(turn))),
+            turn: EndTurn::Owned(turn),
             entry: None,
             after: None,
         }
@@ -2173,7 +2189,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// (one taken before it), where it has one ([`super::lane`]), as a wait of its lane's job
     /// ([`Self::waiting`]).
     pub(crate) fn wait_turn(&self) {
-        if let Some(turn) = self.turn.borrow().as_ref() {
+        if let Some(turn) = self.turn.borrow().as_ref()
+            && !turn.is_next()
+        {
             turn.lane().waiting(|| turn.wait());
         }
     }
@@ -2962,20 +2980,21 @@ impl<P: Platform> GraphicsDecoder<P> {
         let after = (self.sinks.ahead.as_ref())
             .filter(|_| landed.is_some())
             .map(|sinks| (Arc::new(BothDone::default()), Arc::clone(&sinks.finished)));
-        let ending = Ending {
-            turn: Arc::new(Mutex::new(Some(turn))),
-            entry,
-            after,
+        let (turn, at_decode) = match &after {
+            Some((both, _)) => {
+                let shared = Arc::new(Mutex::new(Some(turn)));
+                let post = self.post_at_decode(
+                    cb_obj_id,
+                    seqno,
+                    (&shared, both),
+                    &line,
+                    scheduled.clone(),
+                );
+                (EndTurn::Shared(shared), Some(post))
+            }
+            None => (EndTurn::Owned(turn), None),
         };
-        let at_decode = (ending.after.as_ref()).map(|(both, _)| {
-            self.post_at_decode(
-                cb_obj_id,
-                seqno,
-                (&ending.turn, both),
-                &line,
-                scheduled.clone(),
-            )
-        });
+        let ending = Ending { turn, entry, after };
         // Register the submission and completion paths and commit: no scheduled or completed
         // handler, so the platform posts the buffer's records from the runtime's own threads, as
         // they tell of it, waking no handler thread; and none to submit where its records
@@ -3128,10 +3147,10 @@ impl<P: Platform> GraphicsDecoder<P> {
                 false => cb_complete(cb_obj_id, seqno, 0, 0, None),
             };
             kept.posted();
-            let post: Post = Box::new(move || match &sink {
+            let post = move || match &sink {
                 Some(sink) => sink(record, Box::new(move || both.came(None))),
                 None => both.came(None),
-            });
+            };
             turn.finish(Some(post));
         })
     }
@@ -3455,6 +3474,11 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// ([`Self::waiting`]). A reset of the device ends each wait but the turn's
     /// ([`super::commit_order::Cancel`]): the buffers it waits for may never be begun.
     fn wait_to_commit(&self) {
+        // These tickets only advance. Keep the lane's walking slot when no wait is due.
+        if self.may_commit_now() {
+            self.commit_after.borrow_mut().clear();
+            return;
+        }
         self.waiting(|| {
             self.wait_turn();
             let (sequencer, cancel) = (&self.shared.sequencer, &self.shared.commit_cancel);
@@ -3627,15 +3651,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             let completed = info.error.is_none();
             // Posted at its decode: the record is the guest's, or is on its way there in its turn,
             // and its buffer's work is done now. What waits for its end is told once both are.
-            let Some(turn) = turn.lock().take() else {
+            let Some(turn) = turn.take() else {
                 // Its synchronizes' staged copies land all the same.
                 if let Some(signals) = signals {
-                    posted_behind(
-                        synced,
-                        completed,
-                        before,
-                        Box::new(move || signals.finish()),
-                    );
+                    posted_behind(synced, completed, before, move || signals.finish());
                 }
                 drop(entry);
                 let both = after.as_ref().map(|(both, _)| Arc::clone(both));
@@ -3692,7 +3711,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             if finished != 0 {
                 trip::time(trip::Stage::Ours, finished - entered);
             }
-            let post: Post = Box::new(move || {
+            let post = move || {
                 if finished != 0 {
                     trip::since(trip::Stage::Order, finished);
                     trip::set_down(from, gpu_end);
@@ -3706,17 +3725,17 @@ impl<P: Platform> GraphicsDecoder<P> {
                 if finished != 0 {
                     trip::set_down(0, 0);
                 }
-            });
+            };
             // Posted once its synchronizes' staged copies, and those it completed behind, are in
             // the pages, on the caches' own threads, so a read of the pages after the completion
             // sees them.
-            let end = Box::new(move || {
+            let end = move || {
                 if let Some(signals) = signals {
                     signals.finish();
                 }
                 turn.finish(Some(post));
                 drop(entry);
-            });
+            };
             posted_behind(synced, completed, before, end);
         })
     }

@@ -155,6 +155,16 @@ fn select_target_period_ns(
     }
 }
 
+/// The display only offers a configured rate up to its own. Use the screen this
+/// window is on, even when another monitor supplies DWM's primary clock.
+fn gesture_period_ns(requested_mhz: Option<u32>, screen: std::time::Duration) -> u64 {
+    let panel = u64::try_from(screen.as_nanos()).unwrap_or(u64::MAX);
+    let requested = requested_mhz.filter(|&mhz| mhz > 0).map_or(0, |mhz| {
+        (1_000_000_000_000 + u64::from(mhz) / 2) / u64::from(mhz)
+    });
+    panel.max(requested).clamp(2_777_778, 16_666_667)
+}
+
 /// One axis of smooth-scroll state (in macOS points).
 #[derive(Debug, Default)]
 struct Axis {
@@ -314,9 +324,14 @@ impl SmoothScroll {
     ///   refresh period has already elapsed — so mid-frame notches never suppress the next
     ///   DWM-locked pacer tick.
     #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn push(&mut self, lines: (f64, f64), now_ns: u64) -> Option<SmoothEmit> {
+    pub(crate) fn push(
+        &mut self,
+        lines: (f64, f64),
+        now_ns: u64,
+        refresh: std::time::Duration,
+    ) -> Option<SmoothEmit> {
         let period_ns = if !self.gesture_open {
-            target_period_ns()
+            gesture_period_ns(crate::env::settings().refresh_mhz, refresh)
         } else {
             self.period_ns
         };
@@ -636,11 +651,13 @@ mod pacer {
     }
 }
 
-/// Arms the high-res pacer on Windows.
 #[cfg(target_os = "windows")]
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn arm_pacer() {
-    pacer::arm(target_period_ns());
+impl SmoothScroll {
+    /// Drive the timer and the gesture's step guard with the same period.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn arm_pacer(&self) {
+        pacer::arm(self.period_ns);
+    }
 }
 
 /// Disarms the high-res pacer on Windows.
@@ -878,6 +895,23 @@ mod tests {
             .expect("tiny push emits single event");
         assert_eq!(tiny.phase, ScrollPhase::None);
         assert!(!s.is_active());
+    }
+
+    #[test]
+    fn a_wheel_uses_the_rate_offered_to_its_guest_on_this_screen() {
+        use std::time::Duration;
+        let panel = Duration::from_nanos(6_944_444);
+        assert_eq!(gesture_period_ns(Some(160_000), panel), 6_944_444);
+        assert_eq!(gesture_period_ns(Some(120_000), panel), 8_333_333);
+        assert_eq!(gesture_period_ns(None, panel), 6_944_444);
+        assert_eq!(
+            gesture_period_ns(Some(160_000), Duration::from_nanos(6_250_200)),
+            6_250_200
+        );
+        assert_eq!(
+            gesture_period_ns(Some(160_000), Duration::from_nanos(4_166_667)),
+            6_250_000
+        );
     }
 
     #[test]

@@ -128,6 +128,9 @@ pub(crate) struct Wheel {
     /// Whether a touchpad's fingers scrolled it, where the host says so
     /// (`super::super::fingers_scrolled`).
     pub(crate) fingers: bool,
+    /// Period of the screen under this window, for a discrete wheel gesture.
+    #[cfg(all(target_os = "windows", not(test)))]
+    pub(crate) refresh: std::time::Duration,
 }
 
 /// How long after an event in parts of a line one in whole lines is still the same precise
@@ -530,17 +533,18 @@ impl Input {
             // so push() and tick() share one monotonic QPC nanosecond clock.
             // SAFETY: SDL's monotonic clock.
             let now_ns = unsafe { sdl3_sys::everything::SDL_GetTicksNS() };
-            let emitted = match self
-                .smooth_scroll
-                .push((sign * lines.0, -sign * lines.1), now_ns)
-            {
+            let emitted = match self.smooth_scroll.push(
+                (sign * lines.0, -sign * lines.1),
+                now_ns,
+                wheel.refresh,
+            ) {
                 Some(emit) => self.emit_smooth_scroll(emit),
-                // Accumulated into an already-open DWM-paced gesture; next 160 Hz tick emits it.
+                // Accumulated into an already-open DWM-paced gesture; the next tick emits it.
                 None => true,
             };
             if emitted {
                 if self.smooth_scroll.is_active() {
-                    super::smooth_scroll::arm_pacer();
+                    self.smooth_scroll.arm_pacer();
                 } else {
                     super::smooth_scroll::disarm_pacer();
                 }

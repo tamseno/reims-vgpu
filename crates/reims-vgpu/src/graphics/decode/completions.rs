@@ -18,7 +18,7 @@ use std::sync::Arc;
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 /// A record's post, run in its turn.
-pub(crate) type Post = Box<dyn FnOnce() + Send>;
+type Post = Box<dyn FnOnce() + Send>;
 
 /// A queue's turns of completion posts (the module docs).
 #[derive(Default)]
@@ -60,29 +60,31 @@ impl Completions {
 
     /// Turn `at` finished with `post`: runs it, and each finished turn after it, where it is at
     /// the front and no thread runs them; else leaves it to the thread that does.
-    fn finish(&self, at: u64, post: Option<Post>) {
+    fn finish<F: FnOnce() + Send + 'static>(&self, at: u64, post: Option<F>) {
         let mut turns = self.0.lock();
         if turns.running || at != turns.front {
             if post.is_some() && reims_vgpu_graphics::trip::on() {
                 reims_vgpu_graphics::trip::count(reims_vgpu_graphics::trip::Count::Parked);
             }
-            turns.ahead.insert(at, post);
+            turns.ahead.insert(at, post.map(|f| Box::new(f) as Post));
             return;
         }
         turns.running = true;
         turns.front += 1;
         drop(turns);
-        let mut next = post;
+        if let Some(post) = post {
+            post();
+        }
         loop {
-            if let Some(post) = next.take() {
-                post();
-            }
             let mut turns = self.0.lock();
             let front = turns.front;
             match turns.ahead.remove(&front) {
                 Some(post) => {
                     turns.front += 1;
-                    next = post;
+                    drop(turns);
+                    if let Some(post) = post {
+                        post();
+                    }
                 }
                 None => {
                     turns.running = false;
@@ -101,7 +103,7 @@ impl Completions {
 
 impl CompletionTurn {
     /// Finishes the turn with `post`, which runs once every turn before it has finished.
-    pub(crate) fn finish(mut self, post: Option<Post>) {
+    pub(crate) fn finish<F: FnOnce() + Send + 'static>(mut self, post: Option<F>) {
         self.finished = true;
         self.line.finish(self.at, post);
     }
@@ -110,7 +112,7 @@ impl CompletionTurn {
 impl Drop for CompletionTurn {
     fn drop(&mut self) {
         if !self.finished {
-            self.line.finish(self.at, None);
+            self.line.finish(self.at, None::<Post>);
         }
     }
 }
@@ -142,6 +144,21 @@ mod tests {
             [1, 2, 3, 4],
             "a turn at the front posts at once"
         );
+    }
+
+    #[test]
+    fn an_inline_post_can_queue_an_unboxed_following_post() {
+        let line = Arc::new(Completions::default());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (first, next) = (line.turn(), line.turn());
+        let outer = Arc::clone(&log);
+        first.finish(Some(move || {
+            let inner = Arc::clone(&outer);
+            next.finish(Some(move || inner.lock().push(2)));
+            outer.lock().push(1);
+        }));
+        assert_eq!(*log.lock(), [1, 2]);
+        assert_eq!(line.waiting(), 0);
     }
 
     #[test]

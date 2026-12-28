@@ -1018,6 +1018,8 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
                 flipped: w.direction == SDL_MOUSEWHEEL_FLIPPED,
                 at: w.timestamp,
                 fingers: fingers_scrolled(),
+                #[cfg(all(target_os = "windows", not(test)))]
+                refresh: shell.window.surface().refresh(),
             };
             shell.input.wheel(wheel, &at);
             false
