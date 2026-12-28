@@ -3,7 +3,16 @@
 # directory, with compiler path remapping for redistributable executables.
 set -euo pipefail
 export PATH="/clang64/bin:/usr/bin:$PATH"
-export CARGO_BUILD_JOBS=6 REIMS_BUILD_JOBS=6 REIMS_NINJA_JOBS=6 REIMS_RUSTC_THREADS=4
+# Honour a smaller build budget without inheriting a global Cargo override.
+export REIMS_BUILD_JOBS="${REIMS_BUILD_JOBS:-6}"
+export REIMS_NINJA_JOBS="${REIMS_NINJA_JOBS:-$REIMS_BUILD_JOBS}"
+for jobs in "$REIMS_BUILD_JOBS" "$REIMS_NINJA_JOBS"; do
+  if [[ ! "$jobs" =~ ^[1-6]$ ]]; then
+    echo "Set REIMS_BUILD_JOBS and REIMS_NINJA_JOBS to integers from 1 to 6" >&2
+    exit 2
+  fi
+done
+export CARGO_BUILD_JOBS="$REIMS_BUILD_JOBS" REIMS_RUSTC_THREADS=4
 export RUSTFLAGS=-Zthreads=4 RUSTC_WRAPPER=sccache
 export CC=clang CXX=clang++ AR=llvm-ar PYTHONUTF8=1
 root="$(cd "$(dirname "$0")/../.." && pwd)"
