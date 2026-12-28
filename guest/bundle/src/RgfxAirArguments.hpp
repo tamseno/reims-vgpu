@@ -599,6 +599,8 @@ bool rgfxAirUnspecialisedGlobals(const RgfxAirEntries &module, std::map<uint64_t
 // How many times the process ran a module's initialisers and followed an entry point's body,
 // each specialisation's and each pass of rgfxAirSpecialise's (tests).
 uint64_t rgfxAirInitialisersRun();
+// How many location checks reused their initialiser answer (tests).
+uint64_t rgfxAirLocationHits();
 uint64_t rgfxAirBodiesFollowed();
 
 // Narrows a universal .metallib (a big-endian fat header: magic CA FE BA BE, or CA FE BA BF with

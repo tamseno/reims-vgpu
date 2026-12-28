@@ -109,6 +109,7 @@ RGFX_ANSWERS(nullable id<MTLCommandQueue>, newCommandQueue,
 	queue.region = region;
 	queue.slabs = [self slabs];
 	const RgfxCaps *caps = [self caps];
+	queue.canRequestTake = caps != nullptr && (caps->features() & RGFX_FEATURE_CB_SUBMITTED) != 0;
 	// Its set*Bytes bytes lie in Managed chunks, which the host copies into its GPU's memory at
 	// each commit, where that GPU has memory of its own, as a discrete Mac's driver copies them
 	// into its own; else in Shared chunks the GPU reads in place (RgfxUploads.h).

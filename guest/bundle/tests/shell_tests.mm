@@ -11685,6 +11685,7 @@ void test_function_constants_make_follows_no_body()
 	[values setConstantValue:&w type:MTLDataTypeShort atIndex:2];
 	[values setConstantValue:&idx type:MTLDataTypeUInt atIndex:3];
 	const uint64_t initialisers = rgfxAirInitialisersRun(), bodies = rgfxAirBodiesFollowed();
+	const uint64_t hits = rgfxAirLocationHits();
 	constexpr uint64_t kMakes = 16;
 	uint64_t made = 0, refused = 0;
 	for (uint64_t k = 0; k < kMakes; k++) {
@@ -11696,7 +11697,35 @@ void test_function_constants_make_follows_no_body()
 	CHECK(made == kMakes && refused == kMakes);
 	CHECK(rgfxAirBodiesFollowed() == bodies);
 	const uint64_t ran = rgfxAirInitialisersRun() - initialisers;
-	CHECK(ran > 0 && ran <= 2 * 2 * kMakes);
+	// A previous test may already have warmed either entry. There are at most
+	// two initialiser inputs per entry (the actual values and the filled ones).
+	CHECK(ran <= 4 && rgfxAirLocationHits() - hits >= kMakes - 1);
+
+	// A second library object over identical content must recheck overlap, still
+	// returning a fresh function of its own and rejecting the invalid location.
+	Fixture another(0x20000);
+	RgfxLibrary *reopened = [RgfxLibrary libraryWithData:bytes.bytes
+	                                             length:bytes.length
+	                                                key:nullptr
+	                                             device:nil
+	                                         serializer:&another.ser
+	                                             status:&status];
+	CHECK(reopened != nil && reopened != ours);
+	if (reopened == nil)
+		return;
+	[reopened rgfxSetSource:data
+	            shadowMaker:^id<MTLLibrary>(dispatch_data_t) {
+		            return nil;
+	            }];
+	const auto warm = rgfxAirInitialisersRun();
+	const auto reused = rgfxAirLocationHits();
+	NSError *err = nil;
+	id<MTLFunction> first = [ours newFunctionWithName:@"k_idx" constantValues:values error:&err];
+	id<MTLFunction> second = [reopened newFunctionWithName:@"k_idx" constantValues:values error:&err];
+	CHECK(first != nil && second != nil && first != second && err == nil);
+	CHECK([reopened newFunctionWithName:@"k_overlap" constantValues:values error:&err] == nil && err != nil);
+	CHECK(rgfxAirInitialisersRun() == warm && rgfxAirLocationHits() > reused);
+	CHECK(rgfxAirBodiesFollowed() == bodies);
 }
 
 // A post-tessellation vertex function answers its [[patch]]'s type and control point count, from
@@ -24552,6 +24581,9 @@ void test_submitted_as_it_is_posted()
 		const PostedAs f = returns(first);
 		CHECK(runs->load() == 0 && ser.owedTakes().count() == 1);
 
+		const BOOL wasQuiet = a.quiet, couldAsk = a.canRequestTake;
+		a.quiet = YES;
+		a.canRequestTake = YES;
 		// A CPU write told of now waits for the host's take of it.
 		drainRing(control);
 		std::atomic<bool> told{false};
@@ -24577,6 +24609,69 @@ void test_submitted_as_it_is_posted()
 		CHECK(ser.bufferDidModifyRange(0x7a, 0, 16));
 		done(first, f);
 		CHECK(runs->load() == 1);
+		drainRing(control);
+
+		// A quiet queue without CB_SUBMITTED must not spend even a pending hint.
+		a.canRequestTake = NO;
+		id<MTLCommandBuffer> legacy = [a commandBuffer];
+		done(legacy, returns(legacy));
+		a.canRequestTake = YES;
+
+		// The miss above trains this queue alone. The call still returns at its post,
+		// now with SUBMITTED in that very stream. No extra SCHEDULED_ASK should be
+		// published. A CPU write still cannot get ahead of the host's first record.
+		for (unsigned i = 0; i < 3; ++i) {
+			id<MTLCommandBuffer> next = [a commandBuffer];
+			CHECK([(id<MTLCommandBufferSPI>)next commitAndWaitUntilSubmitted]);
+			PostedAs posted;
+			CHECK(takePosted(submit, &posted) && posted.asks == 1);
+			CHECK(ser.owedTakes().count() == 1);
+			if (i == 0) {
+				std::atomic<bool> waiting{false};
+				told.store(false);
+				std::thread writing([&] {
+					waiting.store(true);
+					CHECK(ser.bufferDidModifyRange(0x7a, 16, 16));
+					told.store(true);
+				});
+				CHECK(eventually([&] { return waiting.load(); }));
+				std::this_thread::sleep_for(std::chrono::milliseconds(30));
+				CHECK(!told.load() && !control.next(&h, &bytes));
+				CHECK(!submit.next(&h, &bytes));
+				RgfxCbSubmitted reply = cbSubmitted(posted.seqno, posted.cb);
+				CHECK(rig.completion.postFromHost(&reply, sizeof(reply)));
+				writing.join();
+				CHECK(told.load() && ser.owedTakes().count() == 0);
+				CHECK(control.next(&h, &bytes) && h.type == RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+				CHECK(next.status == MTLCommandBufferStatusCommitted);
+			} else if (i == 1) {
+				// This time it is already on the ring. The peek must not consume it.
+				RgfxCbSubmitted reply = cbSubmitted(posted.seqno, posted.cb);
+				CHECK(rig.completion.postFromHost(&reply, sizeof(reply)));
+				CHECK(ser.bufferDidModifyRange(0x7a, 32, 16));
+				CHECK(ser.owedTakes().count() == 0 && rig.reader.holdsSubmitted(posted.seqno));
+				CHECK(control.next(&h, &bytes) && h.type == RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+			}
+			CHECK(!submit.next(&h, &bytes));
+			done(next, posted);
+			CHECK(ser.owedTakes().count() == 0);
+		}
+		// Expired: the ordinary first scheduling record, already posted quiet, still
+		// proves the take. Its handler runs only when the reader takes that record.
+		id<MTLCommandBuffer> plain = [a commandBuffer];
+		[plain addScheduledHandler:^(id<MTLCommandBuffer>) {
+			runs->fetch_add(1);
+		}];
+		const PostedAs visible = returns(plain);
+		scheduled(visible);
+		CHECK(ser.bufferDidModifyRange(0x7a, 48, 16));
+		CHECK(rig.reader.holdsScheduled(visible.seqno) && runs->load() == 1);
+		CHECK(!submit.next(&h, &bytes));
+		CHECK(control.next(&h, &bytes) && h.type == RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+		done(plain, visible);
+		CHECK(runs->load() == 2);
+		a.quiet = wasQuiet;
+		a.canRequestTake = couldAsk;
 		drainRing(control);
 
 		// One told of from a completed handler waits for the take of a later buffer of the queue:
@@ -29108,6 +29203,7 @@ void test_reply_reader_close()
 }
 
 void rgfxProtocolTests(const char *self);
+void rgfxBindingArrayTests();
 int rgfxProtocolFairShareCase(const char *name);
 void rgfxArchiveTests();
 void rgfxResourceTests();
@@ -29210,10 +29306,30 @@ int main(int argc, char **argv)
 		return rgfxQueueDiesCase(argv[2]);
 	if (argc == 3 && std::strcmp(argv[1], "--queue-lock") == 0)
 		return rgfxQueueLockCase(argv[2]);
+	// The ranged binding checks alone, without the AIR fixtures used by the full suite.
+	if (argc == 2 && std::strcmp(argv[1], "--binding-arrays") == 0) {
+		@autoreleasepool {
+			rgfxBindingArrayTests();
+		}
+		std::printf("shell_tests --binding-arrays: OK (%d checks)\n", g_checks.load());
+		return 0;
+	}
 	// The app-lock tests alone (tests/queue_tests.mm), which `make test` runs among the rest.
 	if (argc == 2 && std::strcmp(argv[1], "--app-locks") == 0) {
 		rgfxQueueLockTests(argv[0]);
 		std::printf("shell_tests --app-locks: OK (%d checks)\n", g_checks.load());
+		return 0;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--owed-takes") == 0) {
+		@autoreleasepool {
+			test_submitted_as_it_is_posted();
+			test_submitted_before_scheduled();
+			test_a_quiet_queue_asks_for_its_scheduled_records_where_something_waits();
+			test_waiting_asks_for_its_scheduling();
+			test_submitted_at_the_doorbell_wakes_no_thread();
+			test_a_submitted_wait_in_the_kext_ends_at_the_device_stop();
+		}
+		std::printf("shell_tests --owed-takes: OK (%d checks)\n", g_checks.load());
 		return 0;
 	}
 	// The waits' tests alone (tests/queue_tests.mm), which `make test` runs among the rest.

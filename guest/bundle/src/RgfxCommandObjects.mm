@@ -410,6 +410,26 @@ __attribute__((always_inline)) inline void rgfxNoteIndices(RgfxEncoder *enc,
 		RgfxNoteDrawn(*enc, (RgfxBuffer *)buffer, enc->streamBytes() + RGFX_OP_BODY_OFFSET + field);
 }
 
+// Temporary wire records for one ranged setter. Every field of each record is written by
+// that setter, and setBindings copies the records before returning. Keep short ranges local
+// (at most 32 * sizeof(RgfxBufferStrideBinding) bytes) without clearing unused slots.
+template <typename Binding>
+class RgfxBindingScratch {
+public:
+	Binding *forCount(NSUInteger count)
+	{
+		if (count <= kLocal)
+			return m_local;
+		m_large.resize(count);
+		return m_large.data();
+	}
+
+private:
+	static constexpr NSUInteger kLocal = 32;
+	Binding m_local[kLocal];
+	std::vector<Binding> m_large;
+};
+
 // A stage's bindings, for `op`, the stage's array op of the kind (RgfxEncoder::setBindings), each
 // noted and named as the encoder binds it. A texture is recorded in `surfaces`, the stage's
 // textures over IOSurfaces, where the stage keeps them. The caller holds each object for the call
@@ -428,24 +448,26 @@ __attribute__((always_inline)) inline void rgfxSetBuffer(RgfxEncoder *enc, uint1
 void rgfxSetBuffers(RgfxEncoder *enc, uint16_t op, const id<MTLBuffer> *buffers,
                     const NSUInteger *offsets, NSRange range)
 {
-	std::vector<RgfxBufferBinding> b(range.length);
+	RgfxBindingScratch<RgfxBufferBinding> scratch;
+	auto *b = scratch.forCount(range.length);
 	for (NSUInteger i = 0; i < range.length; i++) {
 		b[i].buffer_obj_id = rgfxBinds(enc, buffers[i]);
 		b[i].offset = offsets[i];
 	}
-	enc->setBindings(op, range.location, b.data(), static_cast<uint32_t>(range.length));
+	enc->setBindings(op, range.location, b, static_cast<uint32_t>(range.length));
 }
 
 void rgfxSetStridedBuffers(RgfxEncoder *enc, uint16_t op, const id<MTLBuffer> *buffers,
                            const NSUInteger *offsets, const NSUInteger *strides, NSRange range)
 {
-	std::vector<RgfxBufferStrideBinding> b(range.length);
+	RgfxBindingScratch<RgfxBufferStrideBinding> scratch;
+	auto *b = scratch.forCount(range.length);
 	for (NSUInteger i = 0; i < range.length; i++) {
 		b[i].buffer_obj_id = rgfxBinds(enc, buffers[i]);
 		b[i].offset = offsets[i];
 		b[i].stride = strides[i];
 	}
-	enc->setBindings(op, range.location, b.data(), static_cast<uint32_t>(range.length));
+	enc->setBindings(op, range.location, b, static_cast<uint32_t>(range.length));
 }
 
 __attribute__((always_inline)) inline void rgfxSetTexture(RgfxEncoder *enc, uint16_t op,
@@ -464,14 +486,15 @@ __attribute__((always_inline)) inline void rgfxSetTexture(RgfxEncoder *enc, uint
 void rgfxSetTextures(RgfxEncoder *enc, uint16_t op, RgfxSurfaceBindings *surfaces,
                      const id<MTLTexture> *textures, NSRange range)
 {
-	std::vector<RgfxTextureBinding> t(range.length);
+	RgfxBindingScratch<RgfxTextureBinding> scratch;
+	auto *t = scratch.forCount(range.length);
 	for (NSUInteger i = 0; i < range.length; i++) {
 		bool overSurface = false;
 		t[i].texture_obj_id = rgfxBinds(enc, textures[i], &overSurface);
 		if (surfaces != nullptr)
 			surfaces->bind(range.location + i, textures[i], overSurface);
 	}
-	enc->setBindings(op, range.location, t.data(), static_cast<uint32_t>(range.length));
+	enc->setBindings(op, range.location, t, static_cast<uint32_t>(range.length));
 }
 
 __attribute__((always_inline)) inline void rgfxSetSampler(RgfxEncoder *enc, uint16_t op,
@@ -486,10 +509,11 @@ __attribute__((always_inline)) inline void rgfxSetSampler(RgfxEncoder *enc, uint
 void rgfxSetSamplers(RgfxEncoder *enc, uint16_t op, const id<MTLSamplerState> *samplers,
                      NSRange range)
 {
-	std::vector<RgfxSamplerBinding> s(range.length);
+	RgfxBindingScratch<RgfxSamplerBinding> scratch;
+	auto *s = scratch.forCount(range.length);
 	for (NSUInteger i = 0; i < range.length; i++)
 		s[i].sampler_obj_id = rgfxNamed(enc, samplers[i]);
-	enc->setBindings(op, range.location, s.data(), static_cast<uint32_t>(range.length));
+	enc->setBindings(op, range.location, s, static_cast<uint32_t>(range.length));
 }
 
 __attribute__((always_inline)) inline void rgfxSetClampedSampler(RgfxEncoder *enc, uint16_t op,
@@ -508,13 +532,14 @@ __attribute__((always_inline)) inline void rgfxSetClampedSampler(RgfxEncoder *en
 void rgfxSetClampedSamplers(RgfxEncoder *enc, uint16_t op, const id<MTLSamplerState> *samplers,
                             const float *lodMinClamps, const float *lodMaxClamps, NSRange range)
 {
-	std::vector<RgfxSamplerLodBinding> s(range.length);
+	RgfxBindingScratch<RgfxSamplerLodBinding> scratch;
+	auto *s = scratch.forCount(range.length);
 	for (NSUInteger i = 0; i < range.length; i++) {
 		s[i].sampler_obj_id = rgfxNamed(enc, samplers[i]);
 		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
 		std::memcpy(&s[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
 	}
-	enc->setBindings(op, range.location, s.data(), static_cast<uint32_t>(range.length));
+	enc->setBindings(op, range.location, s, static_cast<uint32_t>(range.length));
 }
 
 /// `resource`, used with `usage`, resident in `bindings` where the usage has no Write: a
@@ -1005,6 +1030,10 @@ constexpr NSUInteger kRgfxDefaultBackgroundGpuPriority = 2;
 - (void)rgfxNotePresents;
 /// Whether a buffer of the queue has presented a drawable (rgfxNotePresents).
 - (BOOL)rgfxPresents;
+/// A CPU write waited on this queue for a buffer's first host record. On a quiet queue
+/// ask in the next few eligible buffers themselves, without making their callers wait.
+- (void)rgfxNoteTakeWait;
+- (BOOL)rgfxUseTakeHint;
 /// Whether the posts of the process's other queues name its buffers (RgfxCommitOrder).
 - (BOOL)rgfxNamesCommitOrder;
 /// Copy this post's waits on other queues into the encoder.
@@ -1111,6 +1140,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	dispatch_queue_t _heldPosts;
 	// A buffer of the queue has presented a drawable (rgfxNotePresents).
 	std::atomic<bool> _presents;
+	// A performance hint only. Neither the wait nor the first record relies on its value.
+	std::atomic<uint32_t> _takeHints;
 	std::recursive_mutex _postLock;
 	// Its process's commit order (rgfxJoinCommitOrder:), its slot there, and what its posts named
 	// last, which only its posts read and write, one at a time (`_postLock`).
@@ -1653,6 +1684,23 @@ RGFX_ANSWERS(BOOL, rgfxPartRunsNow,
 }
 
 RGFX_ANSWERS(BOOL, rgfxPresents, _presents.load(std::memory_order_acquire))
+
+- (void)rgfxNoteTakeWait
+{
+	// A write can follow every second or third post. Expire after three eligible posts
+	// without a fresh miss, so steady streams with no writes need no extra records.
+	_takeHints.store(3, std::memory_order_relaxed);
+}
+
+- (BOOL)rgfxUseTakeHint
+{
+	uint32_t left = _takeHints.load(std::memory_order_relaxed);
+	while (left != 0) {
+		if (_takeHints.compare_exchange_weak(left, left - 1, std::memory_order_relaxed))
+			return YES;
+	}
+	return NO;
+}
 
 - (RgfxCmdBuffer *)rgfxCommandBufferRetained:(BOOL)retained
 {
@@ -3116,6 +3164,11 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
 			_take = dispatch_group_create();
 			dispatch_group_enter(_take);
 			_returnsAtPost.store(true);
+			// Use the existing SUBMITTED op. The host issues its ticket before replying,
+			// as for a presenting queue. The caller still returns with the post. This
+			// changes neither the eligibility check above nor the order ops below.
+			if (!_asksSubmitted && queue.quiet && queue.canRequestTake && [queue rgfxUseTakeHint])
+				_asksSubmitted = true;
 		} else if (_waitsSubmitted) {
 			_asksSubmitted = true;
 		}
@@ -4042,7 +4095,22 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 
 - (void)rgfxWaitTaken
 {
-	[self rgfxAskScheduled];
+	// Unlike waitUntilScheduled, a write needs just the host's take. Its first record
+	// proves that place in the commit order even if the completion thread has not run.
+	// Peek without consuming anything: status, handlers and completion stay in ring order.
+	if (_taken.load(std::memory_order_acquire))
+		return;
+	if (_reader != nullptr && _reader->holdsSubmitted(_seqno)) {
+		[self rgfxReachSubmitted];
+		return;
+	}
+	// Quiet applies only to CB_SCHEDULED. A buffer that already asked for CB_SUBMITTED
+	// has a wake of its own, and the same group is left by a scheduling, failure or stop.
+	if (!_asksSubmitted || !_queue.canRequestTake) {
+		if (_queue.quiet && _queue.canRequestTake)
+			[_queue rgfxNoteTakeWait];
+		[self rgfxAskScheduled];
+	}
 	[self rgfxWaitFor:_take reached:&_taken];
 }
 

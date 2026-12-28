@@ -68,6 +68,7 @@
 #include "../../kext/src/RgfxSharedTextureNames.hpp" // rgfxShtexKextWord
 
 void rgfxProtocolTests(const char *self);
+void rgfxBindingArrayTests();
 int rgfxProtocolFairShareCase(const char *name);
 void drainRing(TestRing &ring); // shell_tests.mm
 
@@ -5580,8 +5581,81 @@ void test_a_release_waits_for_the_buffers_committed_before_it()
 
 } // namespace
 
+// These are serializer tests. No Metal driver consumes the oversize ranges. Read back the
+// complete wire ops, including nil slots, nonzero origins and the raw clamp bits, from the
+// submission ring after all five setters have returned.
+void rgfxBindingArrayTests()
+{
+	QueueFixture fx;
+	@autoreleasepool {
+		constexpr NSUInteger kSlots = 64, kStart = 3;
+		id<MTLBuffer> buffers[kSlots] = {};
+		id<MTLTexture> textures[kSlots] = {};
+		id<MTLSamplerState> samplers[kSlots] = {};
+		NSUInteger offsets[kSlots], strides[kSlots];
+		float lows[kSlots], highs[kSlots];
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:4
+		                                                      height:4
+		                                                   mipmapped:NO];
+		for (NSUInteger i = 0; i < kSlots; ++i) {
+			if (i % 5 != 1)
+				buffers[i] = [[RgfxBuffer alloc] initWithObjId:0x5100 + i
+				                                   gpuAddress:0
+				                                       length:4096
+				                                      options:0
+				                                       device:nil
+				                                   serializer:nullptr];
+			if (i % 5 != 2)
+				textures[i] = shapeTexture(desc, 0x5200 + i);
+			if (i % 5 != 3)
+				samplers[i] = (id)[[RgfxResource alloc] initWithObjId:0x5300 + i
+				                                              device:nil
+				                                          serializer:nullptr];
+			offsets[i] = 8 * i;
+			strides[i] = 4 * i + 4;
+			lows[i] = i == 0 ? -0.0f : static_cast<float>(i) + 0.25f;
+			highs[i] = static_cast<float>(i) + 1.75f;
+		}
+		for (NSUInteger n : {0u, 1u, 31u, 32u, 33u, 64u, 2u}) {
+			const NSRange range = NSMakeRange(kStart, n);
+			id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
+			id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+			[e setBuffers:buffers offsets:offsets withRange:range];
+			[e setBuffers:buffers offsets:offsets attributeStrides:strides withRange:range];
+			[e setTextures:textures withRange:range];
+			[e setSamplerStates:samplers withRange:range];
+			[e setSamplerStates:samplers lodMinClamps:lows lodMaxClamps:highs withRange:range];
+			[e endEncoding];
+			[cb commit];
+			std::vector<Sent> want = {
+			    SENT(COMPUTE_SET_BUFFERS, kStart, n),
+			    SENT(COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES, kStart, n),
+			    SENT(COMPUTE_SET_TEXTURES, kStart, n),
+			    SENT(COMPUTE_SET_SAMPLER_STATES, kStart, n),
+			    SENT(COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS, kStart, n),
+			};
+			for (NSUInteger i = 0; i < n; ++i) {
+				const uint64_t b = buffers[i] == nil ? 0 : 0x5100 + i;
+				const uint64_t t = textures[i] == nil ? 0 : 0x5200 + i;
+				const uint64_t s = samplers[i] == nil ? 0 : 0x5300 + i;
+				want[0].words.insert(want[0].words.end(), {b, offsets[i]});
+				want[1].words.insert(want[1].words.end(), {b, offsets[i], strides[i]});
+				want[2].words.push_back(t);
+				want[3].words.push_back(s);
+				want[4].words.insert(want[4].words.end(), {s, two(lows[i], highs[i])});
+			}
+			uint64_t seqno = 0;
+			expectSent(fx.nextOps(&seqno), want);
+			fx.complete(cb, seqno);
+		}
+	}
+}
+
 void rgfxProtocolTests(const char *self)
 {
+	rgfxBindingArrayTests();
 	test_inline_bytes();
 	test_inline_bytes_keep_room();
 	test_inline_bytes_parallel();

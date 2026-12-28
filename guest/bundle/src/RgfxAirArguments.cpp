@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -3545,15 +3546,130 @@ static void constantGlobalsOf(const Specialiser &s, std::map<uint64_t, int64_t> 
 	}
 }
 
+namespace {
+// Metal frameworks can reopen their library for every small dispatch. Share only the
+// integer globals of the location check, never a function, an error or caller state.
+// A library's table key need not cover its bitcode. The full AIR reader's immutable
+// code *does* identify it, and expires with that read. A weak reference prevents an
+// address reused after eviction from matching a different module.
+struct LocationGlobals {
+	std::weak_ptr<const RgfxAirCode> code;
+	unsigned char floating[sizeof(std::fenv_t)] = {};
+	std::vector<RgfxFunctionConstant> constants;
+	std::map<uint64_t, int64_t> globals;
+
+	bool matches(const std::shared_ptr<const RgfxAirCode> &wanted, const RgfxFunctionConstant *values,
+	             uint32_t count, const std::fenv_t &env) const
+	{
+		if (constants.size() != count || std::memcmp(floating, &env, sizeof(env)) != 0)
+			return false;
+		for (uint32_t i = 0; i < count; ++i) {
+			const RgfxFunctionConstant &a = constants[i], &b = values[i];
+			if (a.index != b.index || a.data_type != b.data_type ||
+			    std::memcmp(a.value, b.value, sizeof(a.value)) != 0)
+				return false;
+		}
+		return code.lock() == wanted;
+	}
+};
+
+// Select a short bucket before taking a lock. A miss never walks the other
+// buckets. The hash chooses only a bucket, never whether a result is valid.
+struct LocationBucket {
+	static constexpr size_t kSlots = 4;
+	std::mutex lock;
+	std::shared_ptr<const LocationGlobals> slots[kSlots];
+	size_t next = 0;
+
+	std::shared_ptr<const LocationGlobals> find(const std::shared_ptr<const RgfxAirCode> &code,
+	                                            const RgfxFunctionConstant *values, uint32_t count,
+	                                            const std::fenv_t &env)
+	{
+		std::lock_guard<std::mutex> hold(lock);
+		for (size_t i = 0; i < kSlots; ++i) {
+			const auto &slot = slots[(next + kSlots - 1 - i) % kSlots];
+			if (slot == nullptr)
+				break;
+			if (slot->matches(code, values, count, env))
+				return slot;
+		}
+		return nullptr;
+	}
+
+	void insert(std::shared_ptr<const LocationGlobals> fresh)
+	{
+		// Drop the displaced map outside the lock. A concurrent miss may fill another
+		// slot with the same immutable result, with no change in the answer.
+		std::lock_guard<std::mutex> hold(lock);
+		fresh.swap(slots[next]);
+		next = (next + 1) % kSlots;
+	}
+};
+
+struct LocationCache {
+	static constexpr uint32_t kValues = 128;
+	static constexpr size_t kGroups = 64;
+	static constexpr size_t kEntryBudget = 8192;
+	std::atomic<uint64_t> hits{0};
+	LocationBucket groups[kGroups];
+
+	LocationBucket &bucket(const RgfxAirCode *code, const RgfxFunctionConstant *values, uint32_t count)
+	{
+		static_assert(sizeof(RgfxFunctionConstant) == 2 * sizeof(uint32_t) + RGFX_FUNCTION_CONSTANT_VALUE_BYTES);
+		const std::string_view key = count == 0 ? std::string_view{} :
+		    std::string_view(reinterpret_cast<const char *>(values), sizeof(*values) * count);
+		const size_t pick = std::hash<std::string_view>{}(key) ^ (reinterpret_cast<uintptr_t>(code) >> 4);
+		return groups[pick % kGroups];
+	}
+};
+
+LocationCache &locationCache()
+{
+	// As for rgfxAirModules, readers can still run while the process exits.
+	static auto *cache = new LocationCache();
+	return *cache;
+}
+} // namespace
+
+uint64_t rgfxAirLocationHits()
+{
+	return locationCache().hits.load(std::memory_order_relaxed);
+}
+
 bool rgfxAirConstantGlobals(const RgfxAirEntries &module, const RgfxFunctionConstant *values, uint32_t count,
                             std::map<uint64_t, int64_t> &out)
 {
 	out.clear();
 	if (module.code == nullptr)
 		return false;
+	// The evaluator uses nearbyint and floating-point conversions. Preserve the
+	// calling thread's environment and avoid caching an evaluation that changes it.
+	std::fenv_t before = {}, after = {};
+	const bool cacheable = count <= LocationCache::kValues && std::fegetenv(&before) == 0;
+	auto *bucket = cacheable ? &locationCache().bucket(module.code.get(), values, count) : nullptr;
+	if (bucket != nullptr) {
+		if (auto cached = bucket->find(module.code, values, count, before)) {
+			locationCache().hits.fetch_add(1, std::memory_order_relaxed);
+			out = cached->globals;
+			return true;
+		}
+	}
 	Specialiser s(*module.code, values, count, false, true);
 	s.initialise();
 	constantGlobalsOf(s, out);
+	// Bound retained state per process. Charge a map entry at 64 bytes
+	// (including links), plus all constant bytes. Larger answers stay uncached.
+	if (bucket != nullptr && out.size() <= (LocationCache::kEntryBudget - count * sizeof(*values)) / 64 &&
+	    std::fegetenv(&after) == 0 &&
+	    std::memcmp(&before, &after, sizeof(before)) == 0) {
+		auto fresh = std::make_shared<LocationGlobals>();
+		fresh->code = module.code;
+		std::memcpy(fresh->floating, &before, sizeof(before));
+		if (count != 0)
+			fresh->constants.assign(values, values + count);
+		fresh->globals = out;
+		bucket->insert(std::move(fresh));
+	}
 	return true;
 }
 
@@ -3686,11 +3802,19 @@ std::shared_ptr<const RgfxAirModule> RgfxAirModuleCache::moduleOf(const uint8_t 
 	};
 	{
 		std::lock_guard<std::mutex> hold(lock_);
-		auto found = byBytes_.find(key);
-		if (found != byBytes_.end()) {
-			if (auto module = keptOf(*found->second)) {
-				order_.splice(order_.begin(), order_, found->second);
+		// Reopening the same framework library usually asks for the same module.
+		// Compare every byte at the MRU position before hashing the entire module.
+		// Preserve the plain/full distinction and the existing LRU on other hits.
+		if (!order_.empty() && std::string_view(order_.front().bytes) == key) {
+			if (auto module = keptOf(order_.front()))
 				return module;
+		} else {
+			auto found = byBytes_.find(key);
+			if (found != byBytes_.end()) {
+				if (auto module = keptOf(*found->second)) {
+					order_.splice(order_.begin(), order_, found->second);
+					return module;
+				}
 			}
 		}
 	}

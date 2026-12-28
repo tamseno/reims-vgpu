@@ -327,6 +327,33 @@ bool RgfxRingWriter::forwardPost(RgfxForward forward, uint32_t type, const void 
                                  uint32_t size, uint64_t *out_seqno, uint32_t *out_status,
                                  const std::function<void(uint64_t)> &beforePublish)
 {
+	// An IOSurface texture's destroy must be posted now, as a present can name it.
+	// SubmitBatch already accepts OBJECT_DESTROY. When nothing needs its individual
+	// reply, append it to the held prefix and flush that entire batch in this call.
+	if (type == RGFX_CMD_OBJECT_DESTROY && size == sizeof(RgfxObjectDestroy) &&
+	    forward == m_forward && out_seqno == nullptr && out_status == nullptr && !beforePublish &&
+	    m_later && m_later->any.load(std::memory_order_acquire)) {
+		RgfxRingLater &later = *m_later;
+		std::lock_guard<std::mutex> hold(later.lock);
+		const size_t at = later.held.size();
+		if (at != 0 && at + size <= later.maxBytes) {
+			later.held.resize(at + size);
+			std::memcpy(later.held.data() + at, message, size);
+			const RgfxMsgHeader header = {type, size, 0};
+			std::memcpy(later.held.data() + at, &header, sizeof(header));
+			storeFence();
+			if (later.flush())
+				return true;
+			// SubmitBatch posts only a prefix, so the last message is still here.
+			// Remove it before releasing the lock. If older messages remain, refuse
+			// as flushLater would; only the serializer may retry this destroy. If
+			// just the destroy was refused, fall through to its usual single post.
+			later.held.resize(later.held.size() - size);
+			if (!later.held.empty())
+				return false;
+			later.any.store(false, std::memory_order_release);
+		}
+	}
 	// What postLater() holds goes first: refused where it does not.
 	if (!flushLater())
 		return false;

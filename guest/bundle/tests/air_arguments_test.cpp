@@ -2129,6 +2129,65 @@ int main()
 		                                              value(3, 29, 1)};
 		const std::vector<RgfxFunctionConstant> off = {value(0, 53, 0), value(1, 53, 0), value(2, 29, 7),
 		                                               value(3, 29, 2), value(4, 53, 1)};
+		// The same bytes from another library share the full read. Different values
+		// on the same entry must get different initialiser answers, even at one address.
+		{
+			const uint8_t *bitcode = nullptr;
+			size_t length = 0;
+			check(rgfxMetallibBitcode(oracle.data(), oracle.size(), "k_specialised", &bitcode, &length),
+			      "location cache: fixture bitcode");
+			if (bitcode != nullptr && length != 0) {
+				RgfxAirModuleCache libs(16u << 20);
+				const std::vector<uint8_t> copy(bitcode, bitcode + length);
+				const auto first = libs.moduleOf(bitcode, length);
+				const auto second = libs.moduleOf(copy.data(), copy.size());
+				check(first == second && first->entries.code != nullptr && libs.reads() == 1,
+				      "equal library bytes share their full AIR read");
+				auto location = [](const RgfxAirEntries &m, const std::vector<RgfxFunctionConstant> &v) {
+					std::map<uint64_t, int64_t> out;
+					check(rgfxAirConstantGlobals(m, v.data(), static_cast<uint32_t>(v.size()), out),
+					      "location cache: code available");
+					return out;
+				};
+				auto values = on;
+				const auto initialisers = rgfxAirInitialisersRun();
+				const auto hits = rgfxAirLocationHits();
+				const auto original = location(first->entries, values);
+				check(original.at(ks.arguments.at(1).indexGlobal) == 6 &&
+				          location(second->entries, values) == original &&
+				          rgfxAirInitialisersRun() == initialisers + 1 && rgfxAirLocationHits() == hits + 1,
+				      "identical module and constant values reuse the initialisers");
+				values[2] = value(2, 29, 7);
+				const auto changed = location(first->entries, values);
+				check(changed.at(ks.arguments.at(1).indexGlobal) == 8 &&
+				          location(second->entries, values) == changed &&
+				          rgfxAirInitialisersRun() == initialisers + 2 && rgfxAirLocationHits() == hits + 2,
+				      "different value at the same address recomputes the index");
+				check(location(first->entries, on) == original && rgfxAirLocationHits() == hits + 3,
+				      "alternating constant variants keep independent answers");
+				auto missing = on;
+				missing.erase(missing.begin() + 2);
+				const auto partial = location(first->entries, missing);
+				check(partial.count(ks.arguments.at(1).indexGlobal) == 0,
+				      "a missing index is unknown, never borrowed from a prior value");
+				auto zero = on;
+				zero[2] = value(2, 29, 0);
+				check(location(first->entries, zero).at(ks.arguments.at(1).indexGlobal) == 1,
+				      "explicit zero and a missing constant differ");
+				const auto beforeOther = rgfxAirInitialisersRun();
+				const auto other = entriesOf("v_specialised");
+				const auto result = location(other, on);
+				check(rgfxAirInitialisersRun() == beforeOther + 1 && location(other, on) == result &&
+				          rgfxAirInitialisersRun() == beforeOther + 1,
+				      "different AIR code cannot reuse another module's globals");
+				const auto unrelatedRead = entriesOf("k_specialised");
+				check(location(unrelatedRead, on) == original && rgfxAirInitialisersRun() == beforeOther + 2,
+				      "even equal bytes decoded independently have distinct code owners");
+				std::map<uint64_t, int64_t> absent = original;
+				check(!rgfxAirConstantGlobals({}, nullptr, 0, absent) && absent.empty(),
+				      "a missing module still clears the answer and fails");
+			}
+		}
 		RgfxAirSpecialisation specOn, specOff;
 		// out, plus, either, modeOne, optional, modeTwo, smp, gid.
 		check(usedOf(specialised, on, specOn) == "11110001", "k_specialised under kMode 1: what it uses");

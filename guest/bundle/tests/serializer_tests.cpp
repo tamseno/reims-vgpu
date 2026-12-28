@@ -5587,14 +5587,49 @@ void test_held_destroys()
 	CHECK(std::chrono::steady_clock::now() - from >= std::chrono::nanoseconds(kRgfxLaterNs));
 	CHECK(timed.ring() == std::vector<RgfxObjId>({0x2001, 0x2002}));
 
-	// At once: the held first, then the destroy alone, its `after` run.
+	// At once: one synchronous call, the held first, the urgent destroy last.
 	log.calls.clear();
 	CHECK(ser.destroy(0x3001));
 	afters = 0;
 	CHECK(ser.destroy(0x3002, [&afters] { afters++; }, /*atOnce*/ true));
 	CHECK(afters == 1);
-	CHECK(log.calls.size() == 2 && log.calls[0].batch && log.calls[0].objs[0] == 0x3001);
-	CHECK(!log.calls[1].batch && log.calls[1].objs[0] == 0x3002);
+	CHECK(log.calls.size() == 1 && log.calls[0].batch);
+	CHECK(log.ring() == std::vector<RgfxObjId>({0x3001, 0x3002}));
+	CHECK(writer.flushLater() && log.calls.size() == 1);
+
+	// No prefix: still the single post. A full prefix is flushed separately.
+	log.calls.clear();
+	CHECK(ser.destroy(0x3010, {}, true));
+	CHECK(log.calls.size() == 1 && !log.calls[0].batch);
+	log.calls.clear();
+	for (RgfxObjId i = 0; i < 170; ++i)
+		CHECK(ser.destroy(0x3100 + i));
+	CHECK(ser.destroy(0x3200, {}, true));
+	CHECK(log.calls.size() == 2 && log.calls[0].batch && log.calls[0].objs.size() == 170);
+	CHECK(!log.calls[1].batch && log.calls[1].objs[0] == 0x3200);
+
+	// Only the last message was refused: the ordinary single post retries it once.
+	log.calls.clear();
+	log.batchTakes = 1;
+	afters = 0;
+	CHECK(ser.destroy(0x3301));
+	CHECK(ser.destroy(0x3302, [&afters] { afters++; }, true));
+	CHECK(afters == 1 && log.calls.size() == 2 && log.calls[0].batch && !log.calls[1].batch);
+	CHECK(writer.flushLater() && log.ring() == std::vector<RgfxObjId>({0x3301, 0x3302}));
+
+	// A short prefix leaves an older message held. The urgent destroy must not be
+	// left there too, or the later retry would destroy the object twice.
+	log.calls.clear();
+	afters = 0;
+	CHECK(ser.destroy(0x3401));
+	CHECK(ser.destroy(0x3402));
+	CHECK(!ser.destroy(0x3403, [&afters] { afters++; }, true));
+	CHECK(afters == 0 && log.ring() == std::vector<RgfxObjId>({0x3401}));
+	log.batchTakes = UINT32_MAX;
+	CHECK(writer.flushLater() && log.ring() == std::vector<RgfxObjId>({0x3401, 0x3402}));
+	CHECK(ser.postWaitingDestroys() && afters == 1);
+	CHECK(log.ring() == std::vector<RgfxObjId>({0x3401, 0x3402, 0x3403}));
+	CHECK(ser.postWaitingDestroys() && afters == 1 && log.ring().size() == 3);
 
 	// The kext takes one of three: the other two stay held, first, and the create behind them is
 	// refused, posting nothing; once the kext takes them, they go, then what follows.
