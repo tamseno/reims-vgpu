@@ -1642,6 +1642,45 @@ interval in the trace. Separate changes to the wake timer from delays imposed
 after the timer has already returned. The former can recover the timer's
 lateness budget, while the latter can still shift callback arrival.
 
+#### Extrapolation between sparse interrupts
+
+The desktop framebuffer's standard modes use the detailed timings in
+`guest/kext/src/RgfxModeTiming.hpp`. Given the active scanout and the rate,
+a listed mode has an integer pixel clock. On Windows the primary display
+keeps the period of that clock while the driver samples occasional vertical
+blanks. It counts each published interrupt once even across idle. A second
+interrupt on the same subscription returns the display to panel tracking
+with a bounded correction. An unlisted mode, a reset and a restored
+subscription start with the ordinary clock selection. Disabling the Windows
+phase guard also disables extrapolation. No new interrupt is requested.
+An asleep display does not use this period. Waking it still requires a
+matching scanout, rate and sparse subscription.
+
+**Measured** on Windows, RTX 5080, WHPX, x86-64 macOS Tahoe at 3840 × 2160
+and 160 Hz, 2026-12-28. The framebuffer reported 9,141,440 pixels per frame
+and 1,462,640,000 Hz. Its display link stepped by 6,249,958 ns. The host's
+measured blank interval was about 6,250,167 ns. This difference moves the
+next calibration by about 0.17 ms in five seconds.
+
+To test sensitivity, a local AppKit program moved one `NSGlassEffectView`
+window at each display-link callback over eight open applications. A
+diagnostic build varied the virtual grid phase in eighths of a period in
+one 210 s run. For each full interval between calibration interrupts, omit
+100 ms at each end. Three visits to a shift of three eighths gave nine
+windows at a median 103.2 successful presents/s. Five unshifted windows
+gave 159.5/s. The full run had 33,601 callbacks, 30,841 guest requests and
+30,842 successful presents, counting the observation boundaries separately.
+The grid offsets were for diagnosis only. The slow phase can differ between
+boots. The host trace measures successful presents before physical scanout.
+
+Two 210 s runs with the same workload and no phase intervention compared the
+previous release with a fast build using extrapolation. The display link
+gave 33,599 and 33,600 callbacks. Successful presents rose from 32,161 to
+33,501, and their 99th percentile interval fell from 12.74 to 7.51 ms.
+The slowest five seconds rose from 89.09 to 159.20 presents/s. The number
+of whole seconds below 138 presents/s fell from 22 to zero. This measures
+the moving glass window, not the frame rate of arbitrary applications.
+
 ### Windows hosts: the guest's disk
 
 On a Windows host every drive takes QEMU's thread pool (`aio=threads`, the

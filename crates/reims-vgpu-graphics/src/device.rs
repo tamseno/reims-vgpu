@@ -27,7 +27,7 @@
 //! Every other ring is a command queue's own (below), so each ring keeps a single producer and
 //! one consumer at a time, one thread sleeps on each, and their `consumer_idle` handshakes never
 //! race.
-//! `reims-vgpu.graphics-refresh` runs at the display's refresh rate (`Shared::refresh_period_ns`:
+//! `reims-vgpu.graphics-refresh` runs at the display's refresh rate (`Shared::refresh_timing`:
 //! its screen's, [`Screen::mode`], or the lower one the guest set where it took
 //! `RGFX_FEATURE_EXT_DISPLAY_RATE` and the display offers it): at each
 //! refresh it has the screen show the scanout again ([`Screen::present`]) where the guest has
@@ -319,6 +319,8 @@ mod gate;
 mod guest_drivers;
 mod guest_times;
 mod lanes;
+#[cfg(windows)]
+mod virtual_period;
 mod vt;
 
 pub use vt::{VtAnswer, VtLink, VtMessage, VtSurface};
@@ -959,7 +961,7 @@ pub trait Host: Send + Sync + 'static {
     /// display has one after each present, and at each tick of its grid while an answer is owed;
     /// with nothing to refresh, none (the module doc). `period_ns` is the display's period, its
     /// grid's, in nanoseconds: the one its refresh thread stepped to this refresh by
-    /// (`Shared::refresh_period_ns` as the thread read it), not the time since the refresh
+    /// (`Shared::refresh_timing` as the thread read it), not the time since the refresh
     /// before, which a thread woken late for one tick and on time for the next makes short. The
     /// default does nothing.
     fn refreshed(&self, display: u32, period_ns: u64) {
@@ -2616,6 +2618,10 @@ struct VblankArm {
     /// Prediction for after the first notification, not a time to send one.
     #[cfg(windows)]
     next: u64,
+    /// Published interrupts in this subscription, capped at two. Skipped ticks
+    /// and ticks preceding the enable do not turn a sample into a stream.
+    #[cfg(windows)]
+    deliveries: u8,
     /// A rig drives its own synthetic refresh grid.
     #[cfg(test)]
     test_time: Option<u64>,
@@ -2630,9 +2636,24 @@ impl VblankArm {
         #[cfg(windows)]
         {
             self.next = next_vblank_check(self.since, now);
+            self.deliveries = 0;
         }
         self.since = now;
     }
+
+    #[cfg(windows)]
+    fn published(&mut self, since: u64) {
+        // The guest can disarm and re-arm between posting and taking the lock.
+        if self.since == since {
+            self.deliveries = (self.deliveries + 1).min(2);
+        }
+    }
+}
+
+struct RefreshTiming {
+    mode: u64,
+    #[cfg(windows)]
+    software: Option<u64>,
 }
 
 impl Display {
@@ -2786,7 +2807,7 @@ pub(crate) struct DisplayState {
     pub(crate) told: Option<Vec<Mode>>,
     /// The rate of the mode the guest set, in thousandths of a hertz, as its last
     /// `SET_DISPLAY_RATE` named it: the display's refreshes run at it while it offers a mode at
-    /// it (`Shared::refresh_period_ns`).
+    /// it (`Shared::refresh_timing`).
     pub(crate) rate_mhz: Option<u32>,
     /// A `DISPLAY_CHANGED` is owed.
     changed: bool,
@@ -5621,20 +5642,40 @@ impl Shared {
     /// last told among them, and otherwise of its screen's mode ([`Screen::mode`]). A rate the
     /// display no longer offers (the window moved to a screen that lists it not) gives way to
     /// the screen's at the refresh that finds the change.
-    pub(crate) fn refresh_period_ns(&self, display: &Display) -> u64 {
+    fn refresh_timing(&self, display: &Display) -> RefreshTiming {
         let screen = display.screen.mode();
         let state = display.state.lock();
         let offered = |rate: u32| {
             (state.told.as_ref()).is_some_and(|told| told.iter().any(|m| m.refresh_mhz == rate))
         };
-        match state.rate_mhz {
+        let mode = match state.rate_mhz {
             Some(rate) if offered(rate) => Mode {
                 refresh_mhz: rate,
                 ..screen
             }
             .period_ns(),
             _ => screen.period_ns(),
+        };
+        RefreshTiming {
+            mode,
+            // RgfxFeatures.hpp: the desktop framebuffer takes display power,
+            // the mobile display pipe takes cursor colour instead.
+            #[cfg(windows)]
+            software: if self.started()
+                && self.driver_took(RGFX_FEATURE_DISPLAY_POWER)
+                && !self.driver_took(RGFX_FEATURE_CURSOR_COLOR)
+                && self.driver_took_ext(RGFX_FEATURE_EXT_DISPLAY_RATE)
+            {
+                virtual_period::period(&state)
+            } else {
+                None
+            },
         }
+    }
+
+    #[cfg(test)]
+    fn refresh_period_ns(&self, display: &Display) -> u64 {
+        self.refresh_timing(display).mode
     }
 
     /// Whether `len` bytes at `offset` lie in display `id`'s scanout room ([`Self::room`]: the
@@ -8010,7 +8051,8 @@ impl Shared {
             if asleep {
                 warm_ticks = 0;
             }
-            let mode_period = held.take().unwrap_or_else(|| self.refresh_period_ns(shown));
+            let timing = held.take().unwrap_or_else(|| self.refresh_timing(shown));
+            let mode_period = timing.mode;
             #[cfg(windows)]
             let period = if display == 0 && !asleep {
                 // Re-query DWM composition timing at startup, after unplug, and once per ~160
@@ -8020,8 +8062,16 @@ impl Shared {
                 if dwm_sync.is_none() || dwm_refreshes.is_multiple_of(160) {
                     dwm_sync = wake::Wake::dwm_vblank_timing();
                 }
-                match dwm_sync {
-                    Some((dwm_period, dwm_vblank))
+                match (timing.software.filter(|_| phase_guard_on), dwm_sync) {
+                    // The framebuffer generates intervening ticks from its own
+                    // detailed timing. Carry that same grid through idle and
+                    // noisy or missing host samples. Resume panel tracking for
+                    // a stream of interrupts, a new mode or a reset.
+                    (Some(period), _) => {
+                        dwm_phase.extrapolate(mode_period);
+                        period
+                    }
+                    (None, Some((dwm_period, dwm_vblank)))
                         if dwm_period.abs_diff(mode_period).saturating_mul(100) <= mode_period =>
                     {
                         if phase_guard_on {
@@ -8084,7 +8134,7 @@ impl Shared {
                 warm_ticks = warm_ticks.saturating_sub(1);
             } else if self.wait_idle(display, shown) {
                 grid.pass(period, now_ns());
-                held = Some(mode_period);
+                held = Some(timing);
                 #[cfg(windows)]
                 if !phase_guard_on {
                     dwm_sync = None;
@@ -8449,6 +8499,8 @@ impl Shared {
         let seen = id < self.displays_seen();
         // Read under the display's lock, which a plug or an unplug changes it under.
         let connected = &display.connected;
+        #[cfg(windows)]
+        let mut sampling = None;
         let (scanout, vblank, changed, plugs) = {
             let mut display = display.state.lock();
             display.presented = false;
@@ -8458,10 +8510,14 @@ impl Shared {
                 display.changed = true;
             }
             let plugged = connected.load(Ordering::Acquire);
+            let notify = display.vblank && now >= display.arm.since && seen && plugged;
+            #[cfg(windows)]
+            if notify && display.arm.next != 0 && display.arm.deliveries < 2 {
+                sampling = Some(display.arm.since);
+            }
             (
                 display.scanout,
-                (display.vblank && now >= display.arm.since && seen && plugged)
-                    .then_some(display.refreshes),
+                notify.then_some(display.refreshes),
                 display.changed && seen,
                 display.plugs,
             )
@@ -8484,6 +8540,12 @@ impl Shared {
             } else {
                 self.post_event(&sized(&event), epoch, true)
             };
+            #[cfg(windows)]
+            if posted == Post::Done
+                && let Some(since) = sampling
+            {
+                display.state.lock().arm.published(since);
+            }
             if posted == Post::NoRoom {
                 self.control_full_dropped.fetch_add(1, Ordering::Relaxed);
                 log::warn!(
@@ -8701,12 +8763,20 @@ fn phase_guard_disabled() -> bool {
 #[derive(Default)]
 struct DwmPhase {
     mode: Option<u64>,
+    /// Extrapolation can accumulate a real offset larger than an ordinary
+    /// sample's noise bound. Recover it at the same bounded rate.
+    reacquiring: bool,
 }
 
 #[cfg(windows)]
 impl DwmPhase {
     fn reset(&mut self) {
-        self.mode = None;
+        *self = Self::default();
+    }
+
+    fn extrapolate(&mut self, mode: u64) {
+        self.mode = Some(mode);
+        self.reacquiring = true;
     }
 
     fn align(
@@ -8718,6 +8788,7 @@ impl DwmPhase {
         now: u64,
     ) -> i64 {
         if self.mode.replace(mode) != Some(mode) || grid.passed >= 4 {
+            self.reacquiring = false;
             return grid.align_phase(period, anchor, u64::MAX);
         }
         let mut probe = RefreshGrid::new(grid.last);
@@ -8725,7 +8796,9 @@ impl DwmPhase {
         let magnitude = error.unsigned_abs();
         let next = grid.last.saturating_add(period);
         // Reject large erratic single-sample offsets and never perturb an imminent deadline.
-        if magnitude > period / 16 || next.saturating_sub(now) <= period / 16 {
+        self.reacquiring &= magnitude > period / 16;
+        if (!self.reacquiring && magnitude > period / 16) || next.saturating_sub(now) <= period / 16
+        {
             return error;
         }
         let step = (magnitude / 8).min(50_000).min(period / 512);
@@ -8767,6 +8840,27 @@ mod dwm_phase_tests {
             assert!(tick.abs_diff(prior + P) <= P / 512);
             prior = tick;
         }
+    }
+
+    #[test]
+    fn returning_to_continuous_interrupts_closes_a_real_gap_gradually() {
+        let mut grid = RefreshGrid::new(20 * P);
+        let mut phase = DwmPhase::default();
+        phase.extrapolate(P);
+        for _ in 0..320 {
+            let prior = grid.last;
+            let now = prior + P / 2;
+            phase.align(&mut grid, P, P, P / 3, now);
+            let (tick, count) = grid.advance(P, now);
+            assert_eq!(count, 1);
+            assert!(tick.abs_diff(prior + P) <= P / 512);
+        }
+        assert!(!phase.reacquiring);
+        assert!((grid.last % P).abs_diff(P / 3) < 10);
+        phase.extrapolate(P);
+        phase.reset();
+        assert!(!phase.reacquiring);
+        assert_eq!(phase.mode, None);
     }
 
     #[test]

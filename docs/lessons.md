@@ -44,6 +44,14 @@ IOFramebuffer can sample callback arrival and extrapolate from it for seconds
 ([IOGraphics-600, handleVBL](https://github.com/apple-oss-distributions/IOGraphics/blob/76285384ff0ce63965a21b8023bf6d7e447fcc19/IOGraphicsFamily/IOFramebuffer.cpp#L5273-L5345)).
 A correct timestamp in the message alone cannot bound that phase error.
 
+An interrupt can be on time and still shift the guest's software clock. A
+fixed framebuffer extrapolates from its pixel count and clock. Using the
+panel's measured period on every tick between sparse interrupts moves the
+next interrupt relative to that extrapolation. Check the change of phase
+over several minutes, including idle. Count published interrupts separately
+from the ticks they cover. Several hundred elapsed ticks can give only one
+interrupt. See `a_sparse_framebuffer_counts_interrupts_not_dormant_ticks`.
+
 ## The platform and the runtime
 
 - A block that a C client passes as a command buffer handler can have no Objective-C class. Metal on an M4 Pro schedules and completes such a global block. ARC can try to retain the argument on entry, before the first line of the method, and an array of objects sends the block messages too. When a handler fails at registration, check how the method takes the block as well as how it stores it. Use the Blocks runtime for both stages and release each copy after its call. A test that records the destruction of each capture between calls catches an array that holds them all to the end of the stage.

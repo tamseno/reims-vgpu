@@ -2283,8 +2283,18 @@ fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks(
     assert_eq!(*rig.degraded.lock(), [ControlRingFull]);
     let since = full_since(&rig);
     assert!(since != 0 && since <= now_ns(), "the spell's beginning");
+    // These two refreshes find no room. Neither consumes a sample of the
+    // sparse subscription even though both advance the refresh count.
+    #[cfg(windows)]
+    {
+        let mut state = rig.device.shared.displays[0].state.lock();
+        state.arm.next = 1;
+        state.arm.deliveries = 0;
+    }
     rig.refresh();
     rig.refresh();
+    #[cfg(windows)]
+    assert_eq!(rig.device.shared.displays[0].state.lock().arm.deliveries, 0);
     let dropped = &rig.device.shared.control_full_dropped;
     assert_eq!(dropped.load(Ordering::Relaxed), 2);
     assert_eq!(full_since(&rig), since, "one spell");
@@ -2314,6 +2324,8 @@ fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks(
     assert_eq!((v.header.r#type, v.count), (RGFX_EVT_VBLANK, 4));
     assert_eq!(rig.degraded.lock().len(), told.len());
     assert_eq!(full_since(&rig), 0, "the spell is over");
+    #[cfg(windows)]
+    assert_eq!(rig.device.shared.displays[0].state.lock().arm.deliveries, 1);
 }
 
 /// A command answered as it is taken is timed from its take to its answer's post: none is late, and
@@ -8115,4 +8127,81 @@ fn guest_bundle_tells_the_host_what_the_accelerator_found() {
         ]
     );
     assert_eq!(rig.device.mmio_read(RGFX_REG_GUEST_BUNDLE.into()), 0);
+}
+
+/// A desktop driver that samples VBLANK cannot have its software period
+/// perturbed by dormant ticks. A continuous subscriber still uses the panel.
+#[cfg(windows)]
+#[test]
+fn a_sparse_framebuffer_counts_interrupts_not_dormant_ticks() {
+    struct Desktop;
+    impl Host for Desktop {
+        fn raise_interrupt(&self, _vector: u32) {}
+        fn features(&self) -> u64 {
+            RGFX_FEATURE_DISPLAY_POWER
+        }
+        fn features_ext(&self) -> u32 {
+            RGFX_FEATURE_EXT_DISPLAY_RATE
+        }
+    }
+    let mut rig = Rig::with_host(Box::new(Desktop));
+    *rig.mode.lock() = Mode {
+        refresh_mhz: 160_000,
+        ..MODE
+    };
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DISPLAY_POWER >> 32) as u32,
+    );
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_EXT.into(),
+        RGFX_FEATURE_EXT_DISPLAY_RATE,
+    );
+    rig.start();
+    rig.send(get_displays());
+    rig.event().unwrap();
+    let seq = rig.send(scanout(
+        MODE.width,
+        MODE.height,
+        MODE.width * 4,
+        RGFX_ALLOCATIONS_OFFSET,
+    ));
+    assert_eq!(rig.complete(), (seq, RGFX_STATUS_OK));
+    let seq = rig.send(display_rate(0, 160_000));
+    assert_eq!(rig.complete(), (seq, RGFX_STATUS_OK));
+    let set = |r: &mut Rig, time, enabled| {
+        r.device.shared.displays[0].state.lock().arm.test_time = Some(time);
+        let seq = r.send(vblank(enabled));
+        assert_eq!(r.complete(), (seq, RGFX_STATUS_OK));
+    };
+    let period = |r: &Rig| {
+        let shared = &r.device.shared;
+        shared.refresh_timing(&shared.displays[0]).software
+    };
+    const FIRST: u64 = 5_000_000_000;
+    set(&mut rig, FIRST, 1);
+    assert_eq!(period(&rig), None);
+    set(&mut rig, FIRST + 1, 0);
+    set(&mut rig, 2 * FIRST, 1);
+    let nominal = period(&rig).expect("a listed rate on the desktop framebuffer");
+    assert!(nominal < 6_250_000);
+    rig.device
+        .shared
+        .refresh_ticks(0, 2 * FIRST - 1, 800, nominal);
+    rig.device.shared.refresh_ticks(0, 2 * FIRST, 801, nominal);
+    let event = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(event.count, 1601);
+    assert_eq!(period(&rig), Some(nominal));
+    set(&mut rig, 2 * FIRST + 1, 0);
+    assert_eq!(period(&rig), Some(nominal));
+    set(&mut rig, 3 * FIRST, 1);
+    rig.device.shared.refresh_ticks(0, 3 * FIRST, 801, nominal);
+    rig.event().unwrap();
+    set(&mut rig, 3 * FIRST + 1, 1);
+    assert_eq!(period(&rig), Some(nominal));
+    rig.device
+        .shared
+        .refresh_ticks(0, 3 * FIRST + nominal, 1, nominal);
+    rig.event().unwrap();
+    assert_eq!(period(&rig), None);
 }
