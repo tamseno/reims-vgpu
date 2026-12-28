@@ -230,7 +230,11 @@ fn a_context_goes_with_its_owner_or_with_the_last_lease_after_it() {
     assert_eq!(host.open.load(Ordering::SeqCst), 0, "idle");
     let gpu = on_demand(&host, hour, |_| {});
     let lease = gpu.lease();
+    #[cfg(windows)]
+    assert!(lease.has_owner());
     drop(gpu);
+    #[cfg(windows)]
+    assert!(!lease.has_owner());
     assert!(lease.gpu().is_ok(), "held by a session");
     drop(lease);
     assert_eq!(host.open.load(Ordering::SeqCst), 0, "its last lease");
@@ -254,7 +258,10 @@ fn device_linger_uses_blackwell_30m_pre_blackwell_5m_and_honors_env_override() {
         "pre-Blackwell GPUs use 5 min linger"
     );
     assert_eq!(linger_for_device(12, Some("60")), Duration::from_secs(60));
-    assert_eq!(linger_for_device(8, Some(" 900 ")), Duration::from_secs(900));
+    assert_eq!(
+        linger_for_device(8, Some(" 900 ")),
+        Duration::from_secs(900)
+    );
     assert_eq!(
         linger_for_device(12, Some("invalid")),
         Duration::from_secs(1800)
