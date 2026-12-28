@@ -1976,6 +1976,23 @@ the network's profile, before any answer. While they stand, the forward
 answers on the host itself, and a connection from another host times out.
 Forwards on 127.0.0.1 alone raise no dialog and add no rule.
 
+The Windows main loop probes socket readiness in batches of at most
+`FD_SETSIZE` entries. Winsock silently drops entries added to a full set.
+This can strand a DNS reply behind idle TCP connections even after the
+shared socket event has woken the main loop. The batches are nonblocking.
+Only the existing GLib wait sleeps. The original indices stay valid for
+all of libslirp's callbacks.
+
+**Measured** on Windows 11 with a WHPX macOS 26 guest, 2026-12-28. A
+loopback-only echo service accepted all 128 TCP connections. With a single
+64-entry set, in both runs only 64 of 128 first replies reached the guest
+within one second. At 80 and 96 connections the count also stopped at 64.
+With batches the guest received both replies on every connection. For
+each of 64, 80 and 128 idle TCP connections a separate UDP echo probe
+received zero of three replies within 330 ms apiece before the change,
+and all three after it. The host sent every reply. This isolates local
+socket delivery from any delay at an external service.
+
 libslirp, the host's own library on every host, answers the guest's DNS
 server, 10.0.2.3, from the first IPv4 `nameserver` of the host's
 `/etc/resolv.conf`, and passes on what that server says, SERVFAIL included.

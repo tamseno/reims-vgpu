@@ -2767,6 +2767,108 @@ index 9f07af581e5f7953b151486bf76243744a21660f..3dd95529849b0e2ee21016d483302df9
      g_test_add_func("/reims-ram-prefault/pc",
                      test_a_pcs_ram_is_taken_once_from_1_mib);
      g_test_add_func("/reims-ram-prefault/floor",
+diff --git a/tests/unit/test-util-sockets.c b/tests/unit/test-util-sockets.c
+index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..c1a4ca0e00d21bae5013839bba5e2cd058542767 100644
+--- a/tests/unit/test-util-sockets.c
++++ b/tests/unit/test-util-sockets.c
+@@ -20,6 +20,7 @@
+
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
++#include "qemu/notify.h"
+ #include "qemu/sockets.h"
+ #include "qapi/error.h"
+ #include "socket-helpers.h"
+@@ -50,6 +51,80 @@ static void test_fd_is_socket_good(void)
+     close(fd);
+ }
+
++#ifdef _WIN32
++typedef struct SocketPoll {
++    Notifier notifier;
++    GPollFD fds[2 * FD_SETSIZE + 1];
++    guint start;
++    bool done;
++} SocketPoll;
++
++static void poll_sockets(Notifier *notifier, void *opaque)
++{
++    SocketPoll *test = container_of(notifier, SocketPoll, notifier);
++    MainLoopPoll *poll = opaque;
++
++    if (poll->state == MAIN_LOOP_POLL_FILL) {
++        test->start = poll->pollfds->len;
++        g_array_append_vals(poll->pollfds, test->fds, ARRAY_SIZE(test->fds));
++        return;
++    }
++    g_assert_cmpint(poll->state, ==, MAIN_LOOP_POLL_OK);
++    memcpy(test->fds, &g_array_index(poll->pollfds, GPollFD, test->start),
++           sizeof(test->fds));
++    test->done = true;
++}
++
++/* Fill two Winsock sets, then leave a single readable socket in the tail. */
++static void test_socket_poll_batches(void)
++{
++    SocketPoll test = { .notifier.notify = poll_sockets };
++    const unsigned last = ARRAY_SIZE(test.fds) - 1;
++    int sockets[ARRAY_SIZE(test.fds)];
++    struct sockaddr_in addr = {
++        .sin_family = AF_INET,
++        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++    };
++    struct sockaddr *sa = (struct sockaddr *)&addr;
++    socklen_t len = sizeof(addr);
++    struct timeval tv = { .tv_sec = 2 };
++    fd_set readable;
++
++    for (unsigned i = 0; i <= last; i++) {
++        sockets[i] = qemu_socket(AF_INET, SOCK_DGRAM, 0);
++        g_assert_cmpint(sockets[i], >=, 0);
++        g_assert_cmpint(bind(sockets[i], sa, len), ==, 0);
++        test.fds[i].fd = _get_osfhandle(sockets[i]);
++        test.fds[i].events = G_IO_IN | G_IO_OUT;
++    }
++    g_assert_cmpint(getsockname(sockets[last], sa, &len), ==, 0);
++    g_assert_cmpint(sendto(sockets[0], "a", 1, 0, sa, len), ==, 1);
++    FD_ZERO(&readable);
++    FD_SET((SOCKET)test.fds[last].fd, &readable);
++    g_assert_cmpint(select(0, &readable, NULL, NULL, &tv), ==, 1);
++
++    main_loop_poll_add_notifier(&test.notifier);
++    main_loop_wait(true);
++    g_assert_true(test.done);
++    for (unsigned i = 0; i <= last; i++) {
++        int expected = G_IO_OUT | (i == last ? G_IO_IN : 0);
++
++        g_assert_cmpint(test.fds[i].revents, ==, expected);
++        test.fds[i].events = G_IO_IN;
++    }
++
++    /* Previously writable entries must be cleared in both idle batches. */
++    test.done = false;
++    main_loop_wait(true);
++    main_loop_poll_remove_notifier(&test.notifier);
++    g_assert_true(test.done);
++    for (unsigned i = 0; i <= last; i++) {
++        g_assert_cmpint(test.fds[i].revents, ==, i == last ? G_IO_IN : 0);
++        close(sockets[i]);
++    }
++}
++#endif
++
+ static int mon_fd = -1;
+ static const char *mon_fdname;
+ __thread Monitor *cur_mon;
+@@ -583,6 +658,8 @@ int main(int argc, char **argv)
+                         test_socket_fd_pass_num_bad);
+         g_test_add_func("/socket/fd-pass/num/nocli",
+                         test_socket_fd_pass_num_nocli);
++#else
++        g_test_add_func("/util/socket/poll-batches", test_socket_poll_batches);
+ #endif
+     }
+
 diff --git a/tests/unit/test-whpx-mmio.c b/tests/unit/test-whpx-mmio.c
 index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770119c55d9 100644
 --- a/tests/unit/test-whpx-mmio.c
@@ -2945,6 +3047,149 @@ index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770
      g_test_add_func("/whpx-mmio/decode/stores", test_decode_stores);
      g_test_add_func("/whpx-mmio/decode/refused", test_decode_refused);
      g_test_add_func("/whpx-mmio/effective-address", test_effective_address);
+diff --git a/util/main-loop.c b/util/main-loop.c
+index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a084565d43f67fdf57e4591cbd4988bf2aa782d7 100644
+--- a/util/main-loop.c
++++ b/util/main-loop.c
+@@ -445,53 +445,60 @@ void qemu_del_wait_object(HANDLE handle, WaitObjectFunc *func, void *opaque)
+     }
+ }
+
+-static int pollfds_fill(GArray *pollfds, fd_set *rfds, fd_set *wfds,
+-                        fd_set *xfds)
++/*
++ * Winsock's FD_SET silently ignores further sockets once the set is full.
++ * Every call is a nonblocking probe. Keep the original indices for clients
++ * such as slirp, which can append its UDP sockets after many TCP sockets.
++ */
++static int pollfds_select(GPollFD *fds, guint count)
+ {
+-    int nfds = -1;
+-    int i;
++    struct timeval tv0 = { 0 };
++    fd_set rfds, wfds, xfds;
++    int ret;
++
++    FD_ZERO(&rfds);
++    FD_ZERO(&wfds);
++    FD_ZERO(&xfds);
++    for (guint i = 0; i < count; i++) {
++        SOCKET fd = fds[i].fd;
++        int events = fds[i].events;
+
+-    for (i = 0; i < pollfds->len; i++) {
+-        GPollFD *pfd = &g_array_index(pollfds, GPollFD, i);
+-        int fd = pfd->fd;
+-        int events = pfd->events;
++        fds[i].revents = 0;
+         if (events & G_IO_IN) {
+-            FD_SET(fd, rfds);
+-            nfds = MAX(nfds, fd);
++            FD_SET(fd, &rfds);
+         }
+         if (events & G_IO_OUT) {
+-            FD_SET(fd, wfds);
+-            nfds = MAX(nfds, fd);
++            FD_SET(fd, &wfds);
+         }
+         if (events & G_IO_PRI) {
+-            FD_SET(fd, xfds);
+-            nfds = MAX(nfds, fd);
++            FD_SET(fd, &xfds);
+         }
+     }
+-    return nfds;
+-}
+-
+-static void pollfds_poll(GArray *pollfds, int nfds, fd_set *rfds,
+-                         fd_set *wfds, fd_set *xfds)
+-{
+-    int i;
++    if (!rfds.fd_count && !wfds.fd_count && !xfds.fd_count) {
++        return 0;
++    }
++    /* Winsock ignores the first argument and rejects three empty sets. */
++    ret = select(0, &rfds, &wfds, &xfds, &tv0);
++    if (ret <= 0) {
++        return ret;
++    }
+
+-    for (i = 0; i < pollfds->len; i++) {
+-        GPollFD *pfd = &g_array_index(pollfds, GPollFD, i);
+-        int fd = pfd->fd;
++    for (guint i = 0; i < count; i++) {
++        SOCKET fd = fds[i].fd;
+         int revents = 0;
+
+-        if (FD_ISSET(fd, rfds)) {
++        if (FD_ISSET(fd, &rfds)) {
+             revents |= G_IO_IN;
+         }
+-        if (FD_ISSET(fd, wfds)) {
++        if (FD_ISSET(fd, &wfds)) {
+             revents |= G_IO_OUT;
+         }
+-        if (FD_ISSET(fd, xfds)) {
++        if (FD_ISSET(fd, &xfds)) {
+             revents |= G_IO_PRI;
+         }
+-        pfd->revents = revents & pfd->events;
++        fds[i].revents = revents & fds[i].events;
+     }
++    return ret;
+ }
+
+ static int os_host_main_loop_wait(int64_t timeout)
+@@ -504,9 +511,6 @@ static int os_host_main_loop_wait(int64_t timeout)
+     WaitObjects *w = &wait_objects;
+     gint poll_timeout;
+     int64_t poll_timeout_ns;
+-    static struct timeval tv0;
+-    fd_set rfds, wfds, xfds;
+-    int nfds;
+
+     g_main_context_acquire(context);
+
+@@ -520,18 +524,19 @@ static int os_host_main_loop_wait(int64_t timeout)
+         return ret;
+     }
+
+-    FD_ZERO(&rfds);
+-    FD_ZERO(&wfds);
+-    FD_ZERO(&xfds);
+-    nfds = pollfds_fill(gpollfds, &rfds, &wfds, &xfds);
+-    if (nfds >= 0) {
+-        select_ret = select(nfds + 1, &rfds, &wfds, &xfds, &tv0);
+-        if (select_ret != 0) {
+-            timeout = 0;
+-        }
+-        if (select_ret > 0) {
+-            pollfds_poll(gpollfds, nfds, &rfds, &wfds, &xfds);
++    for (guint start = 0; start < gpollfds->len; ) {
++        guint count = MIN(gpollfds->len - start, FD_SETSIZE);
++        GPollFD *fds = &g_array_index(gpollfds, GPollFD, start);
++        int ready = pollfds_select(fds, count);
++
++        /* An idle or failed batch must not hide a ready one. */
++        if (ready > 0 || !select_ret) {
++            select_ret = ready;
+         }
++        start += count;
++    }
++    if (select_ret != 0) {
++        timeout = 0;
+     }
+
+     g_main_context_prepare(context, &max_priority);
+@@ -578,7 +583,7 @@ static int os_host_main_loop_wait(int64_t timeout)
+
+     g_main_context_release(context);
+
+-    return select_ret || g_poll_ret;
++    return select_ret < 0 ? -1 : (select_ret || g_poll_ret);
+ }
+ #endif
+
 diff --git a/util/oslib-win32.c b/util/oslib-win32.c
 index 4f19e906d65cae05bd4d127ab1721cb8a986bdb3..34f7aefb468a5c4fa79e84f817117305083430d0 100644
 --- a/util/oslib-win32.c

@@ -52,6 +52,12 @@ over several minutes, including idle. Count published interrupts separately
 from the ticks they cover. Several hundred elapsed ticks can give only one
 interrupt. See `a_sparse_framebuffer_counts_interrupts_not_dormant_ticks`.
 
+On Windows a socket wakeup can succeed and its data still never be read.
+Winsock's `FD_SET` stops adding sockets at capacity without an error.
+Exercise more than two sets, check the index of the last readable socket
+and repeat with the earlier sets idle. Clear each batch's stale readiness
+even if its probe returns zero. See `/util/socket/poll-batches`.
+
 ## The platform and the runtime
 
 - A block that a C client passes as a command buffer handler can have no Objective-C class. Metal on an M4 Pro schedules and completes such a global block. ARC can try to retain the argument on entry, before the first line of the method, and an array of objects sends the block messages too. When a handler fails at registration, check how the method takes the block as well as how it stores it. Use the Blocks runtime for both stages and release each copy after its call. A test that records the destruction of each capture between calls catches an array that holds them all to the end of the stage.
