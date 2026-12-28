@@ -27,7 +27,8 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use crate::core::raise::death::{DeathId, DeathKind, fatal_with_detail};
 use crate::core::sync::lock_unless_orphaned;
@@ -180,12 +181,106 @@ enum Sort {
     Measure,
 }
 
-/// A code's count in [`COUNTED`]: the table's own, counted under its lock, or a [`Counter`]'s,
-/// counted with no lock.
+/// Number of slots in the lock-free hot-path lookup cache for [`count_in`].
+/// A boot counts ~240–350 distinct codes; 1024 keeps load factor <= 35% with 1–2 probes.
+const FAST_SLOTS_LEN: usize = 1024;
+const FAST_SLOTS_MASK: usize = FAST_SLOTS_LEN - 1;
+
+/// One entry in [`FAST_SLOTS`], mapping a static code string `(code.as_ptr(), code.len())`
+/// to its leaked `&'static AtomicU64` counter. Published with `Release` store on `ptr` after
+/// storing `len` and `counter` (loaded `Acquire` on `ptr` by readers).
+struct FastSlot {
+    /// Non-zero `code.as_ptr() as usize` once populated.
+    ptr: AtomicUsize,
+    /// Byte length `code.len()`, distinguishing prefix slices sharing the same base pointer.
+    len: AtomicUsize,
+    /// Pointer to the `&'static AtomicU64` registered in [`COUNTED`].
+    counter: AtomicPtr<AtomicU64>,
+}
+
+impl FastSlot {
+    const fn empty() -> Self {
+        FastSlot {
+            ptr: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
+            counter: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+}
+
+/// Lock-free open-addressed cache from `(code.as_ptr(), code.len())` -> `&'static AtomicU64`,
+/// avoiding [`COUNTED`]'s global mutex on every hot `count_kind` / `count_measure` call.
+static FAST_SLOTS: [FastSlot; FAST_SLOTS_LEN] = [const { FastSlot::empty() }; FAST_SLOTS_LEN];
+
+#[inline]
+fn fast_hash(ptr: usize, len: usize) -> usize {
+    // SplitMix-style avalanche over pointer and length bits.
+    let mut x = (ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (len as u64);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    (x as usize) & FAST_SLOTS_MASK
+}
+
+/// Lock-free lookup of `code`'s `&'static AtomicU64` by its `(ptr, len)` identity.
+#[inline]
+fn fast_lookup(code: &'static str) -> Option<&'static AtomicU64> {
+    let key_ptr = code.as_ptr() as usize;
+    let key_len = code.len();
+    if key_ptr == 0 {
+        return None;
+    }
+    let start = fast_hash(key_ptr, key_len);
+    for probe in 0..8 {
+        let slot = &FAST_SLOTS[(start + probe) & FAST_SLOTS_MASK];
+        let seen = slot.ptr.load(Ordering::Acquire);
+        if seen == key_ptr && slot.len.load(Ordering::Relaxed) == key_len {
+            let ptr = slot.counter.load(Ordering::Relaxed);
+            if !ptr.is_null() {
+                // SAFETY: `len` and `counter` are published before `ptr` with `Release` ordering
+                // (`counter` points to a `&'static AtomicU64` from `Counter::total` or `Box::leak`).
+                return Some(unsafe { &*ptr });
+            }
+            return None;
+        }
+        if seen == 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Records `(code.as_ptr(), code.len()) -> counter` in [`FAST_SLOTS`] under [`COUNTED`]'s lock.
+/// Best-effort: if all 8 probe slots are full, callers still fall back to [`COUNTED`] cleanly.
+fn fast_insert(code: &'static str, counter: &'static AtomicU64) {
+    let key_ptr = code.as_ptr() as usize;
+    let key_len = code.len();
+    if key_ptr == 0 {
+        return;
+    }
+    let start = fast_hash(key_ptr, key_len);
+    let raw = (counter as *const AtomicU64).cast_mut();
+    for probe in 0..8 {
+        let slot = &FAST_SLOTS[(start + probe) & FAST_SLOTS_MASK];
+        let seen = slot.ptr.load(Ordering::Relaxed);
+        if seen == key_ptr && slot.len.load(Ordering::Relaxed) == key_len {
+            return;
+        }
+        if seen == 0 {
+            slot.len.store(key_len, Ordering::Relaxed);
+            slot.counter.store(raw, Ordering::Relaxed);
+            slot.ptr.store(key_ptr, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// A code's count in [`COUNTED`]: every code is backed by a `&'static AtomicU64` (either a
+/// [`Counter`]'s `total` or a single leaked `AtomicU64` per distinct code), so hot increments
+/// never acquire [`COUNTED`]'s mutex while [`count_kinds_as`] and [`counts_by_sort`] still
+/// serialize multi-code snapshots under [`COUNTED`]'s lock.
 enum Count {
-    /// Counted under the table's lock.
-    Own(u64),
-    /// The code's [`Counter`]'s.
+    /// Backed by a `&'static AtomicU64`.
     Of(&'static AtomicU64),
 }
 
@@ -193,26 +288,31 @@ impl Count {
     /// The count.
     fn get(&self) -> u64 {
         match self {
-            Count::Own(n) => *n,
             Count::Of(n) => n.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The underlying atomic counter.
+    fn atomic(&self) -> &'static AtomicU64 {
+        match self {
+            Count::Of(n) => n,
         }
     }
 
     /// `n` more, at most `u64::MAX`.
     fn add(&mut self, n: u64) {
-        match self {
-            Count::Own(k) => *k = k.saturating_add(n),
-            Count::Of(k) => add_to(k, n),
-        }
+        add_to(self.atomic(), n);
     }
 
     /// The count set to `n`.
     fn set(&mut self, n: u64) {
-        match self {
-            Count::Own(k) => *k = n,
-            Count::Of(k) => k.store(n, Ordering::Relaxed),
-        }
+        self.atomic().store(n, Ordering::Relaxed);
     }
+}
+
+/// Allocates a `&'static AtomicU64` initialized to `initial` for a newly discovered code.
+fn leak_counter(initial: u64) -> &'static AtomicU64 {
+    Box::leak(Box::new(AtomicU64::new(initial)))
 }
 
 /// Adds `n` to `count`, at most to `u64::MAX`, as the table's own counts add.
@@ -231,9 +331,12 @@ fn add_to(count: &AtomicU64, n: u64) {
 pub struct Counter {
     /// The code.
     code: &'static str,
-    /// Its count since the process began.
+    /// Its own atomic backing when this [`Counter`] registered the code first.
     total: AtomicU64,
-    /// Whether the table lists [`Self::total`] under the code.
+    /// Pointer to the shared `&'static AtomicU64` listed in [`COUNTED`] (either `&self.total` or
+    /// the existing entry created by an earlier [`count_in`] call for the same code).
+    slot: AtomicPtr<AtomicU64>,
+    /// Whether the table lists this counter's backing under the code.
     listed: AtomicBool,
 }
 
@@ -243,6 +346,7 @@ impl Counter {
         Counter {
             code,
             total: AtomicU64::new(0),
+            slot: AtomicPtr::new(ptr::null_mut()),
             listed: AtomicBool::new(false),
         }
     }
@@ -275,32 +379,38 @@ impl Counter {
     /// the first time, as it is listed.
     fn with<T>(&'static self, count: impl FnOnce(&AtomicU64) -> T) -> T {
         if self.listed.load(Ordering::Acquire) {
-            count(&self.total)
+            let ptr = self.slot.load(Ordering::Relaxed);
+            // SAFETY: `slot` is published before `listed` with `Release` ordering and always
+            // points to a `&'static AtomicU64`.
+            count(unsafe { &*ptr })
         } else {
             self.list(count)
         }
     }
 
-    /// The first count: the count listed in the table under the code, where it takes the place, and
-    /// the count, of the code's entry counted by [`count_measure_by`]; then `count` done to it,
-    /// under the table's lock.
+    /// The first count: binds this counter to the table's `&'static AtomicU64` for `self.code`
+    /// (adopting an existing entry created earlier by [`count_in`], or registering `&self.total`),
+    /// then runs `count` under the table's lock.
     #[cold]
     fn list<T>(&'static self, count: impl FnOnce(&AtomicU64) -> T) -> T {
         let mut counted = COUNTED.lock();
         if !self.listed.load(Ordering::Relaxed) {
-            match counted.of(self.code) {
-                Some(own @ Count::Own(_)) => {
-                    add_to(&self.total, own.get());
-                    *own = Count::Of(&self.total);
+            let backing: &'static AtomicU64 = match counted.of(self.code) {
+                Some(existing) => existing.atomic(),
+                None => {
+                    let atom: &'static AtomicU64 = &self.total;
+                    counted.list(self.code, Count::Of(atom), Sort::Measure);
+                    atom
                 }
-                // A second counter of the code is listed apart; the line sums the two.
-                Some(Count::Of(_)) | None => {
-                    counted.list(self.code, Count::Of(&self.total), Sort::Measure);
-                }
-            }
+            };
+            fast_insert(self.code, backing);
+            self.slot
+                .store((backing as *const AtomicU64).cast_mut(), Ordering::Relaxed);
             self.listed.store(true, Ordering::Release);
         }
-        count(&self.total)
+        let ptr = self.slot.load(Ordering::Relaxed);
+        // SAFETY: initialized above under `COUNTED`'s lock to a `&'static AtomicU64`.
+        count(unsafe { &*ptr })
     }
 }
 
@@ -421,15 +531,36 @@ pub fn count_measure_by(code: &'static str, n: u64) {
 }
 
 /// Counts `n` more under `code`, of `sort` where it is the code's first.
+#[inline]
 fn count_in(code: &'static str, n: u64, sort: Sort) {
     if n == 0 {
         return;
     }
-    let mut counted = COUNTED.lock();
-    match counted.of(code) {
-        Some(k) => k.add(n),
-        None => counted.list(code, Count::Own(n), sort),
+    if let Some(atom) = fast_lookup(code) {
+        add_to(atom, n);
+        return;
     }
+    count_in_slow(code, n, sort);
+}
+
+/// First-seen registration path for [`count_in`]: resolves by string text under [`COUNTED`]'s
+/// lock (merging distinct static pointers of equal text) and caches `(code.as_ptr(), code.len())`
+/// in [`FAST_SLOTS`] so all subsequent calls stay lock-free.
+#[cold]
+fn count_in_slow(code: &'static str, n: u64, sort: Sort) {
+    let mut counted = COUNTED.lock();
+    let atom = match counted.of(code) {
+        Some(k) => {
+            k.add(n);
+            k.atomic()
+        }
+        None => {
+            let atom = leak_counter(n);
+            counted.list(code, Count::Of(atom), sort);
+            atom
+        }
+    };
+    fast_insert(code, atom);
 }
 
 /// Sets each measure's code of `values` to its value, all under one hold of the counts, so a
@@ -439,10 +570,18 @@ fn count_in(code: &'static str, n: u64, sort: Sort) {
 pub fn count_kinds_as(values: &[(&'static str, u64)]) {
     let mut counted = COUNTED.lock();
     for &(code, n) in values {
-        match counted.of(code) {
-            Some(k) => k.set(n),
-            None => counted.list(code, Count::Own(n), Sort::Measure),
-        }
+        let atom = match counted.of(code) {
+            Some(k) => {
+                k.set(n);
+                k.atomic()
+            }
+            None => {
+                let atom = leak_counter(n);
+                counted.list(code, Count::Of(atom), Sort::Measure);
+                atom
+            }
+        };
+        fast_insert(code, atom);
     }
 }
 
@@ -1129,5 +1268,21 @@ mod tests {
         assert_eq!(counted(INNER.live_most), 2);
         assert_eq!(live_now(INNER), 2);
         assert_eq!(counted(OUTER.made), 0);
+    }
+
+    /// Distinct `&'static str` prefix slices sharing the same base pointer must not collide in
+    /// [`FAST_SLOTS`].
+    #[test]
+    fn prefix_slices_sharing_a_base_pointer_count_separately() {
+        const FULL: &str = "test-fast-slot-prefix-collision-full";
+        let prefix: &'static str = &FULL[..21];
+        assert_eq!(prefix.as_ptr(), FULL.as_ptr());
+        assert_ne!(prefix.len(), FULL.len());
+        count_measure_by(FULL, 3);
+        count_measure_by(prefix, 7);
+        count_measure_by(FULL, 2);
+        count_measure_by(prefix, 11);
+        assert_eq!(counted(FULL), 5);
+        assert_eq!(counted(prefix), 18);
     }
 }

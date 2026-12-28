@@ -3061,7 +3061,10 @@ mod tests {
         let cores = std::thread::available_parallelism().map_or(MIN_THREADS, |n| n.get());
         let avail = reims_vgpu_vulkan::os::free_memory_beside_guest();
         let host = CompilePool::new(Box::new(|| MonoTime::from_nanos(since_start())));
-        assert_eq!(host.driver_threads(), compile_pool_threads_for(cores, avail));
+        assert_eq!(
+            host.driver_threads(),
+            compile_pool_threads_for(cores, avail)
+        );
         // Constrained RAM caps driver threads cleanly on 8 GB / 16 GB laptops.
         const GIB: u64 = 1 << 30;
         assert_eq!(compile_pool_threads_for(4, Some(2 * GIB)), 2);

@@ -110,9 +110,9 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 #[cfg(not(test))]
 use std::sync::OnceLock;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use reims_vgpu_graphics::keep::{KEEP, Keep};
@@ -168,8 +168,8 @@ fn opt_out_throttling() {
         ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: 0,
     };
-    let size = u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>())
-        .unwrap_or(u32::MAX);
+    let size =
+        u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>()).unwrap_or(u32::MAX);
     // SAFETY: current thread pseudo-handle and live `UNTHROTTLED` struct of exact byte size.
     let _ = unsafe {
         SetThreadInformation(

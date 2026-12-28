@@ -3658,6 +3658,8 @@ pub(crate) struct SurfaceCaches<P: Platform> {
     /// Whether caches of surfaces of two planes are made exportable, for the host's video to
     /// import, and with a surface or without ([`Caches::set_exportable`]).
     exportable: CacheImports,
+    /// Bounded recycle pool of GPU-retired exported 2-plane video surfaces (`exported`).
+    exported_pool: exported::ExportedPool<P>,
     /// The blocks whose caches owe their first fill ([`SurfaceCache::first_fill`]).
     owed: Owed,
     /// The blocks of the begins answered before the fills they make ([`Caches::before_answering`]),
@@ -4145,6 +4147,7 @@ impl<P: Platform> SurfaceCaches<P> {
             deferred_carries: false,
             into_pages: Vec::new(),
             exportable: CacheImports::None,
+            exported_pool: exported::ExportedPool::default(),
             owed: Owed {
                 blocks: HashSet::default(),
                 unlocked: Arc::clone(&unlocked),
@@ -8013,6 +8016,11 @@ impl<P: Platform> SurfaceCaches<P> {
             self.counts.shapes.hold_begin_waits += 1;
             reims_vgpu_vulkan::answer::count_kind(shapes::HOLD_BEGIN_WAITS);
         }
+        let mut pool_landings: Vec<Arc<Landing>> = reads
+            .iter()
+            .filter(|landing| !landing.landed())
+            .map(Arc::clone)
+            .collect();
         let answers = after_reads(reads, answers);
         let written = self.written_since_copy(block);
         let flagged = flags & RGFX_BLOCK_RELEASE_UNHELD != 0;
@@ -8042,10 +8050,45 @@ impl<P: Platform> SurfaceCaches<P> {
             self.write_back(device, block, answers, trace)?;
             self.release_copy = self.out_copy(block);
         }
-        let gone = self.by_block.remove(&block);
+        let mut gone = self.by_block.remove(&block);
         self.owed.remove(&block);
-        if let Some(cache) = &gone {
+        if let Some(cache) = &mut gone {
             self.cache_bytes = self.cache_bytes.saturating_sub(cache.held());
+            let plane_live = cache.shapes.iter().any(|s| s.plane && s.referenced());
+            let waits: Option<Vec<(P::SharedEvent, u64)>> = (!cache.unshaped_live() && !plane_live)
+                .then(|| {
+                    cache
+                        .ended
+                        .iter()
+                        .filter(|(_, marks)| marks.last() > 0)
+                        .try_fold(Vec::new(), |mut waits, (queue, marks)| {
+                            let target = marks.last();
+                            let (event, _) = self.ends.get(queue)?;
+                            if event.signaled_value() < target {
+                                waits.push((event.clone_ref(), target));
+                            }
+                            Some(waits)
+                        })
+                })
+                .flatten();
+            if let Some(waits) = waits
+                && let Some(surface) = cache.surface.take_exported()
+            {
+                if let Some(out) = cache.out.as_ref()
+                    && !out.landing.landed()
+                {
+                    pool_landings.push(Arc::clone(&out.landing));
+                }
+                let mut evicted = self.exported_pool.retire(surface, waits, pool_landings);
+                // A surface evicted (or refused) by the pool goes back on the released cache,
+                // so it drops off this lock on the let-go worker, as it did before pooling.
+                if let Some(first) = evicted.pop() {
+                    cache.surface.restore_exported(first);
+                }
+                if !evicted.is_empty() {
+                    let _ = refusals::refusing(move || drop(evicted));
+                }
+            }
         }
         if let Some(cache) = gone.as_ref().filter(|c| c.deferred.is_some()) {
             self.deferred_bytes = self.deferred_bytes.saturating_sub(cache.length);
@@ -8916,6 +8959,7 @@ impl<P: Platform> SurfaceCaches<P> {
     pub(crate) fn reset(&mut self) {
         let caches = std::mem::take(&mut self.by_block);
         let ends = std::mem::take(&mut self.ends);
+        let pooled_surfaces = self.exported_pool.clear();
         let deferred = std::mem::take(&mut self.deferred);
         for parked in std::mem::take(&mut self.parked) {
             self.forget(&parked.counts);
@@ -8936,7 +8980,9 @@ impl<P: Platform> SurfaceCaches<P> {
                 self.tell = true;
             }
         }
-        if let Err(refusal) = refusals::refusing(move || drop((caches, ends, deferred))) {
+        if let Err(refusal) =
+            refusals::refusing(move || drop((caches, pooled_surfaces, ends, deferred)))
+        {
             log::warn!(
                 kind:% = refusal;
                 "the IOSurface device caches were let go of at the device's reset, and a release \

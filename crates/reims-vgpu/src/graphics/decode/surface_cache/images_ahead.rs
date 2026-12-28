@@ -267,7 +267,11 @@ mod tests {
         // Under a tight low-VRAM budget where `AHEAD * MAX_KINDS * bytes > budget / 8`, a
         // recurring second kind must fall back to `want_alone` instead of expanding spares.
         let tight_budget = Some(8192 * (AHEAD as u64) * 8); // fits AHEAD alone, not MAX_KINDS
-        assert!(ahead.image(&maker, &device, &size_c, 8192, tight_budget).is_some());
+        assert!(
+            ahead
+                .image(&maker, &device, &size_c, 8192, tight_budget)
+                .is_some()
+        );
         assert_eq!(ahead.settled(), 2);
     }
 }

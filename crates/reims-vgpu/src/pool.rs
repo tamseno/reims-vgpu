@@ -127,8 +127,8 @@ mod takes;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -304,28 +304,50 @@ pub const BLOCK_LEN: u64 = metal2vulkan_runtime::MemoryClass::Shared.block_len()
 
 /// The baseline floor of empty pieces the pool keeps ahead of the guest's takes, its headroom
 /// (the module doc's "Headroom and giving blocks back"): 64 MiB, scaled upward dynamically from
-/// the pool's sized address range (`scaled_headroom`) up to 128 MiB in production.
+/// the pool's sized address range (`scaled_headroom`) up to 256 MiB on `>= 32 GiB` pools in
+/// production (opt-out via `REIMS_VGPU_COMPACT_POOL=1`).
 pub const HEADROOM: u64 = 64 << 20;
 
+/// Maximum dynamic headroom on large (`>= 32 GiB`) pools: 16 pieces of 16 MiB (absorbs macOS
+/// Tahoe desktop working-set spikes of 12–16 pieces without EPT unmap/remap shootdown churn).
+const HEADROOM_MAX_LARGE: u64 = 256 << 20;
+
+/// Whether the pool uses expanded hysteresis (`GAP = 5s`, `RELEASE_DELAY = 60s`, headroom up to
+/// 256 MiB on `>= 32 GiB` pools) to avoid post-boot EPT map/unmap shootdown oscillations.
+/// Enabled by default; set `REIMS_VGPU_COMPACT_POOL=1` to restore compact timings/headroom.
+fn pool_hysteresis_expanded() -> bool {
+    static EXPANDED: OnceLock<bool> = OnceLock::new();
+    *EXPANDED.get_or_init(|| {
+        std::env::var_os("REIMS_VGPU_COMPACT_POOL").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// Pure headroom sizing formula from `range_len` (bounded by GPU heaps and guest RAM), rounded
-/// down to whole [`BLOCK_LEN`] pieces, between [`HEADROOM`] (64 MiB) and 128 MiB.
-fn scaled_headroom_for(range_len: u64) -> u64 {
-    let target = (range_len >> 8).clamp(HEADROOM, 128 << 20);
+/// down to whole [`BLOCK_LEN`] pieces, between [`HEADROOM`] (64 MiB) and 256 MiB on `>= 32 GiB`.
+fn scaled_headroom_for(range_len: u64, expanded: bool) -> u64 {
+    if !expanded {
+        return HEADROOM;
+    }
+    let target = if range_len >= (32 << 30) {
+        HEADROOM_MAX_LARGE
+    } else {
+        (range_len >> 8).clamp(HEADROOM, HEADROOM_MAX_LARGE)
+    };
     let pieces = target.checked_div(BLOCK_LEN).unwrap_or(1).max(1);
     pieces.saturating_mul(BLOCK_LEN)
 }
 
 /// Scales the pool's empty-piece headroom dynamically from `range_len`. Unit tests keep
 /// [`HEADROOM`] so fixed-range assertions remain deterministic.
-fn scaled_headroom(range_len: u64) -> u64 {
+fn scaled_headroom(range_len: u64, expanded: bool) -> u64 {
     #[cfg(test)]
     {
-        let _ = range_len;
+        let _ = (range_len, expanded);
         HEADROOM
     }
     #[cfg(not(test))]
     {
-        scaled_headroom_for(range_len)
+        scaled_headroom_for(range_len, expanded)
     }
 }
 
@@ -339,11 +361,17 @@ pub const PIECE_ALIGN: u64 = 2 << 20;
 /// How long a piece stays empty above the headroom before its block goes back to the source (the
 /// module doc's "Headroom and giving blocks back"), where the guest does not draw, and the time
 /// between two that go back one at a time (its "While the guest draws").
-pub const RELEASE_DELAY: Duration = Duration::from_secs(10);
+pub const RELEASE_DELAY: Duration = Duration::from_secs(60);
+
+/// Compact fallback release delay when `REIMS_VGPU_COMPACT_POOL=1`.
+const COMPACT_RELEASE_DELAY: Duration = Duration::from_secs(10);
 
 /// How long the guest presents nothing, or commits no command buffer, before the pool takes it to
 /// have paused (the module doc's "While the guest draws").
-pub const GAP: Duration = Duration::from_secs(1);
+pub const GAP: Duration = Duration::from_secs(5);
+
+/// Compact fallback draw/commit gap when `REIMS_VGPU_COMPACT_POOL=1`.
+const COMPACT_GAP: Duration = Duration::from_secs(1);
 
 /// How long a piece above the headroom stays empty before it goes back where the guest never
 /// pauses its drawing (the module doc's "While the guest draws").
@@ -1051,10 +1079,10 @@ impl Last {
         self.0.store(now.as_nanos().max(1), Ordering::Relaxed);
     }
 
-    /// Until when it counts as doing it, where that is past `now`: [`GAP`] after its last.
-    fn until(&self, now: MonoTime) -> Option<MonoTime> {
+    /// Until when it counts as doing it, where that is past `now`: `gap` after its last.
+    fn until(&self, now: MonoTime, gap: Duration) -> Option<MonoTime> {
         let at = self.0.load(Ordering::Relaxed);
-        let until = MonoTime::from_nanos(at).saturating_add(GAP);
+        let until = MonoTime::from_nanos(at).saturating_add(gap);
         (at != 0 && until > now).then_some(until)
     }
 }
@@ -1066,8 +1094,10 @@ struct Shared {
     /// which the line of a take the range holds no room for states.
     guest_ram: Option<u64>,
     host: PoolHost,
-    /// [`RELEASE_DELAY`], shorter in the tests.
+    /// [`RELEASE_DELAY`], shorter in the tests or when `REIMS_VGPU_COMPACT_POOL=1`.
     release_delay: Duration,
+    /// [`GAP`], shorter when `REIMS_VGPU_COMPACT_POOL=1`.
+    gap: Duration,
     /// The platform's monotonic clock.
     now: PoolNow,
     /// When the guest last presented a surface ([`PoolLedger::presented`]).
@@ -1187,6 +1217,34 @@ impl std::fmt::Debug for Pool {
     }
 }
 
+/// Release/hysteresis policy for a [`Pool`]: expanded by default, or compact under
+/// `REIMS_VGPU_COMPACT_POOL=1`.
+#[derive(Clone, Copy)]
+struct PoolPolicy {
+    release_delay: Duration,
+    gap: Duration,
+    expanded: bool,
+}
+
+impl PoolPolicy {
+    fn from_env() -> Self {
+        let expanded = pool_hysteresis_expanded();
+        if expanded {
+            Self {
+                release_delay: RELEASE_DELAY,
+                gap: GAP,
+                expanded: true,
+            }
+        } else {
+            Self {
+                release_delay: COMPACT_RELEASE_DELAY,
+                gap: COMPACT_GAP,
+                expanded: false,
+            }
+        }
+    }
+}
+
 impl Pool {
     /// A pool over `range`, which the guest's RAM bounds where the host gave it, `guest_ram`
     /// ([`PoolConfig::sized`]), timed by `now`, its blocks from `source`, and its thread and taker
@@ -1199,15 +1257,38 @@ impl Pool {
         now: PoolNow,
         source: Arc<dyn BlockSource>,
     ) -> Result<Pool, Error> {
-        Pool::with_delay(range, guest_ram, host, RELEASE_DELAY, now, source)
+        Pool::with_policy(range, guest_ram, host, PoolPolicy::from_env(), now, source)
     }
 
     /// [`Pool::new`], its pieces given back after `release_delay`.
+    #[cfg(test)]
     fn with_delay(
         range: PoolConfig,
         guest_ram: Option<u64>,
         host: PoolHost,
         release_delay: Duration,
+        now: PoolNow,
+        source: Arc<dyn BlockSource>,
+    ) -> Result<Pool, Error> {
+        Pool::with_policy(
+            range,
+            guest_ram,
+            host,
+            PoolPolicy {
+                release_delay,
+                gap: GAP,
+                expanded: true,
+            },
+            now,
+            source,
+        )
+    }
+
+    fn with_policy(
+        range: PoolConfig,
+        guest_ram: Option<u64>,
+        host: PoolHost,
+        policy: PoolPolicy,
         now: PoolNow,
         source: Arc<dyn BlockSource>,
     ) -> Result<Pool, Error> {
@@ -1218,12 +1299,13 @@ impl Pool {
             range,
             guest_ram,
             host,
-            release_delay,
+            release_delay: policy.release_delay,
+            gap: policy.gap,
             now,
             presented: Last::default(),
             committed: Last::default(),
             state: Mutex::new(State {
-                headroom: scaled_headroom(range.physical_length),
+                headroom: scaled_headroom(range.physical_length, policy.expanded),
                 source: Some(Arc::clone(&source)),
                 ..State::default()
             }),
@@ -1872,8 +1954,8 @@ impl Shared {
         }
         let held = (st.pieces.values()).fold(0, |all: u64, p| all.saturating_add(p.block.len));
         let roomy = held <= self.range.physical_length / 2;
-        let drawing = self.presented.until(now).filter(|_| roomy);
-        let working = self.committed.until(now).filter(|_| roomy);
+        let drawing = self.presented.until(now, self.gap).filter(|_| roomy);
+        let working = self.committed.until(now, self.gap).filter(|_| roomy);
         // The turn of a piece that goes alone.
         let turn = (st.last_back).map(|at| at.saturating_add(self.release_delay));
         let empty = (st.empties()).filter_map(|(at, p, headroom)| {
@@ -2105,20 +2187,25 @@ mod tests;
 
 #[cfg(test)]
 mod scaling_tests {
-    use super::{BLOCK_LEN, HEADROOM, scaled_headroom_for};
+    use super::{BLOCK_LEN, GAP, HEADROOM, RELEASE_DELAY, scaled_headroom_for};
+    use std::time::Duration;
 
     #[test]
-    fn scaled_headroom_stays_compact_on_8gb_hosts_and_caps_at_128_mib() {
+    fn scaled_headroom_stays_compact_on_8gb_hosts_and_caps_at_256_mib_on_32gb_plus() {
         let gib = 1u64 << 30;
         let mib = 1u64 << 20;
         for gb in [0u64, 4, 8, 16] {
-            let h = scaled_headroom_for(gb * gib);
+            let h = scaled_headroom_for(gb * gib, true);
             assert_eq!(h, HEADROOM, "{gb} GiB range");
             assert_eq!(h % BLOCK_LEN, 0);
         }
-        assert_eq!(scaled_headroom_for(24 * gib), 96 * mib);
-        assert_eq!(scaled_headroom_for(32 * gib), 128 * mib);
-        assert_eq!(scaled_headroom_for(48 * gib), 128 * mib);
-        assert_eq!(scaled_headroom_for(128 * gib), 128 * mib);
+        assert_eq!(scaled_headroom_for(24 * gib, true), 96 * mib);
+        assert_eq!(scaled_headroom_for(32 * gib, true), 256 * mib);
+        assert_eq!(scaled_headroom_for(48 * gib, true), 256 * mib);
+        assert_eq!(scaled_headroom_for(128 * gib, true), 256 * mib);
+        // Compact opt-out keeps baseline headroom regardless of range size.
+        assert_eq!(scaled_headroom_for(48 * gib, false), HEADROOM);
+        assert_eq!(GAP, Duration::from_secs(5));
+        assert_eq!(RELEASE_DELAY, Duration::from_secs(60));
     }
 }

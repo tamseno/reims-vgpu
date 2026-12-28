@@ -697,8 +697,7 @@ pub(crate) struct Libraries<P: Platform> {
 impl<P: Platform> Libraries<P> {
     /// None yet.
     pub(crate) fn new() -> Self {
-        let budget =
-            released_budget_for_memory(reims_vgpu_vulkan::os::free_memory_beside_guest());
+        let budget = released_budget_for_memory(reims_vgpu_vulkan::os::free_memory_beside_guest());
         Libraries {
             chunks: Unfinished::new(UNFINISHED_MOST),
             making: HashMap::new(),
@@ -736,8 +735,7 @@ impl<P: Platform> Libraries<P> {
     pub(crate) fn take_cache(&mut self) -> LibraryCache<P> {
         debug_assert!(self.cached.is_empty());
         self.resets += 1;
-        let budget =
-            released_budget_for_memory(reims_vgpu_vulkan::os::free_memory_beside_guest());
+        let budget = released_budget_for_memory(reims_vgpu_vulkan::os::free_memory_beside_guest());
         std::mem::replace(&mut self.cache, LibraryCache::new(budget))
     }
 
@@ -1376,13 +1374,7 @@ pub(crate) mod tests {
         assert_eq!(released_budget_for_memory(Some(4 * GIB)), 64 << 20);
         assert_eq!(released_budget_for_memory(Some(7 * GIB)), 64 << 20);
         assert_eq!(released_budget_for_memory(None), 64 << 20);
-        assert_eq!(
-            released_budget_for_memory(Some(8 * GIB)),
-            RELEASED_BUDGET
-        );
-        assert_eq!(
-            released_budget_for_memory(Some(32 * GIB)),
-            RELEASED_BUDGET
-        );
+        assert_eq!(released_budget_for_memory(Some(8 * GIB)), RELEASED_BUDGET);
+        assert_eq!(released_budget_for_memory(Some(32 * GIB)), RELEASED_BUDGET);
     }
 }

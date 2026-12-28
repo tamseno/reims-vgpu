@@ -147,12 +147,14 @@
 //! IOSurface's own layout, which the host's video may decline to write in place: counted
 //! (`video-landing-buffer`), the boot's first with a line.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 use reims_vgpu_video::core::device_memory::MemoryLife;
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
 #[cfg(windows)]
 use reims_vgpu_vulkan::core::platform::resource::{
     D3d11PlaneDesc, ImportedSurface, ImportedSurfaceMemory,
@@ -251,6 +253,7 @@ impl VideoMemory {
 
 /// The surface a cache took: an exported surface of the platform's, or on Windows a surface over
 /// Direct3D 11 textures.
+#[allow(clippy::large_enum_variant)] // one a cache; boxing it would add a hop to every plane use
 enum MadeSurface<P: Platform> {
     Exported(PlaneSurface<P>),
     #[cfg(windows)]
@@ -298,6 +301,23 @@ impl<P: Platform> CacheSurface<P> {
     /// Whether the cache has its surface.
     pub(super) fn is_made(&self) -> bool {
         self.made.is_some()
+    }
+
+    /// Extracts an exported surface from a released cache for [`ExportedPool`] recycling.
+    pub(super) fn take_exported(&mut self) -> Option<PlaneSurface<P>> {
+        match self.made.take() {
+            Some(MadeSurface::Exported(surface)) => Some(surface),
+            other => {
+                self.made = other;
+                None
+            }
+        }
+    }
+
+    /// Restores an exported surface (e.g. an evicted older surface) onto a released cache so it
+    /// is dropped outside the cache lock on the let-go worker.
+    pub(super) fn restore_exported(&mut self, surface: PlaneSurface<P>) {
+        self.made = Some(MadeSurface::Exported(surface));
     }
 
     /// Whether a fill of the plane shape keyed `key` by a clear of its image fills it
@@ -372,6 +392,124 @@ fn plane_keys(layout: &[PagesPlane; 2], luma_texel: u64) -> Option<[ShapeKey; 2]
     halved.then_some(keys)
 }
 
+/// Maximum number of retired exported 2-plane video surfaces held in [`ExportedPool`].
+const MAX_EXPORTED_POOL_SURFACES: usize = 16;
+
+/// Maximum combined plane bytes held in [`ExportedPool`] (`128 MiB`).
+const MAX_EXPORTED_POOL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Whether the exported 2-plane video surface recycle pool is enabled (default ON; opt-out via
+/// `REIMS_VGPU_DISABLE_EXPORTED_POOL=1`).
+pub(super) fn exported_pool_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("REIMS_VGPU_DISABLE_EXPORTED_POOL").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Key identifying an identical exported 2-plane surface on the same device recovery generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExportedPoolKey {
+    handle: SurfaceHandle,
+    planes: [(u64, u64, u64, u64, u32); 2],
+    recoveries: u64,
+}
+
+/// One retired exported surface waiting in [`ExportedPool`], only eligible for reuse once all
+/// GPU timeline events (`waits`) have reached their targets, every in-flight staged read, make,
+/// and copy-out landing (`landings`) has completed, and no NVDEC `SurfaceTarget` holds
+/// `surface.memory` (`Arc::strong_count == 1`).
+struct PooledExported<P: Platform> {
+    surface: PlaneSurface<P>,
+    waits: Vec<(P::SharedEvent, u64)>,
+    landings: Vec<Arc<super::Landing>>,
+}
+
+impl<P: Platform> PooledExported<P> {
+    fn is_gpu_retired(&self) -> bool {
+        Arc::strong_count(&self.surface.memory) == 1
+            && self.landings.iter().all(|landing| landing.landed())
+            && self
+                .waits
+                .iter()
+                .all(|(event, target)| event.signaled_value() >= *target)
+    }
+}
+
+/// Bounded recycle pool of retired exported 2-plane video surfaces (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT` / dma-buf), eliminating per-frame `vkAllocateMemory`/`vkFreeMemory` and
+/// `rt-submissions-during-frees` stalls while keeping CUDA `MemoryLife` imports warm.
+pub(super) struct ExportedPool<P: Platform> {
+    entries: VecDeque<PooledExported<P>>,
+    bytes: u64,
+}
+
+impl<P: Platform> Default for ExportedPool<P> {
+    fn default() -> Self {
+        ExportedPool {
+            entries: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<P: Platform> ExportedPool<P> {
+    /// Parks `surface` in the pool once its owning `SurfaceCache` is released. Returns any
+    /// surfaces evicted to stay within [`MAX_EXPORTED_POOL_SURFACES`] / [`MAX_EXPORTED_POOL_BYTES`]
+    /// (or `surface` itself if pooling is disabled or the surface exceeds the byte cap) so the
+    /// caller drops them outside the cache lock.
+    pub(super) fn retire(
+        &mut self,
+        surface: PlaneSurface<P>,
+        waits: Vec<(P::SharedEvent, u64)>,
+        landings: Vec<Arc<super::Landing>>,
+    ) -> Vec<PlaneSurface<P>> {
+        if !exported_pool_enabled() || surface.pool_bytes > MAX_EXPORTED_POOL_BYTES {
+            return vec![surface];
+        }
+        let mut evicted = Vec::new();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_EXPORTED_POOL_SURFACES
+                || self.bytes.saturating_add(surface.pool_bytes) > MAX_EXPORTED_POOL_BYTES)
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.surface.pool_bytes);
+                evicted.push(old.surface);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(surface.pool_bytes);
+        self.entries.push_back(PooledExported {
+            surface,
+            waits,
+            landings,
+        });
+        reims_vgpu_vulkan::answer::count_measure("exported-surface-pool-recycled");
+        evicted
+    }
+
+    /// Pops the oldest GPU-retired pooled surface matching `key`, or `None` if none is ready.
+    pub(super) fn take(&mut self, key: &ExportedPoolKey) -> Option<PlaneSurface<P>> {
+        if !exported_pool_enabled() || self.entries.is_empty() {
+            return None;
+        }
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.surface.pool_key == *key && entry.is_gpu_retired())?;
+        let entry = self.entries.remove(pos)?;
+        self.bytes = self.bytes.saturating_sub(entry.surface.pool_bytes);
+        reims_vgpu_vulkan::answer::count_measure("exported-surface-pool-hits");
+        Some(entry.surface)
+    }
+
+    /// Drains every pooled surface (called on device reset), returning them for drop inside a
+    /// refusal scope.
+    pub(super) fn clear(&mut self) -> Vec<PlaneSurface<P>> {
+        self.bytes = 0;
+        self.entries.drain(..).map(|e| e.surface).collect()
+    }
+}
+
 /// A cache's surface made ([`Caches::plane_shape`]).
 pub(super) struct PlaneSurface<P: Platform> {
     /// Each plane's image, luma's then chroma's: the cache's plane shapes'.
@@ -385,6 +523,10 @@ pub(super) struct PlaneSurface<P: Platform> {
     rows: [u64; 2],
     /// Each plane's shape's key, luma's then chroma's.
     keys: [ShapeKey; 2],
+    /// Recycle pool matching key (handle, plane descriptors, recovery generation).
+    pool_key: ExportedPoolKey,
+    /// Approximate plane bytes for [`ExportedPool`] budget accounting.
+    pool_bytes: u64,
 }
 
 /// What a surface is asked of ([`CacheSurface::plane_ask`]): its handle, each plane's description,
@@ -399,6 +541,24 @@ impl SurfaceAsk {
     /// The description the platform makes the surface of ([`video_surface`]).
     fn desc(&self) -> SurfaceDesc<'_> {
         video_surface(self.handle, &self.planes)
+    }
+
+    /// Pool lookup key for this surface ask on `recoveries`.
+    fn pool_key(&self, recoveries: u64) -> ExportedPoolKey {
+        ExportedPoolKey {
+            handle: self.handle,
+            planes: self
+                .planes
+                .map(|p| (p.pixel_format, p.width, p.height, p.usage, p.rows_below)),
+            recoveries,
+        }
+    }
+
+    /// Approximate plane bytes for pool budget tracking.
+    fn pool_bytes(&self) -> u64 {
+        self.keys
+            .iter()
+            .fold(0u64, |sum, k| sum.saturating_add(k.bytes()))
     }
 }
 
@@ -652,11 +812,14 @@ impl<P: Platform> SurfaceCaches<P> {
         block: u64,
         key: &ShapeKey,
         ask: &SurfaceAsk,
+        recoveries: u64,
         made: ExportedSurface<P>,
     ) -> (Option<Held<P::Texture>>, Gone<P>) {
         let ExportedSurface { planes, memory } = made;
         let rows = ask.planes.map(|p| p.height + u64::from(p.rows_below));
         let keys = ask.keys;
+        let pool_key = ask.pool_key(recoveries);
+        let pool_bytes = ask.pool_bytes();
         let fits = memory.layout().len() == 2;
         let taken = |planes, memory| {
             MadeSurface::Exported(PlaneSurface {
@@ -665,6 +828,8 @@ impl<P: Platform> SurfaceCaches<P> {
                 life: MemoryLife::new(),
                 rows,
                 keys,
+                pool_key,
+                pool_bytes,
             })
         };
         let insert = ShapeTable::insert_plane;
@@ -674,6 +839,49 @@ impl<P: Platform> SurfaceCaches<P> {
             (planes, memory),
             fits,
             insert,
+            taken,
+        )
+    }
+
+    /// Installs a GPU-retired pooled [`PlaneSurface`] onto `block`'s cache, preserving its warm
+    /// Vulkan images, external handle, and CUDA [`MemoryLife`] while refreshing `keys`/`rows` and
+    /// marking both plane shapes as owing their initial fill/decode.
+    fn add_pooled_planes(
+        &mut self,
+        block: u64,
+        key: &ShapeKey,
+        ask: &SurfaceAsk,
+        mut surface: PlaneSurface<P>,
+    ) -> (Option<Held<P::Texture>>, PooledGone<P>) {
+        surface.keys = ask.keys;
+        surface.rows = ask.planes.map(|p| p.height + u64::from(p.rows_below));
+        let PlaneSurface {
+            planes,
+            memory,
+            life,
+            rows,
+            keys,
+            pool_key,
+            pool_bytes,
+        } = surface;
+        let fits = memory.layout().len() == 2;
+        let taken = |planes, (memory, life)| {
+            MadeSurface::Exported(PlaneSurface {
+                planes,
+                memory,
+                life,
+                rows,
+                keys,
+                pool_key,
+                pool_bytes,
+            })
+        };
+        self.take_planes(
+            block,
+            (key, &ask.keys),
+            (planes.into(), (memory, life)),
+            fits,
+            ShapeTable::insert_plane,
             taken,
         )
     }
@@ -747,6 +955,10 @@ fn let_go<T>(block: u64, gone: T) {
 /// What [`SurfaceCaches::add_planes`] leaves to let go of: images, and a surface's memory not taken.
 type Gone<P> = NotTaken<P, Arc<dyn SurfaceMemory>>;
 
+/// What [`SurfaceCaches::add_pooled_planes`] leaves to let go of: images, and a pooled surface's
+/// memory and life not taken.
+type PooledGone<P> = NotTaken<P, (Arc<dyn SurfaceMemory>, MemoryLife)>;
+
 /// What a surface of memory `M` a cache does not take, or its shapes past their bound, leave to
 /// let go of ([`SurfaceCaches::take_planes`]).
 type NotTaken<P, M> = (Vec<<P as Platform>::Texture>, Option<M>);
@@ -776,12 +988,25 @@ impl<P: Platform> Caches<P> {
         let ask = self.state.lock().plane_ask(block, key)?;
         match ask {
             PlaneAsk::Exported(ask) => {
+                let recoveries = device.recoveries();
+                let pool_key = ask.pool_key(recoveries);
+                let pooled = {
+                    let mut state = self.lock();
+                    state
+                        .exported_pool
+                        .take(&pool_key)
+                        .map(|surface| state.add_pooled_planes(block, key, &ask, surface))
+                };
+                if let Some((found, gone)) = pooled {
+                    let_go(block, gone);
+                    return found;
+                }
                 let made = device.new_exported_surface(&ask.desc());
                 let Some(made) = made.filter(|m| m.planes.len() == 2) else {
                     self.state.lock().counts.shapes.surfaces_refused += 1;
                     return None;
                 };
-                let (found, gone) = self.lock().add_planes(block, key, &ask, made);
+                let (found, gone) = self.lock().add_planes(block, key, &ask, recoveries, made);
                 let_go(block, gone);
                 found
             }

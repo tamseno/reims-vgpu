@@ -36,10 +36,31 @@ use crate::core::sync::Mutex;
 use crate::nvidia::cuda::Gpu;
 use crate::nvidia::error::Error;
 
-/// How long the context stays open once its last lease is dropped. The first picture after it went
-/// comes 0.11 to 0.15 s later (**measured**, `docs/video/nvidia.md`), which a person who starts one
-/// video after another should not pay at each; a game has its clocks back a minute after a video.
-const LINGER: Duration = Duration::from_secs(60);
+/// Default linger for pre-Blackwell GPUs (compute capability < 10) where a retained primary CUDA
+/// context can hold memory clocks slightly below P0 under full 3D load: 5 minutes avoids repeated
+/// 100–300 ms reopen stalls during normal desktop/video browsing while still releasing clocks when
+/// genuinely idle.
+const LINGER_PRE_BLACKWELL: Duration = Duration::from_secs(300);
+
+/// Default linger for Blackwell and newer GPUs (compute capability >= 10, e.g. RTX 50xx) where
+/// upstream measurements confirmed a retained primary CUDA context causes zero P2 clock drop:
+/// 30 minutes eliminates mid-session 100+ ms NVDEC cold-reopen freezes across desktop use.
+const LINGER_BLACKWELL: Duration = Duration::from_secs(1800);
+
+/// Picks the idle linger duration for a GPU with CUDA compute capability major version
+/// `compute_major`, honoring optional `REIMS_VGPU_NVIDIA_LINGER_SECS` override.
+fn linger_for_device(compute_major: i32, env_secs: Option<&str>) -> Duration {
+    if let Some(raw) = env_secs.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(secs) = raw.parse::<u64>()
+    {
+        return Duration::from_secs(secs);
+    }
+    if compute_major >= 10 {
+        LINGER_BLACKWELL
+    } else {
+        LINGER_PRE_BLACKWELL
+    }
+}
 
 /// The name of the thread that opens a context for a lease (ours).
 const OPEN_THREAD_NAME: &str = "reims-vgpu-video.nvidia-open";
@@ -102,12 +123,19 @@ impl OnDemand<Gpu> {
         runtime: &Arc<dyn Runtime>,
         before_let_go: impl Fn(&Arc<Gpu>) + Send + Sync + 'static,
     ) -> Self {
-        let address = gpu.info().pci_bus_id.clone();
+        let info = gpu.info();
+        let address = info.pci_bus_id.clone();
+        let linger = linger_for_device(
+            info.compute_capability.0,
+            std::env::var("REIMS_VGPU_NVIDIA_LINGER_SECS")
+                .ok()
+                .as_deref(),
+        );
         let selector = crate::nvidia::cuda::GpuSelector::PciBusId(address);
         Self::of(
             gpu,
             runtime,
-            LINGER,
+            linger,
             Box::new(move || Gpu::open(&selector)),
             Box::new(move |gpu| {
                 before_let_go(gpu);

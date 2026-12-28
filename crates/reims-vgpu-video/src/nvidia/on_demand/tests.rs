@@ -235,3 +235,28 @@ fn a_context_goes_with_its_owner_or_with_the_last_lease_after_it() {
     drop(lease);
     assert_eq!(host.open.load(Ordering::SeqCst), 0, "its last lease");
 }
+
+#[test]
+fn device_linger_uses_blackwell_30m_pre_blackwell_5m_and_honors_env_override() {
+    assert_eq!(
+        linger_for_device(12, None),
+        Duration::from_secs(1800),
+        "Blackwell (sm_120) retains context for 30 min with zero P2 penalty"
+    );
+    assert_eq!(
+        linger_for_device(10, None),
+        Duration::from_secs(1800),
+        "compute capability 10.x+ uses Blackwell linger"
+    );
+    assert_eq!(
+        linger_for_device(8, None),
+        Duration::from_secs(300),
+        "pre-Blackwell GPUs use 5 min linger"
+    );
+    assert_eq!(linger_for_device(12, Some("60")), Duration::from_secs(60));
+    assert_eq!(linger_for_device(8, Some(" 900 ")), Duration::from_secs(900));
+    assert_eq!(
+        linger_for_device(12, Some("invalid")),
+        Duration::from_secs(1800)
+    );
+}
