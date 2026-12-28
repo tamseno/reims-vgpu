@@ -92,6 +92,8 @@ int main()
 		t.desc.mipmap_level_count = 7;
 		check(!rgfxTiledSubmitValid(p, 1), "pair with too many levels");
 		t.desc.mipmap_level_count = 6;
+		t.bytes_per_row = 0;
+		check(!rgfxTiledSubmitValid(p, 1), "a BGRA texture with zero row stride");
 		t.bytes_per_row = 215;
 		check(!rgfxTiledSubmitValid(p, 1), "pair with a short row");
 		t.bytes_per_row = 256;

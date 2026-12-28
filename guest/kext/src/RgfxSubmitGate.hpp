@@ -116,6 +116,7 @@ inline bool rgfxTiledSubmitValid(const RgfxTiledSubmit &pair, uint32_t context,
 	    d.mipmap_level_count > 15 || ((d.width | d.height) >> (d.mipmap_level_count - 1)) == 0)
 		return false;
 	const uint64_t length = b.length, row = (alpha ? 1ull : 4ull) * d.width;
+	// Not 0: `t.bytes_per_row`, at least row, which has a texel for each of d.width > 0.
 	return t.bytes_per_row >= row && t.offset <= length && row <= length - t.offset &&
 	       d.height - 1 <= (length - t.offset - row) / t.bytes_per_row;
 }
