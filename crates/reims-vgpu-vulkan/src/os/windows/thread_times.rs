@@ -1,18 +1,25 @@
-//! The process's threads for the pacing line (`crate::pacing`), read at a host's ask: a ToolHelp
-//! snapshot of the system's threads (`CreateToolhelp32Snapshot`, `Thread32First`, `Thread32Next`)
-//! names those of the process; each is opened for its limited information (`OpenThread`,
-//! `THREAD_QUERY_LIMITED_INFORMATION`), its kernel and user time read (`GetThreadTimes`, in 100 ns
-//! units) and its name (`GetThreadDescription`, which `std` and QEMU set whole).
+//! The process's threads for the pacing line (`crate::pacing`), read at a host's ask.
+//! QEMU holds its main lock while asking. Walk only this process's threads: a ToolHelp walk
+//! takes a syscall per thread on the entire machine. The process snapshot requests no memory
+//! clone, contexts or handles. Use each live thread's limited information for its CPU time
+//! (`GetThreadTimes`, in 100 ns units) and name (`GetThreadDescription`).
+
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree,
+};
+use windows_sys::Win32::System::Diagnostics::ProcessSnapshotting::{
+    PSS_CAPTURE_THREADS, PSS_THREAD_ENTRY, PSS_THREAD_FLAGS_TERMINATED, PSS_WALK_THREADS,
+    PssCaptureSnapshot, PssFreeSnapshot, PssWalkMarkerCreate, PssWalkMarkerFree, PssWalkSnapshot,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThread, GetThreadDescription, GetThreadTimes, OpenThread,
-    THREAD_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetThreadDescription, GetThreadTimes,
+    OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::pacing::ThreadTime;
@@ -20,6 +27,60 @@ use crate::pacing::ThreadTime;
 /// Each live thread of the process: its ID, name and CPU time (the module doc). A thread that
 /// cannot be opened (it ended as it was read) is left out.
 pub(crate) fn thread_times() -> Vec<ThreadTime> {
+    process_threads().unwrap_or_else(toolhelp_threads)
+}
+
+/// A thread-only snapshot of this process. If the OS cannot complete the walk, discard the
+/// partial sample and fall back to ToolHelp so that the pacing line still has its CPU counts.
+fn process_threads() -> Option<Vec<ThreadTime>> {
+    let size = u32::try_from(size_of::<PSS_THREAD_ENTRY>()).ok()?;
+    let mut snapshot = null_mut();
+    let mut marker = null_mut();
+    // SAFETY: the current process's pseudo-handle needs no close; both out-pointers are live.
+    let process = unsafe { GetCurrentProcess() };
+    if unsafe { PssCaptureSnapshot(process, PSS_CAPTURE_THREADS, 0, &mut snapshot) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+    // SAFETY: the default allocator and a live out-pointer.
+    if unsafe { PssWalkMarkerCreate(null(), &mut marker) } != ERROR_SUCCESS {
+        // SAFETY: the snapshot just captured above, freed once.
+        unsafe { PssFreeSnapshot(process, snapshot) };
+        return None;
+    }
+    let mut threads = Vec::new();
+    let mut entry = PSS_THREAD_ENTRY::default();
+    let result = loop {
+        // SAFETY: both handles are live and the buffer has exactly the thread entry's size.
+        let status = unsafe {
+            PssWalkSnapshot(
+                snapshot,
+                PSS_WALK_THREADS,
+                marker,
+                std::ptr::from_mut(&mut entry).cast(),
+                size,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            break status;
+        }
+        if entry.Flags & PSS_THREAD_FLAGS_TERMINATED == 0
+            && let Some(thread) = read(entry.ThreadId)
+        {
+            threads.push(thread);
+        }
+    };
+    // SAFETY: the marker and snapshot this opened, each released once after their last use.
+    unsafe {
+        PssWalkMarkerFree(marker);
+        PssFreeSnapshot(process, snapshot);
+    }
+    (result == ERROR_NO_MORE_ITEMS).then_some(threads)
+}
+
+/// The fallback where a process snapshot was unavailable.
+fn toolhelp_threads() -> Vec<ThreadTime> {
     // SAFETY: plain calls; the snapshot is closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
@@ -136,12 +197,18 @@ mod tests {
             })
             .unwrap();
         rx.recv().unwrap();
-        let threads = thread_times();
+        let threads = process_threads().expect("the current process can be walked");
         let lane = threads
             .iter()
             .find(|t| t.name == "reims-vgpu.graphics-lane-0x40000001")
             .unwrap();
         assert!(lane.cpu_ns > 0, "{threads:?}");
+        for sample in [thread_times(), toolhelp_threads()] {
+            let matches: Vec<_> = sample.iter().filter(|t| t.id == lane.id).collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].name, lane.name);
+            assert!(matches[0].cpu_ns >= lane.cpu_ns);
+        }
         done_tx.send(()).unwrap();
         thread.join().unwrap();
     }
