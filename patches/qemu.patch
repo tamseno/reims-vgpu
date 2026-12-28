@@ -1,9 +1,23 @@
 diff --git a/hw/display/reims-graphics-pci-prefault.c b/hw/display/reims-graphics-pci-prefault.c
-index e5c37d04fd..61c88d250b 100644
+index e5c37d04fd564b956858fa86e2d95d765297ca3c..5fe9b796a315ac65900d024a0b2ce9a8f622fabd 100644
 --- a/hw/display/reims-graphics-pci-prefault.c
 +++ b/hw/display/reims-graphics-pci-prefault.c
-@@ -26,6 +26,14 @@
- 
+@@ -3,10 +3,9 @@
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  *
+- * reims-graphics-pci-prefault.h says what it does. One thread a VM, for
+- * every device of the VM's: the populate's calls run on the thread, and
+- * the queue, under its lock, holds the pieces not yet started, sorted by
+- * address. The guest's RAM waits beside the queue, behind every piece.
++ * A single permanent worker handles the pool, and joins any short-lived
++ * WHPX helpers used for the guest RAM startup pass. Queued pool pieces
++ * take precedence over further guest RAM reservations.
+  */
+
+ #include "qemu/osdep.h"
+@@ -26,6 +25,14 @@
+
  /* Calls in a row cut with nothing done, after which a piece is let go. */
  #define REIMS_GRAPHICS_PREFAULT_CUTS 3
 +/*
@@ -14,10 +28,24 @@ index e5c37d04fd..61c88d250b 100644
 + */
 +#define REIMS_RAM_PREFAULT_TAIL_DEFER_NS (20 * NANOSECONDS_PER_SECOND)
 +#define REIMS_RAM_PREFAULT_TAIL_YIELD_EVERY 4
- 
+
  typedef struct ReimsGraphicsPrefaultRange {
      hwaddr gpa;
-@@ -160,6 +168,13 @@ static void reims_graphics_prefault_region(ReimsGraphicsPrefault *pf,
+@@ -56,6 +63,13 @@ struct ReimsGraphicsPrefault {
+     uint64_t ram_bytes;   /* lock: what was taken of it, each map's, */
+     int64_t ram_ns;       /* lock: the time that took in calls, */
+     int64_t ram_t0;       /* lock: and when the first range was mapped */
++    ReimsRamFront front;  /* lock: claims made by startup workers */
++    unsigned ram_pauses;  /* lock: changes to pool mappings */
++    unsigned ram_remapping; /* lock: guest RAM mappings being discarded */
++    bool serial_ram;      /* lock: one ordinary guest RAM call */
++    bool front_tried;     /* lock: start the helpers at most once */
++    bool front_running;   /* lock: including helper creation and join */
++    bool front_closed;    /* lock: no further parallel claims */
+ };
+
+ static bool reims_graphics_prefault_overlap(hwaddr a, uint64_t a_size,
+@@ -160,6 +174,13 @@ static void reims_graphics_prefault_region(ReimsGraphicsPrefault *pf,
  static void reims_graphics_prefault_ram_says(ReimsGraphicsPrefault *pf,
                                               const char *why)
  {
@@ -31,10 +59,142 @@ index e5c37d04fd..61c88d250b 100644
      trace_reims_graphics_prefault_ram(pf->ram_bytes,
                                        reims_ram_prefault_mapped(&pf->ram),
                                        pf->ram.maps, pf->ram.refusals,
-@@ -261,6 +276,21 @@ static const ReimsGraphicsPrefaultOps reims_graphics_whpx_prefault = {
+@@ -182,12 +203,16 @@ static void reims_graphics_prefault_ram_slice(ReimsGraphicsPrefault *pf)
+     int64_t t0, done;
+
+     WITH_QEMU_LOCK_GUARD(&pf->lock) {
++        if (pf->ram_pauses || pf->ram_remapping || pf->queue->len) {
++            return;
++        }
+         some = reims_ram_prefault_next(&pf->ram, &slice);
+         if (some && !spared) {
+             reims_graphics_prefault_ram_says(pf, "the host's memory is low");
+             reims_ram_prefault_end(&pf->ram);
+             some = false;
+         }
++        pf->serial_ram = some;
+     }
+     if (!some) {
+         return;
+@@ -195,6 +220,10 @@ static void reims_graphics_prefault_ram_slice(ReimsGraphicsPrefault *pf)
+     t0 = get_clock();
+     done = pf->ops->populate(slice.gpa, slice.size, &cut);
+     WITH_QEMU_LOCK_GUARD(&pf->lock) {
++        pf->serial_ram = false;
++        if (pf->ram_pauses || pf->ram_remapping) {
++            qemu_cond_broadcast(&pf->idle);
++        }
+         pf->ram_ns += get_clock() - t0;
+         if (done > 0) {
+             pf->ram_bytes += done;
+@@ -261,6 +290,125 @@ static const ReimsGraphicsPrefaultOps reims_graphics_whpx_prefault = {
      .ram_spared = reims_graphics_whpx_prefault_ram_spared,
  };
- 
+
++#ifdef _WIN32
++/*
++ * These helpers never touch BAR ranges, vCPUs, the BQL or QEMU's memory
++ * listeners. All cursor/queue decisions and host memory reservations
++ * serialize on pf->lock. Only the bounded partition calls overlap.
++ */
++static void *reims_ram_front_run(void *opaque)
++{
++    ReimsGraphicsPrefault *pf = opaque;
++
++    for (;;) {
++        MEMORYSTATUSEX host = { .dwLength = sizeof(host) };
++        ReimsRamPrefaultSlice slice = { 0 };
++        int64_t start, done, elapsed;
++        bool cut = false;
++
++        WITH_QEMU_LOCK_GUARD(&pf->lock) {
++            while (pf->ram_remapping && !pf->ram.ended) {
++                qemu_cond_wait(&pf->cond, &pf->lock);
++            }
++            if (pf->ram.ended || pf->front_closed || pf->ram_pauses ||
++                pf->queue->len ||
++                get_clock() - pf->ram_t0 >= REIMS_RAM_PREFAULT_TAIL_DEFER_NS) {
++                return NULL;
++            }
++            if (!GlobalMemoryStatusEx(&host) ||
++                !reims_ram_front_spares(&pf->front, host.ullTotalPhys,
++                                         host.ullAvailPhys)) {
++                /* Recheck serially once the in-flight calls have drained. */
++                pf->front_closed = true;
++                return NULL;
++            }
++            if (!reims_ram_front_claim(&pf->ram, &pf->front, &slice)) {
++                return NULL;
++            }
++        }
++        start = get_clock();
++        done = pf->ops->populate(slice.gpa, slice.size, &cut);
++        elapsed = get_clock() - start;
++        WITH_QEMU_LOCK_GUARD(&pf->lock) {
++            reims_ram_front_complete(&pf->front, &slice);
++            pf->ram_ns += elapsed;
++            if (done == (int64_t)slice.size) {
++                pf->ram_bytes += slice.size;
++            } else {
++                pf->front_closed = true;
++                reims_ram_prefault_refused(&pf->ram, &slice);
++            }
++            if (!pf->front.pending) {
++                qemu_cond_broadcast(&pf->idle);
++            }
++        }
++    }
++    return NULL;
++}
++
++/* A single startup wave, with no detached helpers or idle thread pool. */
++static bool reims_ram_front_start(ReimsGraphicsPrefault *pf)
++{
++    GThread *helpers[REIMS_RAM_FRONT_WORKERS - 1];
++    unsigned workers = 1, made = 0;
++
++    WITH_QEMU_LOCK_GUARD(&pf->lock) {
++        if (pf->front_tried || pf->ram_pauses || pf->ram_remapping ||
++            pf->queue->len || pf->ram.ended || !pf->ram.budgeted ||
++            pf->ops != &reims_graphics_whpx_prefault) {
++            return false;
++        }
++        workers = reims_ram_front_workers(&pf->ram, g_get_num_processors());
++        if (workers < 2 ||
++            get_clock() - pf->ram_t0 >= REIMS_RAM_PREFAULT_TAIL_DEFER_NS) {
++            return false;
++        }
++        pf->front_tried = true;
++        pf->front_running = true;
++        pf->front.issued = reims_ram_prefault_done(&pf->ram);
++    }
++
++    for (unsigned i = 1; i < workers; i++) {
++        GError *err = NULL;
++        GThread *t = g_thread_try_new("rgfx-ram", reims_ram_front_run, pf,
++                                      &err);
++        if (!t) {
++            g_clear_error(&err);
++            break;
++        }
++        helpers[made++] = t;
++    }
++    if (made) {
++        reims_ram_front_run(pf);
++        for (unsigned i = 0; i < made; i++) {
++            g_thread_join(helpers[i]);
++        }
++    }
++
++    WITH_QEMU_LOCK_GUARD(&pf->lock) {
++        assert(!pf->front.pending);
++        pf->front_running = false;
++        qemu_cond_broadcast(&pf->idle);
++    }
++    return made != 0;
++}
++#endif
++
 +static void reims_graphics_prefault_set_low_prio(bool *low_prio, bool want_low)
 +{
 +#ifdef _WIN32
@@ -53,17 +213,17 @@ index e5c37d04fd..61c88d250b 100644
  static void *reims_graphics_prefault_thread(void *opaque)
  {
      ReimsGraphicsPrefault *pf = opaque;
-@@ -268,6 +298,9 @@ static void *reims_graphics_prefault_thread(void *opaque)
+@@ -268,6 +416,9 @@ static void *reims_graphics_prefault_thread(void *opaque)
      ReimsRamPrefaultSlice slice;
      Error *err = NULL;
      bool piece = false;
 +    bool tail_ram = false;
 +    bool low_prio = false;
 +    unsigned tail_slices = 0;
- 
+
      pf->ok = pf->ops->start(&err);
      if (!pf->ok) {
-@@ -279,11 +312,39 @@ static void *reims_graphics_prefault_thread(void *opaque)
+@@ -279,11 +430,40 @@ static void *reims_graphics_prefault_thread(void *opaque)
      }
      for (;;) {
          WITH_QEMU_LOCK_GUARD(&pf->lock) {
@@ -76,7 +236,8 @@ index e5c37d04fd..61c88d250b 100644
 +                    tail_ram = false;
 +                    break;
 +                }
-+                if (!reims_ram_prefault_next(&pf->ram, &slice)) {
++                if (pf->ram_pauses || pf->ram_remapping ||
++                    !reims_ram_prefault_next(&pf->ram, &slice)) {
 +                    qemu_cond_wait(&pf->cond, &pf->lock);
 +                    continue;
 +                }
@@ -107,11 +268,18 @@ index e5c37d04fd..61c88d250b 100644
              if (piece) {
                  r = g_array_index(pf->queue, ReimsGraphicsPrefaultRange, 0);
                  g_array_remove_index(pf->queue, 0);
-@@ -294,9 +355,17 @@ static void *reims_graphics_prefault_thread(void *opaque)
+@@ -294,9 +474,24 @@ static void *reims_graphics_prefault_thread(void *opaque)
              }
          }
          if (!piece) {
 +            reims_graphics_prefault_set_low_prio(&low_prio, tail_ram);
++#ifdef _WIN32
++            if (!tail_ram && !pf->front_tried &&
++                reims_ram_front_start(pf)) {
++                tail_slices = 0;
++                continue;
++            }
++#endif
              reims_graphics_prefault_ram_slice(pf);
 +            if (tail_ram) {
 +                tail_slices++;
@@ -125,7 +293,7 @@ index e5c37d04fd..61c88d250b 100644
          reims_graphics_prefault_region(pf, &r);
          WITH_QEMU_LOCK_GUARD(&pf->lock) {
              pf->busy = false;
-@@ -329,6 +398,23 @@ ReimsGraphicsPrefault *reims_graphics_prefault_get(void)
+@@ -329,6 +524,23 @@ ReimsGraphicsPrefault *reims_graphics_prefault_get(void)
      }
      pf = g_new0(ReimsGraphicsPrefault, 1);
      pf->ops = ops;
@@ -149,16 +317,125 @@ index e5c37d04fd..61c88d250b 100644
      qemu_sem_init(&pf->started, 0);
      qemu_mutex_init(&pf->lock);
      qemu_cond_init(&pf->cond);
-@@ -406,6 +492,7 @@ void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf)
+@@ -393,7 +605,17 @@ void reims_graphics_prefault_unmap_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+                                        uint64_t size)
+ {
+     WITH_QEMU_LOCK_GUARD(&pf->lock) {
++        /*
++         * The RAM listener runs before WHPX unmaps this range. No new
++         * reservation may cross that boundary. Calls here take no BQL.
++         */
++        pf->ram_remapping++;
++        while (pf->front.pending || pf->serial_ram) {
++            qemu_cond_wait(&pf->idle, &pf->lock);
++        }
+         reims_ram_prefault_unmap(&pf->ram, gpa, size);
++        pf->ram_remapping--;
++        qemu_cond_broadcast(&pf->cond);
+     }
+ }
+
+@@ -402,10 +624,17 @@ void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf)
+     ReimsRamPrefaultSlice slice;
+
+     WITH_QEMU_LOCK_GUARD(&pf->lock) {
++        pf->ram_pauses++;
++        pf->front_closed = true;
++        while (pf->front_running || pf->serial_ram) {
++            qemu_cond_wait(&pf->idle, &pf->lock);
++        }
++        pf->ram_pauses--;
+         if (reims_ram_prefault_next(&pf->ram, &slice)) {
              reims_graphics_prefault_ram_says(pf, "the quit");
          }
          reims_ram_prefault_end(&pf->ram);
 +        qemu_cond_broadcast(&pf->cond);
      }
  }
- 
+
+@@ -441,6 +670,13 @@ void reims_graphics_prefault_pause(ReimsGraphicsPrefault *pf)
+     bool in_call;
+
+     if (!pf->ops->kick) {
++        /* WHPX pool changes take precedence over main RAM. */
++        WITH_QEMU_LOCK_GUARD(&pf->lock) {
++            pf->ram_pauses++;
++            while (pf->front.pending || pf->serial_ram) {
++                qemu_cond_wait(&pf->idle, &pf->lock);
++            }
++        }
+         return;
+     }
+     WITH_QEMU_LOCK_GUARD(&pf->lock) {
+@@ -463,6 +699,12 @@ void reims_graphics_prefault_pause(ReimsGraphicsPrefault *pf)
+ void reims_graphics_prefault_resume(ReimsGraphicsPrefault *pf)
+ {
+     if (!pf->ops->kick) {
++        WITH_QEMU_LOCK_GUARD(&pf->lock) {
++            assert(pf->ram_pauses > 0);
++            if (--pf->ram_pauses == 0) {
++                qemu_cond_broadcast(&pf->cond);
++            }
++        }
+         return;
+     }
+     WITH_QEMU_LOCK_GUARD(&pf->lock) {
+diff --git a/hw/display/reims-graphics-pci-prefault.h b/hw/display/reims-graphics-pci-prefault.h
+index 6f126c5d0b275473a6d2b85e346dc961222aa6fa..5cd6c7c158233066e9ca40202e60cf1791d4ef3f 100644
+--- a/hw/display/reims-graphics-pci-prefault.h
++++ b/hw/display/reims-graphics-pci-prefault.h
+@@ -25,12 +25,15 @@
+  * on WHPX its map and unmap (whpx_map_ahead, whpx_unmap_before_del). On KVM
+  * each pauses the populate first, so that no further call starts: the pause
+  * signals the call in flight, which ends once the fault it is in does, and the
+- * slot change waits for no more than that. On WHPX a map or unmap waits for the
+- * slice in flight, and the populate takes no pause.
++ * slot change waits for no more than that. On WHPX the pool's populate
++ * keeps its original semantics. The slot change first stops admission of
++ * guest RAM slices and drains the bounded set already issued.
+  *
+  * On WHPX the thread also takes the guest's own RAM, slice by slice, while no
+  * piece of the pool is queued (reims-ram-prefault.h says how much, and what
+- * it leaves alone): a slice more is the most a piece waits for it. KVM's
++ * it leaves alone). A Windows host with a dynamic budget can use up to
++ * three temporary helpers for the first 12 GiB. The permanent worker joins
++ * them before taking a queued piece or the paced tail. KVM's
+  * guest has its RAM made before it starts (reims-ctl's prealloc), so the
+  * thread takes none there.
+  */
+@@ -60,7 +63,7 @@ typedef struct ReimsGraphicsPrefaultOps {
+      * Any thread: signals the populate thread, so that the call it is in
+      * ends after the page it is at, with what it has done (-EINTR where it did
+      * nothing). NULL where a slot change waits for at most the slice in
+-     * flight: a pause and its resume then do nothing.
++     * flight. A WHPX pause still drains guest RAM calls.
+      */
+     void (*kick)(void);
+     /*
+@@ -109,8 +112,8 @@ bool reims_graphics_prefault_takes_ram(ReimsGraphicsPrefault *pf);
+ /*
+  * The guest's address space has, or loses, [@gpa, @gpa + @size) of the
+  * machine's RAM: behind the accelerator's own map of it, and ahead of its
+- * unmap. What is mapped is taken when no piece is queued. Both return at
+- * once.
++ * unmap. What is mapped is taken when no piece is queued. Del waits for
++ * issued RAM calls to finish before returning to the WHPX listener.
+  */
+ void reims_graphics_prefault_map_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+                                      uint64_t size);
+@@ -118,8 +121,8 @@ void reims_graphics_prefault_unmap_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+                                        uint64_t size);
+
+ /*
+- * At a quit: the rest of the guest's RAM is left alone. Any thread; it waits
+- * for no call, and at most the slice in flight still ends.
++ * At quit, stop issuing RAM slices and wait for pending RAM calls and
++ * the startup helpers to finish. The workers do not require the BQL.
+  */
+ void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf);
+
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index 47d6315518..04156facec 100644
+index 47d6315518adfc246bc07ae8bf9146362faf90d5..04156facec251def5f5b020a01d2f9b4794f285b 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
 @@ -320,6 +320,7 @@ struct ReimsGraphicsPCIState {
@@ -167,7 +444,7 @@ index 47d6315518..04156facec 100644
      QSIMPLEQ_HEAD(, ReimsGraphicsEvent) events; /* event_lock protected */
 +    ReimsGraphicsEvent *last_event; /* event_lock protected: tail for pointer coalescing */
      QEMUBH *event_bh;
- 
+
      /*
 @@ -798,11 +799,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
      if (scroll->momentum < ARRAY_SIZE(momenta)) {
@@ -193,7 +470,7 @@ index 47d6315518..04156facec 100644
 +    }
      qemu_input_event_sync();
  }
- 
+
 @@ -927,6 +936,9 @@ static void reims_graphics_event_bh(void *opaque)
              event = QSIMPLEQ_FIRST(&s->events);
              if (event) {
@@ -242,7 +519,7 @@ index 47d6315518..04156facec 100644
 +            }
 +        }
 +    }
- 
+
 +    event = reims_graphics_event_new(REIMS_GRAPHICS_EVENT_POINTER, head->index);
      event->pointer.x = x;
      event->pointer.y = y;
@@ -265,7 +542,7 @@ index 47d6315518..04156facec 100644
 +    }
 +    return (int32_t)sum;
  }
- 
+
  static void reims_graphics_window_scroll_cb(void *ctx,
                                              const RvgWindowScroll *scroll)
  {
@@ -274,7 +551,7 @@ index 47d6315518..04156facec 100644
 -        reims_graphics_event_new(REIMS_GRAPHICS_EVENT_SCROLL, head->index);
 +    ReimsGraphicsPCIState *s = head->s;
 +    ReimsGraphicsEvent *event;
- 
+
 +    /*
 +     * Coalesce consecutive unread CHANGED scroll steps already queued behind a
 +     * busy BQL at the queue tail (zero frame-holding delay, preserves every
@@ -308,7 +585,7 @@ index 47d6315518..04156facec 100644
 -    reims_graphics_event_push(head->s, event);
 +    reims_graphics_event_push(s, event);
  }
- 
+
  /* usage is a USB HID keyboard usage (page 0x07). */
 @@ -1133,6 +1211,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
      if (display >= s->displays) {
@@ -391,7 +668,7 @@ index 47d6315518..04156facec 100644
 +                                  &s->doorbell);
 +        s->doorbell_added = true;
 +    }
- 
+
      pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
                       PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
 @@ -3935,6 +4042,7 @@ static void reims_graphics_pci_finalize(Object *obj)
@@ -403,11 +680,11 @@ index 47d6315518..04156facec 100644
      g_hash_table_destroy(s->routes);
      qemu_mutex_destroy(&s->read_lock);
 diff --git a/hw/display/reims-ram-prefault.h b/hw/display/reims-ram-prefault.h
-index 75353c0fc9..37552025b3 100644
+index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..2230f11fe23937d7a4d64c859b2a1fd7c4950569 100644
 --- a/hw/display/reims-ram-prefault.h
 +++ b/hw/display/reims-ram-prefault.h
 @@ -34,7 +34,9 @@
- 
+
  /* The most a call takes, at an address of its multiple. */
  #define REIMS_RAM_PREFAULT_SLICE (2 * MiB)
 -/* The most of a guest's RAM that is taken. */
@@ -429,7 +706,7 @@ index 75353c0fc9..37552025b3 100644
 @@ -64,6 +68,20 @@ typedef struct ReimsRamPrefaultSlice {
      uint64_t map;
  } ReimsRamPrefaultSlice;
- 
+
 +/*
 + * Dynamic RAM prefault budget: reserve one quarter of host physical memory,
 + * align down to a 2 MiB slice, and fail closed on inconsistent statistics.
@@ -450,7 +727,7 @@ index 75353c0fc9..37552025b3 100644
 @@ -76,6 +94,18 @@ static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
      return bytes;
  }
- 
+
 +/* The bytes of the live mapped ranges already prefaulted or skipped. */
 +static inline uint64_t reims_ram_prefault_done(const ReimsRamPrefault *ram)
 +{
@@ -472,7 +749,7 @@ index 75353c0fc9..37552025b3 100644
      uint64_t end = gpa + size;
 +    uint64_t cap = ram->budgeted ? ram->budget : REIMS_RAM_PREFAULT_MAX;
 +    uint64_t mapped = reims_ram_prefault_mapped(ram);
- 
+
      gpa = MAX(gpa, REIMS_RAM_PREFAULT_FLOOR);
      if (ram->ended || gpa >= end || ram->count == REIMS_RAM_PREFAULT_RANGES) {
          return;
@@ -486,14 +763,923 @@ index 75353c0fc9..37552025b3 100644
      if (size == 0) {
          return;
      }
+@@ -200,4 +234,63 @@ static inline bool reims_ram_prefault_spares(uint64_t total,
+     return available >= total / 4 + REIMS_RAM_PREFAULT_SLICE;
+ }
+
++/*
++ * One bounded startup pass on WHPX. The primary thread counts toward the
++ * limit. No extra thread on small hosts or without the dynamic RAM budget.
++ */
++#define REIMS_RAM_FRONT_MAX (12 * GiB)
++#define REIMS_RAM_FRONT_WORKERS 4
++
++typedef struct ReimsRamFront {
++    uint64_t issued;   /* includes any remapped or subsequently refused work */
++    uint64_t pending;  /* bytes still in WHvAdviseGpaRange */
++} ReimsRamFront;
++
++static inline unsigned reims_ram_front_workers(const ReimsRamPrefault *ram,
++                                               unsigned cpus)
++{
++    if (cpus < 8 || !ram->budgeted || ram->ended ||
++        reims_ram_prefault_mapped(ram) < 256 * MiB) {
++        return 1;
++    }
++    return MIN(MAX(cpus / 8, 2U), (unsigned)REIMS_RAM_FRONT_WORKERS);
++}
++
++/* A fresh host reading must also cover every call already in flight. */
++static inline bool reims_ram_front_spares(const ReimsRamFront *front,
++                                         uint64_t total, uint64_t available)
++{
++    return total && available <= total && available >= front->pending &&
++           reims_ram_prefault_spares(total, available - front->pending);
++}
++
++/*
++ * Under the owner's lock. The mapping cursor is advanced at reservation,
++ * never at completion. WHPX populate either takes the whole slice or fails.
++ * Completion must not apply an old mapping's progress to a replacement.
++ */
++static inline bool reims_ram_front_claim(ReimsRamPrefault *ram,
++                                         ReimsRamFront *front,
++                                         ReimsRamPrefaultSlice *slice)
++{
++    uint64_t limit = MIN(ram->budget, REIMS_RAM_FRONT_MAX);
++
++    if (!ram->budgeted || ram->ended || front->issued >= limit ||
++        !reims_ram_prefault_next(ram, slice)) {
++        return false;
++    }
++    slice->size = MIN(slice->size, limit - front->issued);
++    reims_ram_prefault_took(ram, slice);
++    front->issued += slice->size;
++    front->pending += slice->size;
++    return true;
++}
++
++static inline void reims_ram_front_complete(ReimsRamFront *front,
++                                            const ReimsRamPrefaultSlice *slice)
++{
++    assert(front->pending >= slice->size);
++    front->pending -= slice->size;
++}
++
+ #endif
+diff --git a/hw/nvme/cq-ack.h b/hw/nvme/cq-ack.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f5de6ffdd2b5f179b934dfd595b0b458e7edd13
+--- /dev/null
++++ b/hw/nvme/cq-ack.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_NVME_CQ_ACK_H
++#define HW_NVME_CQ_ACK_H
++
++#include "qemu/atomic.h"
++
++/*
++ * One exact CQ tail per generation. The BQL owner changes the generation
++ * at every close, including when a queue is reset and recreated. A vCPU
++ * can only change OFFER to ACKED and never follows a queue pointer.
++ */
++#define NVME_CQ_OFFER (UINT64_C(1) << 16)
++#define NVME_CQ_ACKED (UINT64_C(1) << 17)
++#define NVME_CQ_EPOCH (UINT64_C(1) << 18)
++#define NVME_CQ_LOW (NVME_CQ_EPOCH - 1)
++
++static inline bool nvme_cq_can_ack(uint64_t addr, unsigned size,
++                                    bool cpu, bool bql, bool unspecified)
++{
++    return !addr && size == 4 && cpu && !bql && unspecified;
++}
++
++/* No BH wakeup is needed if the queue has room and no blocked CQE. */
++static inline bool nvme_cq_offer(uint64_t *word, uint32_t head, uint32_t tail,
++                                 uint32_t size, bool idle)
++{
++    uint64_t closed = qatomic_read(word);
++
++    if (!idle || size > 65536 || head >= size || tail >= size ||
++        head == tail || (tail + 1 == size ? 0 : tail + 1) == head ||
++        (closed & NVME_CQ_LOW)) {
++        return false;
++    }
++    qatomic_store_release(word, closed | NVME_CQ_OFFER | tail);
++    return true;
++}
++
++/* A partial, repeated or racing write always takes the original BQL path. */
++static inline bool nvme_cq_ack(uint64_t *word, uint64_t seen, uint16_t head)
++{
++    uint64_t acked = (seen & ~NVME_CQ_OFFER) | NVME_CQ_ACKED;
++
++    return (seen & NVME_CQ_LOW) == (NVME_CQ_OFFER | head) &&
++           qatomic_cmpxchg(word, seen, acked) == seen;
++}
++
++/* Only the BQL owner retires offers. Include a CAS racing the first read. */
++static inline bool nvme_cq_retire(uint64_t *word)
++{
++    uint64_t seen = qatomic_read(word);
++    uint64_t next = (seen & ~NVME_CQ_LOW) + NVME_CQ_EPOCH;
++
++    if (!(seen & NVME_CQ_LOW)) {
++        return false;
++    }
++    return (qatomic_xchg(word, next) & NVME_CQ_ACKED) != 0;
++}
++
++#endif
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+index d7012234fca4799ffac1521730b0f92c739d811f..034ba1d30e5dac89e678f8cba3daae4683d9d864 100644
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -212,6 +212,8 @@
+ #include "system/block-backend.h"
+ #include "system/hostmem.h"
+ #include "system/runstate.h"
++#include "system/whpx.h"
++#include "hw/core/cpu.h"
+ #include "hw/block/read-ahead.h"
+ #include "hw/pci/msix.h"
+ #include "hw/pci/pcie_sriov.h"
+@@ -221,6 +223,8 @@
+ #include "migration/vmstate.h"
+
+ #include "nvme.h"
++#include "msix-mask.h"
++#include "cq-ack.h"
+ #include "dif.h"
+ #include "trace.h"
+
+@@ -684,7 +688,7 @@ static uint8_t nvme_sq_empty(NvmeSQueue *sq)
+  */
+ static void nvme_note_doorbells(NvmeCtrl *n)
+ {
+-    if (!msix_enabled(PCI_DEVICE(n)) || n->dbbuf_enabled) {
++    if (!msix_enabled(PCI_DEVICE(n)) || n->dbbuf_enabled || n->cq_db) {
+         return;
+     }
+
+@@ -1603,14 +1607,45 @@ static void nvme_update_cq_head(NvmeCQueue *cq)
+     trace_pci_nvme_update_cq_head(cq->cqid, cq->head);
+ }
+
++/*
++ * A non-full MSI-X CQ needs neither a BH wakeup nor IRQ deassertion
++ * when the guest consumes the whole batch. Fold in the one accepted
++ * head before the next operation that can observe or move this queue.
++ * All queue fields, including cq_pending, remain BQL-only.
++ */
++static void nvme_cq_sync_ack(NvmeCQueue *cq)
++{
++    NvmeCtrl *n = cq->ctrl;
++
++    if (n->cq_db && cq->cqid &&
++        nvme_cq_retire(&n->cq_db[cq->cqid].word)) {
++        cq->head = cq->tail;
++        n->cq_pending--;
++    }
++}
++
++static void nvme_cq_offer_ack(NvmeCQueue *cq)
++{
++    NvmeCtrl *n = cq->ctrl;
++
++    if (n->cq_db && cq->cqid && n->cq_db[cq->cqid].active &&
++        msix_enabled(PCI_DEVICE(n))) {
++        nvme_cq_offer(&n->cq_db[cq->cqid].word, cq->head, cq->tail,
++                      cq->size, QTAILQ_EMPTY(&cq->req_list));
++    }
++}
++
+ static void nvme_post_cqes(void *opaque)
+ {
+     NvmeCQueue *cq = opaque;
+     NvmeCtrl *n = cq->ctrl;
+     NvmeRequest *req, *next;
+-    bool pending = cq->head != cq->tail;
++    bool pending;
+     int ret;
+
++    nvme_cq_sync_ack(cq);
++    pending = cq->head != cq->tail;
++
+     QTAILQ_FOREACH_SAFE(req, &cq->req_list, entry, next) {
+         NvmeSQueue *sq;
+         hwaddr addr;
+@@ -1667,6 +1702,7 @@ static void nvme_post_cqes(void *opaque)
+             n->cq_pending++;
+         }
+
++        nvme_cq_offer_ack(cq);
+         nvme_irq_assert(n, cq);
+     }
+ }
+@@ -5532,8 +5568,9 @@ static void nvme_sq_doorbell_write(void *opaque, hwaddr addr, uint64_t data,
+     }
+
+     if (likely(!addr && tail < qatomic_read(&db->size))) {
+-        qatomic_store_release(&db->rung, tail | NVME_SQ_RUNG);
+-        qemu_bh_schedule(db->bh);
++        if (nvme_sq_ring(&db->rung, tail, whpx_enabled())) {
++            qemu_bh_schedule(db->bh);
++        }
+         return;
+     }
+
+@@ -5554,9 +5591,253 @@ static const MemoryRegionOps nvme_sq_doorbell_ops = {
+     },
+ };
+
++/*
++ * macOS writes INTMS and INTMC on most interrupts. Under MSI-X the NVMe
++ * spec reserves these registers; QEMU mirrors them for reads and for a
++ * later return to INTx. nvme_irq_check() does nothing while MSI-X is on.
++ * Keep all ordinary BAR accesses under the BQL, including DMA, and defer
++ * only the mirror update for aligned WHPX vCPU writes while MSI-X is on.
++ */
++static void nvme_mask_sync(NvmeCtrl *n)
++{
++    uint32_t mask;
++
++    if (n->has_mask_mr && nvme_mask_retire(&n->mask_word, &mask)) {
++        stl_le_p(&n->bar.intms, mask);
++        n->bar.intmc = n->bar.intms;
++    }
++}
++
++static void nvme_mask_mode(NvmeCtrl *n)
++{
++    if (n->has_mask_mr) {
++        memory_region_set_enabled(&n->mask_mr, msix_enabled(PCI_DEVICE(n)));
++    }
++}
++
++static MemTxResult nvme_mask_read(void *opaque, hwaddr addr, uint64_t *data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    NvmeCtrl *n = opaque;
++    hwaddr offset = NVME_REG_VS + addr;
++
++    if (nvme_mask_peek(&n->mask_word, offset, size, current_cpu != NULL,
++                       bql_locked(), attrs.unspecified, data)) {
++        trace_pci_nvme_mmio_read(offset, size);
++        return MEMTX_OK;
++    }
++
++    BQL_LOCK_GUARD();
++    if (unlikely(!n->sq)) {
++        return MEMTX_DECODE_ERROR;
++    }
++    return memory_region_dispatch_read(&n->iomem, offset,
++                                       data, size_memop(size) | MO_LE, attrs);
++}
++
++static MemTxResult nvme_mask_write(void *opaque, hwaddr addr, uint64_t data,
++                                   unsigned size, MemTxAttrs attrs)
++{
++    NvmeCtrl *n = opaque;
++    hwaddr offset = NVME_REG_VS + addr;
++    NvmeMaskOp op = nvme_mask_op(offset, size, current_cpu != NULL,
++                                 bql_locked(), attrs.unspecified);
++    MemTxResult result;
++
++    if (op != NVME_MASK_SLOW) {
++        uint64_t seen = qatomic_load_acquire(&n->mask_word);
++        uint32_t mask;
++
++        if (nvme_mask_update(&n->mask_word, seen, op, data, &mask)) {
++            trace_pci_nvme_mmio_write(offset, data, size);
++            if (op == NVME_MASK_SET) {
++                NVME_GUEST_ERR(pci_nvme_ub_mmiowr_intmask_with_msix,
++                               "undefined access to interrupt mask set"
++                               " when MSI-X is enabled");
++                trace_pci_nvme_mmio_intm_set((uint32_t)data, mask);
++            } else {
++                NVME_GUEST_ERR(pci_nvme_ub_mmiowr_intmask_with_msix,
++                               "undefined access to interrupt mask clr"
++                               " when MSI-X is enabled");
++                trace_pci_nvme_mmio_intm_clr((uint32_t)data, mask);
++            }
++            return MEMTX_OK;
++        }
++    }
++
++    /*
++     * Direct dispatch to the original parent ops keeps DMA reentrancy
++     * checks, register width semantics, and error handling. Only a successful
++     * vCPU write may publish a new mirror. Old flat views racing a change
++     * of mode can never reopen the mirror while MSI-X is disabled.
++     */
++    BQL_LOCK_GUARD();
++    result = memory_region_dispatch_write(&n->iomem, offset, data,
++                                          size_memop(size) | MO_LE, attrs);
++    if (op != NVME_MASK_SLOW && result == MEMTX_OK) {
++        uint32_t cc = ldl_le_p(&n->bar.cc);
++        uint32_t csts = ldl_le_p(&n->bar.csts);
++
++        /* Do not inspect the PCI config of an unregistered device. */
++        if (unlikely(!n->sq)) {
++            return MEMTX_DECODE_ERROR;
++        }
++        nvme_mask_publish(&n->mask_word, ldl_le_p(&n->bar.intms),
++                          msix_enabled(PCI_DEVICE(n)),
++                          NVME_CC_EN(cc) && NVME_CSTS_RDY(csts));
++    }
++    return result;
++}
++
++static const MemoryRegionOps nvme_mask_ops = {
++    .read_with_attrs = nvme_mask_read,
++    .write_with_attrs = nvme_mask_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = {
++        /* Forward narrow accesses intact. Only the parent widens them. */
++        .min_access_size = 1,
++        .max_access_size = 8,
++    },
++};
++
++static void nvme_init_mask(NvmeCtrl *n)
++{
++    if (!whpx_enabled() || pci_is_vf(PCI_DEVICE(n)) ||
++        n->params.sriov_max_vfs) {
++        return;
++    }
++
++    /*
++     * Cover both aligned qwords without adding a new boundary within
++     * either of them. VS and CC always use the original ops.
++     */
++    n->has_mask_mr = true;
++    memory_region_init_io(&n->mask_mr, OBJECT(n), &nvme_mask_ops, n,
++                          "nvme-msix-mask", 16);
++    memory_region_enable_lockless_io(&n->mask_mr);
++    memory_region_set_enabled(&n->mask_mr, false);
++    memory_region_add_subregion(&n->iomem, NVME_REG_VS, &n->mask_mr);
++}
++
++static MemTxResult nvme_cq_bell_read(void *opaque, hwaddr addr, uint64_t *data,
++                                    unsigned size, MemTxAttrs attrs)
++{
++    NvmeCQDoorbell *db = opaque;
++    NvmeCtrl *n = db->ctrl;
++
++    BQL_LOCK_GUARD();
++    if (!n->cq) {
++        return MEMTX_DECODE_ERROR;
++    }
++    return memory_region_dispatch_read(&n->iomem, 0x1004 + (db->id << 3) + addr,
++                                       data, size_memop(size) | MO_LE, attrs);
++}
++
++static MemTxResult nvme_cq_bell_write(void *opaque, hwaddr addr, uint64_t data,
++                                     unsigned size, MemTxAttrs attrs)
++{
++    NvmeCQDoorbell *db = opaque;
++    NvmeCtrl *n = db->ctrl;
++    hwaddr off = 0x1004 + (db->id << 3) + addr;
++
++    if (nvme_cq_can_ack(addr, size, current_cpu != NULL, bql_locked(),
++                        attrs.unspecified)) {
++        uint64_t seen = qatomic_load_acquire(&db->word);
++
++        if (nvme_cq_ack(&db->word, seen, data & 0xffff)) {
++            trace_pci_nvme_mmio_write(off, data, size);
++            trace_pci_nvme_mmio_doorbell_cq(db->id, data & 0xffff);
++            return MEMTX_OK;
++        }
++    }
++
++    /* Parent dispatch keeps the original DMA guard and all AER checks. */
++    BQL_LOCK_GUARD();
++    if (!n->cq) {
++        return MEMTX_DECODE_ERROR;
++    }
++    return memory_region_dispatch_write(&n->iomem, off, data,
++                                        size_memop(size) | MO_LE, attrs);
++}
++
++static const MemoryRegionOps nvme_cq_bell_ops = {
++    .read_with_attrs = nvme_cq_bell_read,
++    .write_with_attrs = nvme_cq_bell_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++    },
++};
++
++static void nvme_init_cq_bells(NvmeCtrl *n)
++{
++    if (!whpx_enabled() || pci_is_vf(PCI_DEVICE(n)) ||
++        n->params.sriov_max_vfs) {
++        return;
++    }
++    n->cq_db = g_new0(NvmeCQDoorbell, n->num_queues);
++    for (uint32_t i = 1; i < n->num_queues; i++) {
++        NvmeCQDoorbell *db = &n->cq_db[i];
++        g_autofree char *name = g_strdup_printf("nvme-cq-doorbell-%u", i);
++
++        db->ctrl = n;
++        db->id = i;
++        memory_region_init_io(&db->mr, OBJECT(n), &nvme_cq_bell_ops, db,
++                              name, 4);
++        memory_region_enable_lockless_io(&db->mr);
++        memory_region_set_enabled(&db->mr, false);
++        memory_region_add_subregion(&n->iomem, 0x1004 + (i << 3), &db->mr);
++    }
++}
++
++static void nvme_cq_bell_set(NvmeCQueue *cq, bool enable)
++{
++    NvmeCtrl *n = cq->ctrl;
++    NvmeCQDoorbell *db;
++
++    /*
++     * VMState allocates queue objects before post_load validates the ID
++     * and installs ctrl. Ignore a partially restored or detached entry.
++     */
++    if (!n || !n->cq_db || !cq->cqid || cq->cqid >= n->num_queues ||
++        !n->cq || n->cq[cq->cqid] != cq) {
++        return;
++    }
++    db = &n->cq_db[cq->cqid];
++    /*
++     * Only map the high dword where the low dword already has a separate
++     * SQ region. Otherwise an aligned qword would split at a new boundary.
++     */
++    enable = enable && cq->irq_enabled && !n->dbbuf_enabled &&
++             qatomic_read(&n->sq_db[cq->cqid].size) &&
++             msix_enabled(PCI_DEVICE(n));
++    if (db->active != enable) {
++        nvme_cq_sync_ack(cq);
++        db->active = enable;
++        memory_region_set_enabled(&db->mr, enable);
++    }
++}
++
++static void nvme_cq_bells_set(NvmeCtrl *n, bool enable)
++{
++    if (!n->cq_db || !n->cq) {
++        return;
++    }
++    memory_region_transaction_begin();
++    for (unsigned i = 1; i < n->num_queues; i++) {
++        if (n->cq[i]) {
++            nvme_cq_bell_set(n->cq[i], enable);
++        }
++    }
++    memory_region_transaction_commit();
++}
++
+ /* Before the BAR is registered; each doorbell is on once it has a queue. */
+ static void nvme_init_sq_doorbells(NvmeCtrl *n)
+ {
++    nvme_init_mask(n);
++    nvme_init_cq_bells(n);
+     n->sq_db = g_new0(NvmeSQDoorbell, n->num_queues);
+
+     for (uint32_t sqid = 1; sqid < n->num_queues; sqid++) {
+@@ -5585,6 +5866,9 @@ static void nvme_sq_doorbell_on(NvmeSQueue *sq)
+
+     qatomic_set(&db->size, sq->size);
+     memory_region_set_enabled(&db->mr, true);
++    if (n->cq_db && n->cq[sq->sqid]) {
++        nvme_cq_bell_set(n->cq[sq->sqid], true);
++    }
+ }
+
+ /* A tail rung before this counts: the queue is processed if it is kept. */
+@@ -5596,6 +5880,9 @@ static void nvme_sq_doorbell_off(NvmeSQueue *sq)
+         return;
+     }
+
++    if (sq->ctrl->cq_db && sq->ctrl->cq[sq->sqid]) {
++        nvme_cq_bell_set(sq->ctrl->cq[sq->sqid], false);
++    }
+     qatomic_set(&db->size, 0);
+     memory_region_set_enabled(&db->mr, false);
+     if (nvme_sq_doorbell_take(db)) {
+@@ -6343,6 +6630,7 @@ static void nvme_free_cq(NvmeCQueue *cq, NvmeCtrl *n)
+     PCIDevice *pci = PCI_DEVICE(n);
+     uint16_t offset = (cq->cqid << 3) + (1 << 2);
+
++    nvme_cq_bell_set(cq, false);
+     n->cq[cq->cqid] = NULL;
+     qemu_bh_delete(cq->bh);
+     if (cq->ioeventfd_enabled) {
+@@ -6376,6 +6664,7 @@ static uint16_t nvme_del_cq(NvmeCtrl *n, NvmeRequest *req)
+         return NVME_INVALID_QUEUE_DEL;
+     }
+
++    nvme_cq_bell_set(cq, false);
+     if (cq->irq_enabled && cq->tail != cq->head) {
+         n->cq_pending--;
+     }
+@@ -6410,6 +6699,7 @@ static void __nvme_init_cq(NvmeCQueue *cq)
+     n->cq[cqid] = cq;
+     cq->bh = qemu_bh_new_guarded(nvme_post_cqes, cq,
+                                  &DEVICE(cq->ctrl)->mem_reentrancy_guard);
++    nvme_cq_bell_set(cq, true);
+     nvme_note_doorbells(n);
+ }
+
+@@ -8169,6 +8459,7 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
+         return NVME_INVALID_FIELD | NVME_DNR;
+     }
+
++    nvme_cq_bells_set(n, false);
+     /* Save shadow buffer base addr for use during queue creation */
+     n->dbbuf_dbs = dbs_addr;
+     n->dbbuf_eis = eis_addr;
+@@ -8819,6 +9110,8 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
+     NvmeNamespace *ns;
+     int i;
+
++    nvme_mask_sync(n);
++    nvme_cq_bells_set(n, false);
+     nvme_unnote_doorbells(n);
+
+     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+@@ -8895,6 +9188,8 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
+         stl_le_p(&n->bar.csts, 0);
+     }
+
++    /* A drain can run the main loop. Close once more before clearing. */
++    nvme_mask_sync(n);
+     stl_le_p(&n->bar.intms, 0);
+     stl_le_p(&n->bar.intmc, 0);
+     stl_le_p(&n->bar.cc, 0);
+@@ -9277,6 +9572,9 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
+     uint8_t *ptr = (uint8_t *)&n->bar;
+
+     trace_pci_nvme_mmio_read(addr, size);
++    if (addr < NVME_REG_CC && addr + size > NVME_REG_INTMS) {
++        nvme_mask_sync(n);
++    }
+
+     if (unlikely(addr & (sizeof(uint32_t) - 1))) {
+         NVME_GUEST_ERR(pci_nvme_ub_mmiord_misaligned32,
+@@ -9298,6 +9596,11 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
+         return 0;
+     }
+
++    /* SQ lockless reads return above, before accessing BQL-only fields. */
++    if (unlikely(!n->sq)) {
++        return 0;
++    }
++
+     if (pci_is_vf(PCI_DEVICE(n)) && !nvme_sctrl(n)->scs &&
+         addr != NVME_REG_CSTS) {
+         trace_pci_nvme_err_ignored_mmio_vf_offline(addr, size);
+@@ -9366,6 +9669,7 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
+         }
+
+         cq = n->cq[qid];
++        nvme_cq_sync_ack(cq);
+         if (unlikely(new_head >= cq->size)) {
+             NVME_GUEST_ERR(pci_nvme_ub_db_wr_invalid_cqhead,
+                            "completion queue doorbell write value"
+@@ -9472,6 +9776,15 @@ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
+ {
+     NvmeCtrl *n = (NvmeCtrl *)opaque;
+
++    /*
++     * An old FlatView pins the controller, not the arrays and PCI config
++     * freed at unrealize. This also covers a stale SQ/CC write forwarded
++     * here by a lockless subregion. All writes reaching here hold the BQL.
++     */
++    if (unlikely(!n->sq)) {
++        return;
++    }
++
+     trace_pci_nvme_mmio_write(addr, data, size);
+
+     if (pci_is_vf(PCI_DEVICE(n)) && !nvme_sctrl(n)->scs &&
+@@ -9481,6 +9794,10 @@ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
+     }
+
+     if (addr < sizeof(n->bar)) {
++        if (addr == NVME_REG_INTMS || addr == NVME_REG_INTMC ||
++            addr == NVME_REG_CC) {
++            nvme_mask_sync(n);
++        }
+         nvme_write_bar(n, addr, data, size);
+     } else {
+         nvme_process_db(n, addr, data);
+@@ -10544,7 +10861,7 @@ static void nvme_exit(PCIDevice *pci_dev)
+     qemu_bh_delete(n->stall_bh);
+     qemu_bh_delete(n->stall_over_bh);
+     g_free(n->noted_cqs);
+-    g_free(n->cq);
++    g_clear_pointer(&n->cq, g_free);
+     /* A vCPU may still ring a doorbell, whose bottom half finds no queue. */
+     g_clear_pointer(&n->sq, g_free);
+     g_free(n->aer_reqs);
+@@ -10692,12 +11009,20 @@ static void nvme_pci_write_config(PCIDevice *dev, uint32_t address,
+                                   uint32_t val, int len)
+ {
+     uint16_t old_num_vfs = pcie_sriov_num_vfs(dev);
++    NvmeCtrl *n = NVME(dev);
++    bool mode = n->cq_db && msix_present(dev) &&
++                range_covers_byte(address, len,
++                                  dev->msix_cap + PCI_MSIX_FLAGS + 1);
+
+     /* DOE is only initialised if SPDM over DOE is used */
+     if (pcie_find_capability(dev, PCI_EXT_CAP_ID_DOE) &&
+         dev->spdm_trans == SPDM_TRANSPORT_TYPE_DOE) {
+         pcie_doe_write_config(&dev->doe_spdm, address, val, len);
+     }
++    if (mode) {
++        nvme_cq_bells_set(n, false);
++    }
++    nvme_mask_sync(NVME(dev));
+     pci_default_write_config(dev, address, val, len);
+     if (msix_enabled(dev)) {
+         nvme_note_doorbells(NVME(dev));
+@@ -10706,6 +11031,10 @@ static void nvme_pci_write_config(PCIDevice *dev, uint32_t address,
+     }
+     pcie_cap_flr_write_config(dev, address, val, len);
+     nvme_sriov_post_write_config(dev, old_num_vfs);
++    nvme_mask_mode(NVME(dev));
++    if (mode && msix_enabled(dev)) {
++        nvme_cq_bells_set(n, true);
++    }
+ }
+
+ static uint32_t nvme_pci_read_config(PCIDevice *dev, uint32_t address, int len)
+@@ -11091,6 +11420,13 @@ static void nvme_settle(NvmeCtrl *n)
+     int i;
+
+     /* The completion queues' heads, as far as the guest rang them */
++    if (n->cq_db) {
++        for (i = 1; i < n->num_queues; i++) {
++            if (n->cq[i] && n->cq[i]->ctrl == n && n->cq[i]->cqid == i) {
++                nvme_cq_sync_ack(n->cq[i]);
++            }
++        }
++    }
+     qemu_flush_coalesced_mmio_buffer();
+
+     while (nvme_ctrl_is_busy(n) && !nvme_ctrl_has_held(n)) {
+@@ -11124,6 +11460,7 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
+     int i;
+
+     trace_pci_nvme_pre_save_enter(n);
++    nvme_mask_sync(n);
+
+     /*
+      * We don't want to have a race with nvme_process_sq().
+@@ -11266,6 +11603,29 @@ static bool nvme_ctrl_post_load(void *opaque, int version_id, Error **errp)
+     int i;
+
+     trace_pci_nvme_post_load_enter(n);
++    /* Stopped vCPUs. Loaded BAR fields, not the old mirror, are authoritative. */
++    qatomic_set(&n->mask_word, 0);
++    nvme_mask_mode(n);
++
++    /*
++     * The incoming VMState owns CQ heads and cq_pending. The local host's
++     * offer/ACK words are not part of that stream. Retire them without
++     * applying anything to the freshly allocated destination queues.
++     * __nvme_init_sq() re-enables eligible regions after CQ restoration.
++     */
++    if (n->cq_db) {
++        memory_region_transaction_begin();
++        for (i = 1; i < n->num_queues; i++) {
++            NvmeCQDoorbell *db = &n->cq_db[i];
++
++            nvme_cq_retire(&db->word);
++            if (db->active) {
++                db->active = false;
++                memory_region_set_enabled(&db->mr, false);
++            }
++        }
++        memory_region_transaction_commit();
++    }
+
+     /* restore CQs first */
+     for (i = 0; i < n->num_queues; i++) {
+@@ -11551,6 +11911,7 @@ static void nvme_instance_finalize(Object *obj)
+     for (uint32_t sqid = 1; sqid < n->num_queues; sqid++) {
+         qemu_bh_delete(n->sq_db[sqid].bh);
+     }
++    g_free(n->cq_db);
+     g_free(n->sq_db);
+ }
+
+diff --git a/hw/nvme/msix-mask.h b/hw/nvme/msix-mask.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..af2bf4037b7a3918c058dac1dd999ea7bdd22b2b
+--- /dev/null
++++ b/hw/nvme/msix-mask.h
+@@ -0,0 +1,120 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_NVME_MSIX_MASK_H
++#define HW_NVME_MSIX_MASK_H
++
++#include "qemu/atomic.h"
++#include "block/nvme.h"
++
++/*
++ * Bits 0..31 are the guest mask. Bit 32 admits vCPU updates. The upper
++ * 31 bits count closures. A caller racing a restart with an identical
++ * guest mask must retry via the BQL, even when no mask bits changed.
++ * Only the BQL owner may open or close this word. Fast writers never
++ * access the BAR or device configuration.
++ */
++#define NVME_MASK_OPEN (UINT64_C(1) << 32)
++#define NVME_MASK_HIGH (~UINT64_C(0xffffffff))
++
++typedef enum NvmeMaskOp {
++    NVME_MASK_SLOW,
++    NVME_MASK_SET,
++    NVME_MASK_CLEAR,
++} NvmeMaskOp;
++
++static inline NvmeMaskOp nvme_mask_op(uint64_t offset, unsigned size,
++                                      bool cpu, bool bql, bool unspecified)
++{
++    if (size != 4 || !cpu || bql || !unspecified) {
++        return NVME_MASK_SLOW;
++    }
++    switch (offset) {
++    case NVME_REG_INTMS:
++        return NVME_MASK_SET;
++    case NVME_REG_INTMC:
++        return NVME_MASK_CLEAR;
++    default:
++        return NVME_MASK_SLOW;
++    }
++}
++
++/*
++ * A read linearizes at this acquire. Only open generations carry a valid
++ * value, and the BAR's INTMS and INTMC agree when the mirror is published.
++ * A mode change, reset, or any slow synchronization closes it atomically.
++ */
++static inline bool nvme_mask_peek(const uint64_t *word, uint64_t offset,
++                                  unsigned size, bool cpu, bool bql,
++                                  bool unspecified, uint64_t *data)
++{
++    uint64_t seen;
++
++    if (nvme_mask_op(offset, size, cpu, bql, unspecified) == NVME_MASK_SLOW) {
++        return false;
++    }
++    seen = qatomic_load_acquire(word);
++    if (!(seen & NVME_MASK_OPEN)) {
++        return false;
++    }
++    *data = (uint32_t)seen;
++    return true;
++}
++
++static inline bool nvme_mask_publish(uint64_t *word, uint32_t mask,
++                                     bool msix, bool ready)
++{
++    uint64_t closed = qatomic_read(word);
++
++    if (!msix || !ready || (closed & NVME_MASK_OPEN)) {
++        return false;
++    }
++    qatomic_store_release(word, (closed & NVME_MASK_HIGH) |
++                          NVME_MASK_OPEN | mask);
++    return true;
++}
++
++static inline bool nvme_mask_update(uint64_t *word, uint64_t seen,
++                                    NvmeMaskOp op, uint32_t bits,
++                                    uint32_t *result)
++{
++    uint32_t value = seen;
++
++    if (!(seen & NVME_MASK_OPEN)) {
++        return false;
++    }
++    switch (op) {
++    case NVME_MASK_SET:
++        value |= bits;
++        break;
++    case NVME_MASK_CLEAR:
++        value &= ~bits;
++        break;
++    default:
++        return false;
++    }
++
++    /* The CAS is the linearization point. A failed writer takes the BQL. */
++    if (qatomic_cmpxchg(word, seen, (seen & NVME_MASK_HIGH) | value) != seen) {
++        return false;
++    }
++    *result = value;
++    return true;
++}
++
++static inline bool nvme_mask_retire(uint64_t *word, uint32_t *result)
++{
++    uint64_t seen = qatomic_read(word);
++
++    if (!(seen & NVME_MASK_OPEN)) {
++        return false;
++    }
++    /*
++     * During this operation vCPUs can only change low bits. Capture the
++     * value returned by exchange, including a CAS which won after 'seen'.
++     * The next even generation is closed. No writer can then change it.
++     */
++    *result = (uint32_t)qatomic_xchg(word, (seen & NVME_MASK_HIGH) +
++                                     NVME_MASK_OPEN);
++    return true;
++}
++
++#endif
+diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+index 838da4e94c8dde033784da4d599024abb904f939..bdf645c400dcdc00ae26d691cd9e06a8e79543d3 100644
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -23,6 +23,7 @@
+ #include "hw/block/block.h"
+
+ #include "block/nvme.h"
++#include "sq-rung.h"
+
+ #define NVME_MAX_CONTROLLERS 256
+ #define NVME_MAX_NAMESPACES  256
+@@ -584,7 +585,14 @@ typedef struct NvmeSQDoorbell {
+     uint32_t    rung;
+ } NvmeSQDoorbell;
+
+-#define NVME_SQ_RUNG (1u << 31)
++/* Controller-owned storage. A vCPU can only change word. */
++typedef struct NvmeCQDoorbell {
++    struct NvmeCtrl *ctrl;
++    MemoryRegion mr;
++    uint64_t    word;
++    uint16_t    id;
++    bool        active;
++} NvmeCQDoorbell;
+
+ typedef struct NvmeCQueue {
+     struct NvmeCtrl *ctrl;
+@@ -664,6 +672,11 @@ typedef struct NvmeCtrl {
+     bool        stalled;
+     /* By queue id; that of the admin queue is not used */
+     NvmeSQDoorbell *sq_db;
++    NvmeCQDoorbell *cq_db;
++    /* WHPX only. The controller owns the mirror across queue lifetimes. */
++    MemoryRegion mask_mr;
++    uint64_t     mask_word;
++    bool         has_mask_mr;
+     bool        qs_created;
+     uint32_t    page_size;
+     uint16_t    page_bits;
+diff --git a/hw/nvme/sq-rung.h b/hw/nvme/sq-rung.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..77ada3b43c3b4834290471790e39d8fe6d91d905
+--- /dev/null
++++ b/hw/nvme/sq-rung.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_NVME_SQ_RUNG_H
++#define HW_NVME_SQ_RUNG_H
++
++#include "qemu/atomic.h"
++
++#define NVME_SQ_RUNG (1u << 31)
++
++/*
++ * WHPX: the first publisher after a clear owes the BH schedule. Until
++ * nvme_sq_doorbell_take() exchanges zero, later tails replace that tail
++ * and the same BH consumes the latest one. A write after the exchange
++ * always requests another run, even while the callback is executing.
++ * The mailbox belongs to the controller and survives queue deletion.
++ * Keep every write's release: it also publishes the guest's SQ entries.
++ */
++static inline bool nvme_sq_ring(uint32_t *rung, uint16_t tail, bool merge)
++{
++    uint32_t value = NVME_SQ_RUNG | tail;
++
++    if (!merge) {
++        qatomic_store_release(rung, value);
++        return true;
++    }
++    return !(qatomic_xchg(rung, value) & NVME_SQ_RUNG);
++}
++
++#endif
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index 0b068c7bb2..b790135860 100644
+index 0b068c7bb2eee503e2626c5d5eb01da9f82998ea..ca49458aa7803297e452f4e32e392b1339960490 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
-@@ -1251,25 +1251,45 @@ static int emulate_msr_instruction(CPUState *cpu,
+@@ -1251,86 +1251,272 @@ static int emulate_msr_instruction(CPUState *cpu,
      return 0;
  }
- 
+
 +static bool whpx_mmio_extended_enabled(void)
 +{
 +    static gsize init_once;
@@ -504,6 +1690,65 @@ index 0b068c7bb2..b790135860 100644
 +        g_once_init_leave(&init_once, 1);
 +    }
 +    return enabled;
++}
++
++/*
++ * Snapshot one FlatView across the walk. Read only ordinary system RAM
++ * under RCU. In particular a page-table pointer to an I/O region must not
++ * cause an extra device access if validation falls back to the decoder.
++ */
++static bool whpx_mmio_read_pte(void *opaque, uint64_t addr, uint64_t *entry)
++{
++    FlatView *fv = opaque;
++    hwaddr offset, length = sizeof(uint64_t);
++    MemoryRegion *mr = flatview_translate(fv, addr, &offset, &length, false,
++                                          MEMTXATTRS_UNSPECIFIED);
++    const uint64_t *pte;
++
++    if (mr != current_machine->ram || length != sizeof(uint64_t) ||
++        !memory_region_is_ram(mr) || memory_region_is_ram_device(mr) ||
++        memory_region_is_protected(mr) || (offset & 7)) {
++        return false;
++    }
++    pte = qemu_map_ram_ptr(mr->ram_block, offset);
++    if (!pte || ((uintptr_t)pte & 7)) {
++        return false;
++    }
++    *entry = le64_to_cpu(qatomic_read(pte));
++    return true;
++}
++
++enum {
++    WHPX_MOV_CR0, WHPX_MOV_CR3, WHPX_MOV_CR4, WHPX_MOV_EFER,
++    WHPX_MOV_DS, WHPX_MOV_SS, WHPX_MOV_EXTRA
++};
++
++static bool whpx_mmio_confirm_gpa(CPUState *cpu, uint64_t gpa, uint64_t ea,
++                                  unsigned int width, unsigned int cpl,
++                                  bool write, const WHV_REGISTER_VALUE *regs)
++{
++    X86CPU *x86 = X86_CPU(cpu);
++    uint32_t bits = x86->phys_bits;
++    uint64_t cr0 = regs[WHPX_MOV_CR0].Reg64;
++    uint64_t cr4 = regs[WHPX_MOV_CR4].Reg64;
++
++    if ((cpl != 0 && cpl != 3) ||
++        !(cr0 & CR0_PG_MASK) || !(cr0 & CR0_WP_MASK) ||
++        !(cr4 & CR4_PAE_MASK) ||
++        (cr4 & (CR4_LA57_MASK | CR4_LAM_SUP_MASK | CR4_PKE_MASK |
++                CR4_PKS_MASK | CR4_CET_MASK)) ||
++        regs[WHPX_MOV_DS].Segment.Base || regs[WHPX_MOV_SS].Segment.Base) {
++        return false;
++    }
++    if (x86->guest_phys_bits) {
++        bits = MIN(bits, x86->guest_phys_bits);
++    }
++    RCU_READ_LOCK_GUARD();
++    return whpx_mmio_walk_matches(
++        gpa, ea, width, regs[WHPX_MOV_CR3].Reg64, bits,
++        (regs[WHPX_MOV_EFER].Reg64 & MSR_EFER_NXE) != 0,
++        cpl == 3, write, whpx_mmio_read_pte,
++        address_space_to_flatview(&address_space_memory));
 +}
 +
  /* Returns 1 if the original emulator must handle the exit. */
@@ -518,11 +1763,13 @@ index 0b068c7bb2..b790135860 100644
 +    WhpxMovAccess op;
 +    bool is_write = mem->AccessInfo.AccessType == WHvMemoryAccessWrite;
 +    bool is_read = mem->AccessInfo.AccessType == WHvMemoryAccessRead;
- 
-     /* Require an unmapped GPA and a corresponding valid linear address. */
+
+-    /* Require an unmapped GPA and a corresponding valid linear address. */
 -    if (mem->AccessInfo.AccessType != WHvMemoryAccessWrite ||
+-        !mem->AccessInfo.GpaUnmapped || !mem->AccessInfo.GvaValid ||
++    /* Require an unmapped GPA and independently verify the address below. */
 +    if ((!is_write && !is_read) ||
-         !mem->AccessInfo.GpaUnmapped || !mem->AccessInfo.GvaValid ||
++        !mem->AccessInfo.GpaUnmapped ||
          !vp->ExecutionState.EferLma || !vp->Cs.Long ||
          vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
          vp->ExecutionState.InterruptionPending ||
@@ -542,11 +1789,13 @@ index 0b068c7bb2..b790135860 100644
 +    if (!whpx_mmio_extended_enabled() && (op.is_load || op.width != 4)) {
          return 1;
      }
- 
-@@ -1277,60 +1297,125 @@ static int whpx_try_mmio_write32(CPUState *cpu,
-     WHV_REGISTER_VALUE values[3];
+
+-    WHV_REGISTER_NAME names[3];
+-    WHV_REGISTER_VALUE values[3];
++    WHV_REGISTER_NAME names[3 + WHPX_MOV_EXTRA];
++    WHV_REGISTER_VALUE values[3 + WHPX_MOV_EXTRA];
      unsigned int reg_count = 0;
- 
+
 -    if (!store.immediate) {
 -        names[reg_count++] = whpx_register_names_for_vmexit[store.reg];
 +    if (!op.is_load && !op.immediate) {
@@ -563,12 +1812,22 @@ index 0b068c7bb2..b790135860 100644
 -        names[reg_count++] = whpx_register_names_for_vmexit[store.index_reg];
 +    if (op.has_index) {
 +        names[reg_count++] = whpx_register_names_for_vmexit[op.index_reg];
++    }
++    unsigned int extra = reg_count;
++    if (!mem->AccessInfo.GvaValid) {
++        names[extra + WHPX_MOV_CR0] = WHvX64RegisterCr0;
++        names[extra + WHPX_MOV_CR3] = WHvX64RegisterCr3;
++        names[extra + WHPX_MOV_CR4] = WHvX64RegisterCr4;
++        names[extra + WHPX_MOV_EFER] = WHvX64RegisterEfer;
++        names[extra + WHPX_MOV_DS] = WHvX64RegisterDs;
++        names[extra + WHPX_MOV_SS] = WHvX64RegisterSs;
++        reg_count += WHPX_MOV_EXTRA;
      }
      if (reg_count && FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
          whpx_global.partition, cpu->cpu_index, names, reg_count, values))) {
          return 1;
      }
- 
+
 -    uint64_t ea = whpx_mov_store32_ea(
 -        &store, vp->Rip, store.has_base ? values[base_slot].Reg64 : 0,
 -        store.has_index ? values[index_slot].Reg64 : 0);
@@ -576,10 +1835,17 @@ index 0b068c7bb2..b790135860 100644
 +    uint64_t ea = whpx_mov_access_ea(
 +        &op, vp->Rip, op.has_base ? values[base_slot].Reg64 : 0,
 +        op.has_index ? values[index_slot].Reg64 : 0);
-+    if (!whpx_mmio_access_address_valid(mem->Gpa, mem->Gva, ea, op.width)) {
++    if (mem->AccessInfo.GvaValid) {
++        if (!whpx_mmio_access_address_valid(mem->Gpa, mem->Gva, ea,
++                                            op.width)) {
++            return 1;
++        }
++    } else if (!whpx_mmio_confirm_gpa(cpu, mem->Gpa, ea, op.width,
++                                      vp->ExecutionState.Cpl, is_write,
++                                      &values[extra])) {
          return 1;
      }
- 
+
 -    uint32_t value = store.immediate ? store.value : (uint32_t)values[0].Reg64;
 -    /* Once dispatched, the write must never be replayed by the emulator. */
 -    const uint32_t data = cpu_to_le32(value);
@@ -592,7 +1858,32 @@ index 0b068c7bb2..b790135860 100644
 +        uint64_t value = op.immediate ? op.value : values[0].Reg64;
 +        /* Once dispatched, the write must never be replayed by the emulator. */
 +        MemTxResult result;
-+        if (op.width == 4) {
++        if (op.width == 2) {
++            const uint16_t data16 = cpu_to_le16((uint16_t)value);
++            hwaddr offset, len = sizeof(data16);
++            MemoryRegion *mr;
++
++            /*
++             * Only accelerate modern virtio-net notifications. This region
++             * always needs the BQL. Keep it from the final BAR lookup through
++             * the ordinary address-space write so a BAR move cannot switch
++             * the target. Reuse QEMU's normal MMIO checks and ioeventfds.
++             */
++            BQL_LOCK_GUARD();
++            RCU_READ_LOCK_GUARD();
++            mr = flatview_translate(address_space_to_flatview(
++                                        &address_space_memory),
++                                    mem->Gpa, &offset, &len, true,
++                                    MEMTXATTRS_UNSPECIFIED);
++            if (!mr || !mr->name || len != sizeof(data16) ||
++                (offset & 3) ||
++                strcmp(mr->name, "virtio-pci-notify-virtio-net")) {
++                return 1;
++            }
++            result = address_space_write(&address_space_memory, mem->Gpa,
++                                         MEMTXATTRS_UNSPECIFIED, &data16,
++                                         sizeof(data16));
++        } else if (op.width == 4) {
 +            const uint32_t data32 = cpu_to_le32((uint32_t)value);
 +            result = address_space_write(&address_space_memory, mem->Gpa,
 +                                         MEMTXATTRS_UNSPECIFIED, &data32,
@@ -652,7 +1943,7 @@ index 0b068c7bb2..b790135860 100644
 +        loaded = (result == MEMTX_DECODE_ERROR) ? ~0ULL
 +                                                : le64_to_cpu(data64);
 +    }
- 
+
      if (result != MEMTX_OK) {
          qemu_log_mask(LOG_GUEST_ERROR,
 -                      "WHPX: MMIO write at GPA 0x%" PRIx64
@@ -665,7 +1956,7 @@ index 0b068c7bb2..b790135860 100644
              return 0;
          }
      }
- 
+
 -    /* As in the emulator, writes to unassigned addresses complete. */
 -    WHV_REGISTER_VALUE rip = { .Reg64 = vp->Rip + store.len };
      if (cpu->vcpu_dirty) {
@@ -675,7 +1966,7 @@ index 0b068c7bb2..b790135860 100644
 +        env->eip = next_rip;
          return 0;
      }
- 
+
 -    const WHV_REGISTER_NAME name = WHvX64RegisterRip;
 +    const WHV_REGISTER_NAME out_names[2] = {
 +        whpx_register_names_for_vmexit[op.reg],
@@ -695,9 +1986,9 @@ index 0b068c7bb2..b790135860 100644
          return -1;
      }
      return 0;
-@@ -1343,7 +1428,7 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
+@@ -1343,7 +1529,7 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
      int ret;
- 
+
      if (allow_fast_path) {
 -        ret = whpx_try_mmio_write32(cpu, exit_ctx);
 +        ret = whpx_try_mmio_fast(cpu, exit_ctx);
@@ -705,16 +1996,16 @@ index 0b068c7bb2..b790135860 100644
              return ret;
          }
 diff --git a/target/i386/whpx/whpx-mmio.h b/target/i386/whpx/whpx-mmio.h
-index 826f36eb5a..ae025b1e05 100644
+index 826f36eb5a2bc99f69a9736d0df1c904acc14efd..91e681fbe01f071ec332963ab64801c61092e7af 100644
 --- a/target/i386/whpx/whpx-mmio.h
 +++ b/target/i386/whpx/whpx-mmio.h
 @@ -6,6 +6,22 @@
  #include <stdbool.h>
  #include <stdint.h>
- 
+
 +typedef struct WhpxMovAccess {
 +    unsigned int len;
-+    unsigned int width;     /* 4 or 8 bytes */
++    unsigned int width;     /* 2 (stores only), 4 or 8 bytes */
 +    bool is_load;           /* true: 0x8b load; false: 0x89 / 0xc7 store */
 +    unsigned int reg;       /* source reg (store) or destination reg (load) */
 +    uint64_t value;         /* immediate value (sign-extended if width == 8) */
@@ -734,7 +2025,7 @@ index 826f36eb5a..ae025b1e05 100644
 @@ -20,9 +36,19 @@ typedef struct WhpxMovStore32 {
      int32_t disp;
  } WhpxMovStore32;
- 
+
 -static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
 +static inline uint64_t whpx_mov_access_ea(const WhpxMovAccess *op,
                                            uint64_t rip, uint64_t base,
@@ -752,21 +2043,77 @@ index 826f36eb5a..ae025b1e05 100644
  {
      if (store->rip_relative) {
          base = rip + store->len;
-@@ -30,11 +56,23 @@ static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
+@@ -30,11 +56,79 @@ static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
      return base + index * store->scale + store->disp;
  }
- 
+
++/* A MOV can use this path only when entirely within one aligned page. */
++static inline bool whpx_mmio_same_offset(uint64_t gpa, uint64_t ea,
++                                         unsigned int width)
++{
++    if (width != 2 && width != 4 && width != 8) {
++        return false;
++    }
++    return (ea & (width - 1)) == 0 &&
++           (ea & 0xfff) <= (0x1000ULL - width) &&
++           (gpa & 0xfff) == (ea & 0xfff);
++}
++
 +static inline bool whpx_mmio_access_address_valid(uint64_t gpa, uint64_t gva,
 +                                                  uint64_t ea,
 +                                                  unsigned int width)
 +{
-+    if (width != 4 && width != 8) {
++    return ea == gva && whpx_mmio_same_offset(gpa, ea, width);
++}
++
++/*
++ * Narrow, read-only check for an x86-64 VP exit with no linear address.
++ * Page-table reads must never dispatch MMIO. Leave all exceptional cases,
++ * large pages and missing A/D bits to the normal emulator. In particular
++ * this path never sets a bit in a guest page table based on a guess.
++ */
++typedef bool (*WhpxReadPte)(void *opaque, uint64_t addr, uint64_t *entry);
++
++static inline bool whpx_mmio_walk_matches(uint64_t gpa, uint64_t ea,
++                                          unsigned int width, uint64_t cr3,
++                                          unsigned int phys_bits, bool nxe,
++                                          bool user, bool write,
++                                          WhpxReadPte read_entry, void *opaque)
++{
++    enum { PRESENT = 1, WRITABLE = 2, USER_PAGE = 4, ACCESSED = 32,
++           DIRTY_PAGE = 64, LARGE_PAGE = 128 };
++    const uint64_t address = UINT64_C(0x000ffffffffff000);
++    uint64_t phys_mask, table;
++    bool all_user = true;
++
++    if (!whpx_mmio_same_offset(gpa, ea, width) ||
++        ((ea >> 47) != 0 && (ea >> 47) != 0x1ffff) ||
++        phys_bits < 32 || phys_bits > 52) {
 +        return false;
 +    }
-+    uint64_t mask = (uint64_t)width - 1;
-+    return ea == gva && (ea & mask) == 0 &&
-+           (ea & 0xfff) <= (0x1000ULL - width) &&
-+           (gpa & 0xfff) == (ea & 0xfff);
++    phys_mask = (UINT64_C(1) << phys_bits) - 1;
++    if (cr3 & ~phys_mask) {
++        return false;
++    }
++    table = cr3 & address;
++    for (int shift = 39; shift >= 12; shift -= 9) {
++        uint64_t entry;
++        uint64_t addr = table + ((ea >> shift) & 0x1ff) * 8;
++
++        if (!read_entry(opaque, addr, &entry) ||
++            !(entry & PRESENT) || !(entry & ACCESSED) ||
++            (entry & address & ~phys_mask) ||
++            (!nxe && (entry >> 63)) ||
++            (shift != 12 && (entry & LARGE_PAGE)) ||
++            (write && !(entry & WRITABLE)) ||
++            (write && shift == 12 && !(entry & DIRTY_PAGE))) {
++            return false;
++        }
++        all_user &= (entry & USER_PAGE) != 0;
++        table = entry & address;
++    }
++    /* No supervisor access to a user mapping, even with SMAP off. */
++    return all_user == user && (table | (ea & 0xfff)) == gpa;
 +}
 +
  static inline bool whpx_mmio_write32_address_valid(uint64_t gpa, uint64_t gva,
@@ -776,19 +2123,21 @@ index 826f36eb5a..ae025b1e05 100644
 -           (gpa & 0xfff) == (ea & 0xfff);
 +    return whpx_mmio_access_address_valid(gpa, gva, ea, 4);
  }
- 
+
  static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
-@@ -43,12 +81,20 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
+@@ -43,37 +137,61 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
             ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
  }
- 
+
 -static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
 -                                           unsigned int available,
 -                                           unsigned int exit_len,
 -                                           WhpxMovStore32 *store)
 +/*
 + * Decodes 64-bit-mode aligned 32-bit and 64-bit MOV MMIO accesses with at
-+ * most one REX prefix and no legacy prefixes:
++ * most one REX prefix. A single 0x66 before REX is accepted for 16-bit
++ * memory stores only (0x89 register and 0xc7 /0 imm16). No other prefix
++ * is accepted. The caller restricts word stores to virtio-net notify.
 + * - 0x89: MOV r/m32, r32 and REX.W MOV r/m64, r64
 + * - 0xc7 /0: MOV r/m32, imm32 and REX.W MOV r/m64, signext(imm32)
 + * - 0x8b: MOV r32, r/m32 (zero-extended) and REX.W MOV r64, r/m64
@@ -801,21 +2150,29 @@ index 826f36eb5a..ae025b1e05 100644
      unsigned int len = 0;
 +    unsigned int width = 4;
      uint8_t rex = 0;
- 
+
      if (available < 2 || available > 16) {
-@@ -56,19 +102,23 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+         return false;
      }
-     if ((bytes[0] & 0xf0) == 0x40) {
+-    if ((bytes[0] & 0xf0) == 0x40) {
++    if (bytes[0] == 0x66) {
++        width = 2;
++        len++;
++        if (available < len + 2) {
++            return false;
++        }
++    }
++    if ((bytes[len] & 0xf0) == 0x40) {
          rex = bytes[len++];
 -        if ((rex & 8) || available < 3) {
-+        if (available < 3) {
++        if (available < len + 2 || (width == 2 && (rex & 8))) {
              return false;
          }
 +        if (rex & 8) {
 +            width = 8;
 +        }
      }
- 
+
      uint8_t opcode = bytes[len++];
 -    if (opcode != 0x89 && opcode != 0xc7) {
 +    if (opcode != 0x89 && opcode != 0xc7 && opcode != 0x8b) {
@@ -829,10 +2186,25 @@ index 826f36eb5a..ae025b1e05 100644
      bool immediate = opcode == 0xc7;
      bool has_sib = base == 4;
      unsigned int index = 4;
-@@ -100,8 +150,10 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+     unsigned int scale = 1;
+
++    if (width == 2 && (is_load || (immediate && (rex & 4)))) {
++        return false;
++    }
+     if (mod == 3 || (immediate && reg != 0)) {
          return false;
      }
- 
+@@ -94,14 +212,16 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+
+     len += disp_size;
+     if (immediate) {
+-        len += 4;
++        len += width == 2 ? 2 : 4;
+     }
+     if (len > available || (exit_len && len != exit_len)) {
+         return false;
+     }
+
 -    *store = (WhpxMovStore32) {
 +    *op = (WhpxMovAccess) {
          .len = len,
@@ -841,7 +2213,7 @@ index 826f36eb5a..ae025b1e05 100644
          .reg = reg + ((rex & 4) ? 8 : 0),
          .immediate = immediate,
          .has_base = has_base,
-@@ -112,14 +164,43 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+@@ -112,13 +232,44 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
          .rip_relative = !has_sib && !has_base,
      };
      if (disp_size == 4) {
@@ -851,15 +2223,18 @@ index 826f36eb5a..ae025b1e05 100644
 -        store->disp = (int8_t)*disp;
 +        op->disp = (int8_t)*disp;
      }
-     if (immediate) {
+-    if (immediate) {
 -        store->value = whpx_mov_read_le32(bytes + len - 4);
++    if (immediate && width == 2) {
++        op->value = bytes[len - 2] | ((uint32_t)bytes[len - 1] << 8);
++    } else if (immediate) {
 +        uint32_t imm32 = whpx_mov_read_le32(bytes + len - 4);
 +        op->value = (width == 8) ? (uint64_t)(int64_t)(int32_t)imm32
 +                                 : (uint64_t)imm32;
-     }
-     return true;
- }
- 
++    }
++    return true;
++}
++
 +static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
 +                                           unsigned int available,
 +                                           unsigned int exit_len,
@@ -870,7 +2245,7 @@ index 826f36eb5a..ae025b1e05 100644
 +    if (!whpx_decode_mov_access(bytes, available, exit_len, &op) ||
 +        op.is_load || op.width != 4) {
 +        return false;
-+    }
+     }
 +    *store = (WhpxMovStore32) {
 +        .len = op.len,
 +        .reg = op.reg,
@@ -884,18 +2259,800 @@ index 826f36eb5a..ae025b1e05 100644
 +        .rip_relative = op.rip_relative,
 +        .disp = op.disp,
 +    };
+     return true;
+ }
+
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+index 2b00b436e1b33d1f352363182d0cfa4ef23ed8f4..e501ea196defb70245015af75ee7d936fd87a206 100644
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -51,6 +51,9 @@ tests = {
+   # all code tested by test-reims-ram-prefault is inside
+   # hw/display/reims-ram-prefault.h
+   'test-reims-ram-prefault': [],
++  'test-nvme-msix-mask': [],
++  'test-nvme-cq-ack': [],
++  'test-nvme-sq-rung': [],
+   # all code tested by test-reims-pool-asks is inside
+   # hw/display/reims-pool-asks.h
+   'test-reims-pool-asks': [],
+diff --git a/tests/unit/test-nvme-cq-ack.c b/tests/unit/test-nvme-cq-ack.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..52011e0d349c49bae7ba395057a92efa6d6f5aed
+--- /dev/null
++++ b/tests/unit/test-nvme-cq-ack.c
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "hw/nvme/cq-ack.h"
++
++static void test_access(void)
++{
++    for (unsigned off = 0; off < 4; off++) {
++        for (unsigned size = 1; size <= 8; size++) {
++            bool ok = nvme_cq_can_ack(off, size, true, false, true);
++
++            g_assert_cmpint(ok, ==, off == 0 && size == 4);
++        }
++    }
++    g_assert_false(nvme_cq_can_ack(0, 4, false, false, true));
++    g_assert_false(nvme_cq_can_ack(0, 4, true, true, true));
++    g_assert_false(nvme_cq_can_ack(0, 4, true, false, false));
++}
++
++static void test_eligibility(void)
++{
++    uint64_t word = 0;
++
++    g_assert_false(nvme_cq_offer(&word, 0, 1, 32, false));
++    g_assert_false(nvme_cq_offer(&word, 0, 1, 65537, true));
++    g_assert_false(nvme_cq_offer(&word, 0, 2, 2, true));
++    g_assert_false(nvme_cq_offer(&word, 2, 0, 2, true));
++    for (unsigned size = 1; size <= 32; size++) {
++        for (unsigned head = 0; head < size; head++) {
++            for (unsigned tail = 0; tail < size; tail++) {
++                unsigned used = (tail + size - head) % size;
++                bool ok = nvme_cq_offer(&word, head, tail, size, true);
++
++                g_assert_cmpint(ok, ==, used > 0 && used + 1 < size);
++                g_assert_cmpint(nvme_cq_ack(&word, word, tail), ==, ok);
++                g_assert_cmpint(nvme_cq_retire(&word), ==, ok);
++                g_assert_false(nvme_cq_retire(&word));
++            }
++        }
++    }
++}
++
++static void test_heads(void)
++{
++    uint64_t word = 0, old;
++
++    g_assert_false(nvme_cq_ack(&word, word, 0));
++    g_assert_true(nvme_cq_offer(&word, 2, 0, 32, true));
++    old = word;
++    g_assert_false(nvme_cq_ack(&word, old, 31));
++    g_assert_false(nvme_cq_ack(&word, old, 32));
++    g_assert_true(nvme_cq_ack(&word, old, 0));
++    g_assert_false(nvme_cq_ack(&word, old, 0));
++    g_assert_false(nvme_cq_ack(&word, word, 0));
++    g_assert_false(nvme_cq_offer(&word, 2, 1, 32, true));
++    g_assert_true(nvme_cq_retire(&word));
++    g_assert_true(nvme_cq_offer(&word, 2, 0, 32, true));
++    g_assert_false(nvme_cq_ack(&word, old, 0));
++    g_assert_false(nvme_cq_retire(&word));
++    g_assert_true(nvme_cq_offer(&word, 1, 65535, 65536, true));
++    g_assert_true(nvme_cq_ack(&word, word, 65535));
++    g_assert_true(nvme_cq_retire(&word));
++}
++
++typedef struct CQRace {
++    uint64_t *word;
++    uint64_t seen;
++    bool won;
++} CQRace;
++
++static void *writer(void *opaque)
++{
++    CQRace *race = opaque;
++
++    race->won = nvme_cq_ack(race->word, race->seen, 7);
++    return NULL;
++}
++
++static void test_close_race(void)
++{
++    uint64_t word = 0;
++
++    for (unsigned i = 0; i < 64; i++) {
++        CQRace race = { .word = &word };
++        GThread *thread;
++        bool done;
++
++        g_assert_true(nvme_cq_offer(&word, 0, 7, 32, true));
++        race.seen = qatomic_load_acquire(&word);
++        thread = g_thread_new("cq-cas", writer, &race);
++        done = nvme_cq_retire(&word);
++        g_assert_true(nvme_cq_offer(&word, 0, 7, 32, true));
++        g_thread_join(thread);
++        g_assert_cmpint(done, ==, race.won);
++        g_assert_false(nvme_cq_retire(&word));
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/nvme-cq/access", test_access);
++    g_test_add_func("/nvme-cq/eligibility", test_eligibility);
++    g_test_add_func("/nvme-cq/heads", test_heads);
++    g_test_add_func("/nvme-cq/close-race", test_close_race);
++    return g_test_run();
++}
+diff --git a/tests/unit/test-nvme-msix-mask.c b/tests/unit/test-nvme-msix-mask.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e30ba44877fa62a2365bc28fba989a45f021eb12
+--- /dev/null
++++ b/tests/unit/test-nvme-msix-mask.c
+@@ -0,0 +1,197 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "hw/nvme/msix-mask.h"
++
++static void test_access(void)
++{
++    for (unsigned off = 8; off < 24; off++) {
++        for (unsigned size = 1; size <= 8; size++) {
++            NvmeMaskOp op = nvme_mask_op(off, size, true, false, true);
++            NvmeMaskOp expected = NVME_MASK_SLOW;
++
++            if (size == 4 && off == 0xc) {
++                expected = NVME_MASK_SET;
++            }
++            if (size == 4 && off == 0x10) {
++                expected = NVME_MASK_CLEAR;
++            }
++            g_assert_cmpint(op, ==, expected);
++            /* DMA, a nested access under the BQL, or explicit attrs. */
++            g_assert_cmpint(nvme_mask_op(off, size, false, false, true),
++                            ==, NVME_MASK_SLOW);
++            g_assert_cmpint(nvme_mask_op(off, size, true, true, true),
++                            ==, NVME_MASK_SLOW);
++            g_assert_cmpint(nvme_mask_op(off, size, true, false, false),
++                            ==, NVME_MASK_SLOW);
++        }
++    }
++}
++
++static void test_peek(void)
++{
++    uint64_t word = 0, data = UINT64_MAX;
++    uint32_t mask;
++
++    g_assert_false(nvme_mask_peek(&word, 12, 4, true, false, true, &data));
++    g_assert_cmphex(data, ==, UINT64_MAX);
++    g_assert_true(nvme_mask_publish(&word, 0x80000012, true, true));
++    for (unsigned off = 8; off < 24; off++) {
++        for (unsigned len = 1; len <= 8; len++) {
++            uint64_t old = word;
++            bool hit = nvme_mask_peek(&word, off, len, true, false, true,
++                                      &data);
++
++            g_assert_cmpint(hit, ==, (off == 12 || off == 16) && len == 4);
++            if (hit) {
++                g_assert_cmphex(data, ==, 0x80000012);
++            }
++            g_assert_cmphex(word, ==, old);
++        }
++    }
++    g_assert_false(nvme_mask_peek(&word, 12, 4, false, false, true, &data));
++    g_assert_false(nvme_mask_peek(&word, 12, 4, true, true, true, &data));
++    g_assert_false(nvme_mask_peek(&word, 16, 4, true, false, false, &data));
++    g_assert_true(nvme_mask_update(&word, word, NVME_MASK_CLEAR, 0x12, &mask));
++    g_assert_true(nvme_mask_peek(&word, 16, 4, true, false, true, &data));
++    g_assert_cmphex(data, ==, 0x80000000);
++    g_assert_true(nvme_mask_retire(&word, &mask));
++    g_assert_false(nvme_mask_peek(&word, 16, 4, true, false, true, &data));
++    g_assert_true(nvme_mask_publish(&word, 0, true, true));
++    g_assert_true(nvme_mask_peek(&word, 12, 4, true, false, true, &data));
++    g_assert_cmphex(data, ==, 0);
++}
++
++static void test_enable(void)
++{
++    uint64_t word = 0;
++    uint32_t out = 77;
++
++    g_assert_false(nvme_mask_publish(&word, 3, false, true));
++    g_assert_false(nvme_mask_publish(&word, 3, true, false));
++    g_assert_false(nvme_mask_update(&word, word, NVME_MASK_SET, 1, &out));
++    g_assert_false(nvme_mask_retire(&word, &out));
++    g_assert_cmphex(out, ==, 77);
++    g_assert_true(nvme_mask_publish(&word, 3, true, true));
++    g_assert_false(nvme_mask_publish(&word, 5, true, true));
++    g_assert_false(nvme_mask_update(&word, word, NVME_MASK_SLOW, 4, &out));
++    g_assert_true(nvme_mask_retire(&word, &out));
++    g_assert_cmphex(out, ==, 3);
++    g_assert_false(nvme_mask_retire(&word, &out));
++}
++
++static void test_values(void)
++{
++    uint64_t word = 0;
++    uint32_t out = 0;
++    uint32_t value = 0;
++    uint32_t bits = 0x80000001;
++    uint32_t seed = 1;
++
++    g_assert_true(nvme_mask_publish(&word, 0, true, true));
++    for (unsigned i = 0; i < 4096; i++) {
++        bool set = (i & 1) == 0;
++        NvmeMaskOp op = set ? NVME_MASK_SET : NVME_MASK_CLEAR;
++
++        value = set ? value | bits : value & ~bits;
++        g_assert_true(nvme_mask_update(&word, word, op, bits, &out));
++        g_assert_cmphex(out, ==, value);
++        seed = seed * 1664525U + 1013904223U;
++        bits = seed;
++    }
++    g_assert_true(nvme_mask_update(&word, word, NVME_MASK_SET, UINT32_MAX,
++                                   &out));
++    g_assert_cmphex(out, ==, UINT32_MAX);
++    g_assert_true(nvme_mask_update(&word, word, NVME_MASK_CLEAR, UINT32_MAX,
++                                   &out));
++    g_assert_cmphex(out, ==, 0);
++    g_assert_true(nvme_mask_retire(&word, &out));
++    g_assert_cmphex(out, ==, 0);
++}
++
++static void test_overlap(void)
++{
++    uint64_t word = 0, old;
++    uint32_t mask = 0;
++
++    g_assert_true(nvme_mask_publish(&word, 0x03, true, true));
++    old = qatomic_load_acquire(&word);
++    g_assert_true(nvme_mask_update(&word, old, NVME_MASK_SET, 0x0c, &mask));
++    g_assert_false(nvme_mask_update(&word, old, NVME_MASK_CLEAR, 0x06, &mask));
++    /* The loser uses the BQL and applies its write to the winner's value. */
++    g_assert_true(nvme_mask_retire(&word, &mask));
++    g_assert_cmphex(mask, ==, 0x0f);
++    mask &= ~0x06U;
++    g_assert_true(nvme_mask_publish(&word, mask, true, true));
++    g_assert_true(nvme_mask_retire(&word, &mask));
++    g_assert_cmphex(mask, ==, 0x09);
++}
++
++static void test_reset(void)
++{
++    uint64_t word = 0, old;
++    uint32_t saved = 0;
++
++    g_assert_true(nvme_mask_publish(&word, 0x55, true, true));
++    old = qatomic_load_acquire(&word);
++    g_assert_true(nvme_mask_retire(&word, &saved));
++    g_assert_cmphex(saved, ==, 0x55);
++    /* Re-enable with identical bits; an old CAS still must not match. */
++    g_assert_true(nvme_mask_publish(&word, saved, true, true));
++    g_assert_false(nvme_mask_update(&word, old, NVME_MASK_SET, 2, &saved));
++    g_assert_true(nvme_mask_retire(&word, &saved));
++    g_assert_cmphex(saved, ==, 0x55);
++    g_assert_false(nvme_mask_publish(&word, 0, false, true));
++    g_assert_true(nvme_mask_publish(&word, 0, true, true));
++    g_assert_true(nvme_mask_retire(&word, &saved));
++    g_assert_cmphex(saved, ==, 0);
++}
++
++typedef struct MaskRace {
++    uint64_t *word;
++    uint64_t seen;
++    bool won;
++} MaskRace;
++
++static void *writer(void *opaque)
++{
++    MaskRace *race = opaque;
++    uint32_t value;
++
++    race->won = nvme_mask_update(race->word, race->seen, NVME_MASK_SET,
++                                  0x80, &value);
++    return NULL;
++}
++
++static void test_close_race(void)
++{
++    uint64_t word = 0;
++
++    for (unsigned i = 0; i < 64; i++) {
++        MaskRace race = { .word = &word };
++        uint32_t saved = 0;
++        GThread *thread;
++
++        g_assert_true(nvme_mask_publish(&word, 1, true, true));
++        race.seen = qatomic_load_acquire(&word);
++        thread = g_thread_new("mask-cas", writer, &race);
++        g_assert_true(nvme_mask_retire(&word, &saved));
++        g_assert_true(nvme_mask_publish(&word, 1, true, true));
++        g_thread_join(thread);
++        g_assert_cmphex(saved, ==, race.won ? 0x81 : 1);
++        g_assert_true(nvme_mask_retire(&word, &saved));
++        g_assert_cmphex(saved, ==, 1);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/nvme-mask/access", test_access);
++    g_test_add_func("/nvme-mask/peek", test_peek);
++    g_test_add_func("/nvme-mask/enable", test_enable);
++    g_test_add_func("/nvme-mask/values", test_values);
++    g_test_add_func("/nvme-mask/overlap", test_overlap);
++    g_test_add_func("/nvme-mask/reset", test_reset);
++    g_test_add_func("/nvme-mask/close-race", test_close_race);
++    return g_test_run();
++}
+diff --git a/tests/unit/test-nvme-sq-rung.c b/tests/unit/test-nvme-sq-rung.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a867ff1d253d7011949cfc1c0cb1241850d3c6b4
+--- /dev/null
++++ b/tests/unit/test-nvme-sq-rung.c
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "hw/nvme/sq-rung.h"
++
++static void test_tails(void)
++{
++    uint32_t rung = 0;
++
++    g_assert_true(nvme_sq_ring(&rung, 17, false));
++    g_assert_true(nvme_sq_ring(&rung, 18, false));
++    g_assert_cmphex(qatomic_xchg(&rung, 0), ==, NVME_SQ_RUNG | 18);
++    g_assert_true(nvme_sq_ring(&rung, 65535, true));
++    g_assert_false(nvme_sq_ring(&rung, 65535, true));
++    g_assert_false(nvme_sq_ring(&rung, 0, true));
++    g_assert_cmphex(qatomic_xchg(&rung, 0), ==, NVME_SQ_RUNG);
++    g_assert_true(nvme_sq_ring(&rung, 1, true));
++    g_assert_cmphex(qatomic_xchg(&rung, 0), ==, NVME_SQ_RUNG | 1);
++    g_assert_cmphex(qatomic_xchg(&rung, 0), ==, 0);
++}
++
++typedef struct RingRace {
++    uint32_t rung;
++    bool schedule;
++} RingRace;
++
++static void *writer(void *opaque)
++{
++    RingRace *race = opaque;
++
++    race->schedule = nvme_sq_ring(&race->rung, 2, true);
++    return NULL;
++}
++
++static void test_clear_race(void)
++{
++    for (unsigned i = 0; i < 64; i++) {
++        RingRace race = { 0 };
++        GThread *thread;
++        uint32_t first;
++
++        g_assert_true(nvme_sq_ring(&race.rung, 1, true));
++        thread = g_thread_new("sq-ring", writer, &race);
++        first = qatomic_xchg(&race.rung, 0);
++        g_thread_join(thread);
++        if (race.schedule) {
++            g_assert_cmphex(first, ==, NVME_SQ_RUNG | 1);
++            g_assert_cmphex(race.rung, ==, NVME_SQ_RUNG | 2);
++        } else {
++            g_assert_cmphex(first, ==, NVME_SQ_RUNG | 2);
++            g_assert_cmphex(race.rung, ==, 0);
++        }
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/nvme-sq/tails", test_tails);
++    g_test_add_func("/nvme-sq/clear-race", test_clear_race);
++    return g_test_run();
++}
+diff --git a/tests/unit/test-reims-ram-prefault.c b/tests/unit/test-reims-ram-prefault.c
+index 9f07af581e5f7953b151486bf76243744a21660f..3dd95529849b0e2ee21016d483302df9ee7ca7f3 100644
+--- a/tests/unit/test-reims-ram-prefault.c
++++ b/tests/unit/test-reims-ram-prefault.c
+@@ -193,9 +193,104 @@ static void test_a_host_short_of_memory_is_left_alone(void)
+     g_assert_false(reims_ram_prefault_spares(0, 0));
+ }
+
++static void test_front_workers(void)
++{
++    ReimsRamPrefault ram = { .budgeted = true, .budget = 20 * GiB };
++
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 32), ==, 1);
++    reims_ram_prefault_map(&ram, 4 * GiB, 20 * GiB);
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 7), ==, 1);
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 8), ==, 2);
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 16), ==, 2);
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 24), ==, 3);
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 32), ==, 4);
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 256), ==, 4);
++    ram.budgeted = false;
++    g_assert_cmpuint(reims_ram_front_workers(&ram, 32), ==, 1);
++}
++
++static void test_front_cap(void)
++{
++    ReimsRamPrefault ram = { .budgeted = true, .budget = 20 * GiB };
++    ReimsRamFront front = { 0 };
++    ReimsRamPrefaultSlice slice;
++
++    reims_ram_prefault_map(&ram, MiB, GiB - MiB);
++    reims_ram_prefault_map(&ram, 4 * GiB, 20 * GiB);
++    while (reims_ram_front_claim(&ram, &front, &slice)) {
++        g_assert_cmpuint(slice.size, >, 0);
++        g_assert_cmpuint(slice.size, <=, REIMS_RAM_PREFAULT_SLICE);
++        reims_ram_front_complete(&front, &slice);
++    }
++    g_assert_cmpuint(front.pending, ==, 0);
++    g_assert_cmpuint(front.issued, ==, 12 * GiB);
++    g_assert_cmpuint(reims_ram_prefault_done(&ram), ==, 12 * GiB);
++    /* Next byte belongs to the original paced, serial tail. */
++    assert_next(&ram, 15 * GiB + MiB, MiB);
++}
++
++static void test_front_reserve(void)
++{
++    ReimsRamPrefault ram = { .budgeted = true, .budget = 6 * MiB };
++    ReimsRamFront front = { 0 };
++    ReimsRamPrefaultSlice a, b, c, d, extra;
++
++    reims_ram_prefault_map(&ram, 0, GiB);
++    g_assert_true(reims_ram_front_claim(&ram, &front, &a));
++    g_assert_true(reims_ram_front_claim(&ram, &front, &b));
++    g_assert_true(reims_ram_front_claim(&ram, &front, &c));
++    g_assert_true(reims_ram_front_claim(&ram, &front, &d));
++    g_assert_false(reims_ram_front_claim(&ram, &front, &extra));
++    g_assert_cmpuint(a.gpa, ==, MiB);
++    g_assert_cmpuint(a.gpa + a.size, ==, b.gpa);
++    g_assert_cmpuint(b.gpa + b.size, ==, c.gpa);
++    g_assert_cmpuint(c.gpa + c.size, ==, d.gpa);
++    g_assert_cmpuint(d.gpa + d.size, ==, 7 * MiB);
++    g_assert_cmpuint(front.pending, ==, 6 * MiB);
++    g_assert_false(reims_ram_front_spares(&front, 16 * GiB, 4 * GiB + 7 * MiB));
++    g_assert_true(reims_ram_front_spares(&front, 16 * GiB, 4 * GiB + 8 * MiB));
++    g_assert_false(reims_ram_front_spares(&front, 16 * GiB, 17 * GiB));
++    g_assert_false(reims_ram_front_spares(&front, 0, 0));
++    reims_ram_front_complete(&front, &c);
++    reims_ram_front_complete(&front, &a);
++    reims_ram_front_complete(&front, &d);
++    reims_ram_front_complete(&front, &b);
++    g_assert_cmpuint(front.pending, ==, 0);
++    assert_none(&ram);
++}
++
++static void test_front_remap(void)
++{
++    ReimsRamPrefault ram = { .budgeted = true, .budget = GiB };
++    ReimsRamFront front = { 0 };
++    ReimsRamPrefaultSlice a, b, c;
++
++    reims_ram_prefault_map(&ram, 4 * GiB, GiB);
++    g_assert_true(reims_ram_front_claim(&ram, &front, &a));
++    g_assert_true(reims_ram_front_claim(&ram, &front, &b));
++    reims_ram_front_complete(&front, &b);
++    g_assert_true(reims_ram_prefault_refused(&ram, &b));
++    reims_ram_front_complete(&front, &a);
++    g_assert_cmpuint(front.pending, ==, 0);
++    assert_none(&ram);
++    reims_ram_prefault_unmap(&ram, 4 * GiB, GiB);
++    reims_ram_prefault_map(&ram, 4 * GiB, GiB);
++    g_assert_true(reims_ram_front_claim(&ram, &front, &c));
++    g_assert_cmpuint(c.gpa, ==, a.gpa);
++    g_assert_cmpuint(c.map, !=, a.map);
++    g_assert_cmpuint(front.issued, ==, 6 * MiB);
++    reims_ram_front_complete(&front, &c);
++    reims_ram_prefault_end(&ram);
++    g_assert_false(reims_ram_front_claim(&ram, &front, &a));
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/reims-ram-prefault/front-workers", test_front_workers);
++    g_test_add_func("/reims-ram-prefault/front-cap", test_front_cap);
++    g_test_add_func("/reims-ram-prefault/front-reserve", test_front_reserve);
++    g_test_add_func("/reims-ram-prefault/front-remap", test_front_remap);
+     g_test_add_func("/reims-ram-prefault/pc",
+                     test_a_pcs_ram_is_taken_once_from_1_mib);
+     g_test_add_func("/reims-ram-prefault/floor",
+diff --git a/tests/unit/test-whpx-mmio.c b/tests/unit/test-whpx-mmio.c
+index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770119c55d9 100644
+--- a/tests/unit/test-whpx-mmio.c
++++ b/tests/unit/test-whpx-mmio.c
+@@ -321,9 +321,173 @@ static void test_doorbell_store(void)
+     g_assert_false(whpx_mmio_write32_address_valid(0xfebf0ffe, ea, ea));
+ }
+
++static void test_mmio_word_store(void)
++{
++    const uint8_t reg[] = { 0x66, 0x89, 0x07 };
++    const uint8_t sib[] = { 0x66, 0x47, 0x89, 0x4c, 0xac, 0xf8 };
++    const uint8_t imm[] = {
++        0x66, 0xc7, 0x05, 0x08, 0, 0, 0, 0xcd, 0xab
++    };
++    const uint8_t reject[][6] = {
++        { 0x66, 0x8b, 0x07 },             /* partial register load */
++        { 0x66, 0x48, 0x89, 0x07 },       /* REX.W overrides 0x66 */
++        { 0x66, 0x66, 0x89, 0x07 },
++        { 0x41, 0x66, 0x89, 0x07 },
++        { 0x66, 0x67, 0x89, 0x07 },
++        { 0xf0, 0x66, 0x89, 0x07 },
++        { 0x66, 0x89, 0xc7 },
++        { 0x66, 0xc7, 0x0f, 0x01, 0x00 },
++    };
++    WhpxMovAccess op;
++    WhpxMovStore32 old;
++
++    g_assert_true(whpx_decode_mov_access(reg, sizeof(reg), 3, &op));
++    g_assert_cmpuint(op.width, ==, 2);
++    g_assert_false(op.immediate || op.is_load);
++    g_assert_cmpuint(op.reg, ==, RAX);
++    g_assert_cmpuint(op.base_reg, ==, RDI);
++    g_assert_false(whpx_decode_mov_store32(reg, sizeof(reg), 3, &old));
++    g_assert_true(whpx_decode_mov_access(sib, sizeof(sib), 6, &op));
++    g_assert_cmpuint(op.reg, ==, R9);
++    g_assert_cmpuint(op.base_reg, ==, R12);
++    g_assert_cmpuint(op.index_reg, ==, R13);
++    g_assert_cmpuint(op.scale, ==, 4);
++    g_assert_cmpint(op.disp, ==, -8);
++    g_assert_true(whpx_decode_mov_access(imm, sizeof(imm), 9, &op));
++    g_assert_true(op.rip_relative && op.immediate && !op.is_load);
++    g_assert_cmphex(op.value, ==, 0xabcd);
++    g_assert_cmphex(whpx_mov_access_ea(&op, 0x1000, 0, 0), ==, 0x1011);
++    for (unsigned n = 0; n < sizeof(imm); n++) {
++        g_assert_false(whpx_decode_mov_access(imm, n, 0, &op));
++    }
++    for (unsigned n = 0; n < sizeof(sib); n++) {
++        g_assert_false(whpx_decode_mov_access(sib, n, 0, &op));
++    }
++    for (unsigned i = 0; i < ARRAY_SIZE(reject); i++) {
++        g_assert_false(whpx_decode_mov_access(reject[i], 6, 0, &op));
++    }
++    g_assert_false(whpx_decode_mov_access(imm, sizeof(imm), 8, &op));
++    g_assert_true(whpx_mmio_same_offset(0xffe, 0x1ffe, 2));
++    g_assert_false(whpx_mmio_same_offset(0xfff, 0x1fff, 2));
++    g_assert_false(whpx_mmio_same_offset(0xffe, 0x1ffc, 2));
++}
++
++static void test_mmio_long_mov(void)
++{
++    /* mov r9, [r12 + r13*4 - 8]; mov [r13], r9; mov qword [rdi], -2 */
++    const uint8_t load[] = { 0x4f, 0x8b, 0x4c, 0xac, 0xf8 };
++    const uint8_t store[] = { 0x4d, 0x89, 0x4d, 0x00 };
++    const uint8_t imm[] = { 0x48, 0xc7, 0x07, 0xfe, 0xff, 0xff, 0xff };
++    const uint8_t lod[] = { 0x44, 0x8b, 0x0f };
++    WhpxMovAccess op;
++
++    g_assert_true(whpx_decode_mov_access(load, sizeof(load), 0, &op));
++    g_assert_true(op.is_load);
++    g_assert_cmpuint(op.width, ==, 8);
++    g_assert_cmpuint(op.reg, ==, 9);
++    g_assert_true(op.has_base && op.has_index);
++    g_assert_cmpuint(op.base_reg, ==, 12);
++    g_assert_cmpuint(op.index_reg, ==, 13);
++    g_assert_cmpuint(op.scale, ==, 4);
++    g_assert_cmpint(op.disp, ==, -8);
++    g_assert_cmphex(whpx_mov_access_ea(&op, 0, 0x100, 4), ==, 0x108);
++    g_assert_false(whpx_decode_mov_access(load, sizeof(load), 4, &op));
++    g_assert_true(whpx_decode_mov_access(store, sizeof(store), 4, &op));
++    g_assert_false(op.is_load || op.immediate);
++    g_assert_cmpuint(op.width, ==, 8);
++    g_assert_cmpuint(op.base_reg, ==, 13);
++    g_assert_cmpuint(op.reg, ==, 9);
++    g_assert_true(whpx_decode_mov_access(imm, sizeof(imm), 7, &op));
++    g_assert_true(op.immediate && !op.is_load);
++    g_assert_cmpuint(op.width, ==, 8);
++    g_assert_cmphex(op.value, ==, UINT64_MAX - 1);
++    for (unsigned n = 0; n < sizeof(imm); n++) {
++        g_assert_false(whpx_decode_mov_access(imm, n, 0, &op));
++    }
++    g_assert_true(whpx_decode_mov_access(lod, sizeof(lod), 3, &op));
++    g_assert_true(op.is_load);
++    g_assert_cmpuint(op.reg, ==, 9);
++    g_assert_cmpuint(op.width, ==, 4);
++}
++
++/* One canonical 4 KiB translation. An unexpected read refuses the walk. */
++static bool fake_pte(void *opaque, uint64_t addr, uint64_t *entry)
++{
++    uint64_t *pt = opaque;
++    switch (addr) {
++    case 0x1000 + 0x100 * 8:
++        *entry = pt[0];
++        break;
++    case 0x2000 + 0x2 * 8:
++        *entry = pt[1];
++        break;
++    case 0x3000 + 0x3 * 8:
++        *entry = pt[2];
++        break;
++    case 0x4000 + 0x4 * 8:
++        *entry = pt[3];
++        break;
++    default:
++        return false;
++    }
 +    return true;
 +}
 +
- #endif
++static void test_mmio_walk(void)
++{
++    const uint64_t gpa = 0xabcde018;
++    const uint64_t ea = UINT64_C(0xffff800080604018);
++    uint64_t pt[] = { 0x2023, 0x3027, 0x4027, 0xabcde067 };
++
++#define WALK(g, a, w, u, wr) \
++    whpx_mmio_walk_matches(g, a, w, 0x1000, 40, true, u, wr, fake_pte, pt)
++    g_assert_true(WALK(gpa, ea, 4, false, true));
++    g_assert_true(WALK(gpa + 2, ea + 2, 2, false, true));
++    g_assert_false(WALK(gpa + 1, ea + 1, 2, false, true));
++    g_assert_true(WALK(gpa, ea, 8, false, false));
++    g_assert_false(WALK(gpa, ea, 8, true, false));
++    g_assert_false(WALK(gpa + 4096, ea, 4, false, true));
++    g_assert_false(WALK(gpa + 4, ea, 4, false, true));
++    g_assert_false(WALK(gpa, ea ^ (UINT64_C(1) << 48), 4, false, true));
++    g_assert_false(WALK(gpa + 0xfe4, ea + 0xfe4, 8, false, true));
++    for (unsigned int i = 0; i < 4; i++) {
++        uint64_t saved = pt[i];
++        pt[i] = saved & ~UINT64_C(1);
++        g_assert_false(WALK(gpa, ea, 4, false, true));
++        pt[i] = saved & ~UINT64_C(2);
++        g_assert_false(WALK(gpa, ea, 4, false, true));
++        g_assert_true(WALK(gpa, ea, 4, false, false));
++        pt[i] = saved & ~UINT64_C(32);
++        g_assert_false(WALK(gpa, ea, 4, false, false));
++        pt[i] = saved | (UINT64_C(1) << 40);
++        g_assert_false(WALK(gpa, ea, 4, false, true));
++        pt[i] = saved | (UINT64_C(1) << 63);
++        g_assert_false(whpx_mmio_walk_matches(gpa, ea, 4, 0x1000, 40,
++                                             false, false, true, fake_pte, pt));
++        if (i != 3) {
++            pt[i] = saved | 0x80;
++            g_assert_false(WALK(gpa, ea, 4, false, true));
++        }
++        pt[i] = saved;
++    }
++    pt[0] |= 4;
++    g_assert_true(WALK(gpa, ea, 4, true, true));
++    g_assert_false(WALK(gpa, ea, 4, false, true));
++    pt[3] &= ~UINT64_C(64);
++    g_assert_false(WALK(gpa, ea, 2, true, true));
++    g_assert_false(WALK(gpa, ea, 4, true, true));
++    g_assert_true(WALK(gpa, ea, 4, true, false));
++    pt[1] += 0x1000;
++    g_assert_false(WALK(gpa, ea, 4, true, false));
++#undef WALK
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/whpx-mmio/long-mov", test_mmio_long_mov);
++    g_test_add_func("/whpx-mmio/word-store", test_mmio_word_store);
++    g_test_add_func("/whpx-mmio/walk", test_mmio_walk);
+     g_test_add_func("/whpx-mmio/decode/stores", test_decode_stores);
+     g_test_add_func("/whpx-mmio/decode/refused", test_decode_refused);
+     g_test_add_func("/whpx-mmio/effective-address", test_effective_address);
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index 4f19e906d65cae05bd4d127ab1721cb8a986bdb3..34f7aefb468a5c4fa79e84f817117305083430d0 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -862,7 +862,61 @@ int qemu_msync(void *addr, size_t length, int fd)
+     return qemu_fdatasync(fd);
+ }
+
+-void *qemu_win32_map_alloc(size_t size, HANDLE *h, Error **errp)
++/*
++ * Leave the section pageable and preserve the normal RAMBlock page size.
++ * A 2 MiB aligned view lets WHPX coalesce eligible ranges as they are
++ * populated. Ask for the alignment only on large shared RAM sections, not
++ * for display buffers. Fall back to the original mapping on older Windows.
++ */
++static void *win32_aligned_ram_view(HANDLE section, size_t size)
++{
++#if defined(_WIN64) && defined(MEM_REPLACE_PLACEHOLDER)
++    static const size_t alignment = 2u << 20;
++    typedef PVOID (WINAPI *Alloc2)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
++                                   MEM_EXTENDED_PARAMETER *, ULONG);
++    typedef PVOID (WINAPI *Map3)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T,
++                                 ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
++    HMODULE kernel;
++    Alloc2 alloc2;
++    Map3 map3;
++    HANDLE process;
++    void *addr, *view;
++    MEM_ADDRESS_REQUIREMENTS range = { .Alignment = alignment };
++    MEM_EXTENDED_PARAMETER param = {
++        .Type = MemExtendedParameterAddressRequirements,
++        .Pointer = &range,
++    };
++
++    if (size < (1ULL << 30) || size % alignment) {
++        return NULL;
++    }
++    kernel = GetModuleHandleW(L"kernelbase.dll");
++    if (!kernel) {
++        return NULL;
++    }
++    alloc2 = (Alloc2)(void *)GetProcAddress(kernel, "VirtualAlloc2");
++    map3 = (Map3)(void *)GetProcAddress(kernel, "MapViewOfFile3");
++    if (!alloc2 || !map3) {
++        return NULL;
++    }
++    process = GetCurrentProcess();
++    addr = alloc2(process, NULL, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
++                  PAGE_NOACCESS, &param, 1);
++    if (!addr) {
++        return NULL;
++    }
++    view = map3(section, process, addr, 0, size, MEM_REPLACE_PLACEHOLDER,
++                PAGE_READWRITE, NULL, 0);
++    if (!view) {
++        VirtualFree(addr, 0, MEM_RELEASE);
++    }
++    return view;
++#else
++    return NULL;
++#endif
++}
++
++static void *win32_map_alloc(size_t size, HANDLE *h, bool ram, Error **errp)
+ {
+     void *bits;
+
+@@ -875,7 +929,10 @@ void *qemu_win32_map_alloc(size_t size, HANDLE *h, Error **errp)
+         return NULL;
+     }
+
+-    bits = MapViewOfFile(*h, FILE_MAP_ALL_ACCESS, 0, 0, size);
++    bits = ram ? win32_aligned_ram_view(*h, size) : NULL;
++    if (!bits) {
++        bits = MapViewOfFile(*h, FILE_MAP_ALL_ACCESS, 0, 0, size);
++    }
+     if (bits == NULL) {
+         error_setg_win32(errp, GetLastError(), "Failed to MapViewOfFile");
+         CloseHandle(*h);
+@@ -885,6 +942,11 @@ void *qemu_win32_map_alloc(size_t size, HANDLE *h, Error **errp)
+     return bits;
+ }
+
++void *qemu_win32_map_alloc(size_t size, HANDLE *h, Error **errp)
++{
++    return win32_map_alloc(size, h, false, errp);
++}
++
+ /*
+  * RAM another mapping can share: a view of a section the paging file backs,
+  * committed whole (SEC_COMMIT, CreateFileMapping's default) as
+@@ -895,7 +957,7 @@ void *qemu_win32_map_alloc(size_t size, HANDLE *h, Error **errp)
+ void *qemu_win32_ram_alloc(size_t size, uint64_t *align, HANDLE *h,
+                            Error **errp)
+ {
+-    void *ptr = qemu_win32_map_alloc(size, h, errp);
++    void *ptr = win32_map_alloc(size, h, true, errp);
+
+     if (ptr && align) {
+         *align = MAX(get_allocation_granularity(), getpagesize());
 diff --git a/util/qemu-timer.c b/util/qemu-timer.c
-index b2e89bf77b..31b7ffc0a0 100644
+index b2e89bf77b6c8093b9f060af41ebd8da0e45b5da..31b7ffc0a082d97bfd1c4559abfa0d5852125ae0 100644
 --- a/util/qemu-timer.c
 +++ b/util/qemu-timer.c
 @@ -44,6 +44,51 @@
  #include <sys/prctl.h>
  #endif
- 
+
 +#ifdef _WIN32
 +#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 +#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -943,7 +3100,7 @@ index b2e89bf77b..31b7ffc0a0 100644
 +
  /***********************************************************/
  /* timers */
- 
+
 @@ -360,6 +405,52 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
          }
      }
