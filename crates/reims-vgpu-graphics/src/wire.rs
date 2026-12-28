@@ -690,8 +690,8 @@ pub const RGFX_REG_GUEST_BUNDLE: u32 = 0x054;
 /// [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
 /// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
 /// [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`],
-/// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`], [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`] and
-/// [`RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES`] where the host offers them; 0 from a host older than
+/// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`], [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`],
+/// [`RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES`] and [`RGFX_FEATURE_EXT_PAGES_NO_MEMORY`] where the host offers them; 0 from a host older than
 /// it, as at any offset a host does not know. A write is ignored. Bit 1 is offered by no host:
 /// hosts built before the hold word left the block's header offered `SURFACE_HOLD` there, with the
 /// word in the header, and kexts built before it take it; a write of it takes nothing, so such a
@@ -892,6 +892,28 @@ pub const RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES: u32 = 1 << 13;
 /// one over other textures. A guest without it sends a barrier of the resources' kinds as scopes,
 /// render targets among them for any texture. Used with no take. Every host offers it.
 pub const RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES: u32 = 1 << 14;
+/// `FEATURES_EXT` bit 15, feature bit 79, `PAGES_NO_MEMORY`: a read-only pages block's
+/// `SURFACE_PAGES` may carry [`RGFX_SURFACE_PAGES_REFUSABLE`], and is then answered
+/// [`RGFX_STATUS_NO_MEMORY`] where the host has too little memory left for its copy of the pages.
+/// Used with no take. Every host offers it.
+pub const RGFX_FEATURE_EXT_PAGES_NO_MEMORY: u32 = 1 << 15;
+/// `GUEST_CLOCK`, WO: what the guest's kext does at a [`RGFX_EVT_RESUMED`]. An arm64 guest's kext
+/// writes [`RGFX_GUEST_CLOCK_SETS`] once a start, so the host knows that the guest makes up for time
+/// its counter does not count; and each kext writes [`RGFX_GUEST_CLOCK_SET`] or
+/// [`RGFX_GUEST_CLOCK_NOT_SET`] after each such event, so the host can tell its user where macOS's
+/// clock may be behind. It reads 0. As [`RGFX_REG_GUEST_BUNDLE`], it needs no feature: a host that
+/// does not know the register or a value ignores the write.
+pub const RGFX_REG_GUEST_CLOCK: u32 = 0x060;
+/// A [`RGFX_REG_GUEST_CLOCK`] value: the kernel's step at a wake ran, so the wall clock is right.
+pub const RGFX_GUEST_CLOCK_SET: u32 = 1;
+/// A [`RGFX_REG_GUEST_CLOCK`] value: the kext found no such step, so the wall clock is behind by the
+/// time the guest's counter did not count. It takes [`RGFX_GUEST_CLOCK_SETS`] back.
+pub const RGFX_GUEST_CLOCK_NOT_SET: u32 = 2;
+/// A [`RGFX_REG_GUEST_CLOCK`] value: the kext found the kernel's step at a wake and takes it at each
+/// [`RGFX_EVT_RESUMED`] from now on, until the device's next reset. The host then need not have the
+/// guest's counter count the time the VM was stopped, or the host slept, and must not where it tells
+/// the guest of it: the guest would count that time twice.
+pub const RGFX_GUEST_CLOCK_SETS: u32 = 3;
 /// A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 /// and the accelerator registered for it.
 pub const RGFX_GUEST_BUNDLE_OURS: u32 = 1;
@@ -1200,6 +1222,10 @@ pub const RGFX_EVT_RESUMED: u32 = 0x109;
 /// host's wheel or trackpad scrolled, with where it is in its gesture and whether a wheel's
 /// notches glide.
 pub const RGFX_EVT_SCROLL_STEP: u32 = 0x10a;
+/// Event `TOUCHES` ([`RgfxTouches`]), sent only to a guest whose devices since its last start
+/// ([`RGFX_CMD_SCROLL_DEVICES`]) take it ([`RGFX_SCROLL_DEVICE_TOUCHES`]): where the fingers of a
+/// gesture on the host's touchpad are now, for the guest's own trackpad.
+pub const RGFX_EVT_TOUCHES: u32 = 0x10b;
 
 /// `COMPLETE`'s status: the command was done.
 pub const RGFX_STATUS_OK: u32 = 0;
@@ -1225,6 +1251,10 @@ pub const RGFX_STATUS_TOO_SMALL: u32 = 6;
 /// work begun before the loss may still write what the guest lets go of. Nothing tells when it no
 /// longer does, so the guest keeps it all from use, its pages wired, until the VM restarts.
 pub const RGFX_STATUS_LOST: u32 = 7;
+/// `COMPLETE`'s status, of a `SURFACE_PAGES` with [`RGFX_SURFACE_PAGES_REFUSABLE`]: the host has too
+/// little memory left for its copy of the pages; nothing was done. It may have some later, as
+/// blocks are released.
+pub const RGFX_STATUS_NO_MEMORY: u32 = 8;
 
 /// Scanout pixels: 32-bit BGRA8, `kIO32BGRAPixelFormat`, the one format there is.
 pub const RGFX_SCANOUT_BYTES_PER_PIXEL: u32 = 4;
@@ -2574,8 +2604,8 @@ pub struct RgfxPointerMotion {
 /// [`RGFX_EVT_SCROLL`] and no longer to the host's own pointing device (QEMU's USB tablet, which
 /// has no sideways wheel), until the next reset or a `SCROLL_DEVICES` of none
 /// (docs/graphics-kext/design.md, "Scrolling"). The x86-64 kext sends it once its mouse
-/// ([`RGFX_FEATURE_POINTER_MOTION`]) is up; the arm64e kext, whose tablet scrolls smoothly and
-/// sideways, sends none.
+/// ([`RGFX_FEATURE_POINTER_MOTION`]) is up; so does the arm64e kext, whose tablet scrolls smoothly
+/// and sideways, with its trackpad alone ([`RGFX_SCROLL_DEVICE_TOUCHES`]).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -2644,6 +2674,10 @@ pub const RGFX_SCROLL_DEVICE_GLIDE: u32 = 1 << 2;
 /// ([`RgfxScrollStep`]'s `phase` and `momentum`, and [`RGFX_SCROLL_STEP_COAST`]), which reach no
 /// other guest.
 pub const RGFX_SCROLL_DEVICE_PHASES: u32 = 1 << 3;
+/// [`RgfxScrollDevices`]'s `devices`: the guest has a trackpad of its own to put fingers on
+/// ([`RGFX_EVT_TOUCHES`]), which macOS reads its gestures from. A host built before it reads the
+/// other bits alone.
+pub const RGFX_SCROLL_DEVICE_TOUCHES: u32 = 1 << 4;
 
 /// [`RgfxScrollStep`]'s `flags`: the notches glide, over a few of the guest's frames; without it
 /// they turn the guest's wheel whole, at once.
@@ -2727,6 +2761,52 @@ pub struct RgfxScrollStep {
     pub reserved_2c: u32,
 }
 
+/// The most fingers a [`RgfxTouches`] holds.
+pub const RGFX_TOUCHES_MAX: u32 = 5;
+/// Half the width of the trackpad [`RgfxTouch`]'s `x` lies on, in 1/100 mm.
+pub const RGFX_TOUCH_HALF_WIDTH: i32 = 8000;
+/// Half its height, in 1/100 mm.
+pub const RGFX_TOUCH_HALF_HEIGHT: i32 = 5700;
+
+/// One finger of a [`RgfxTouches`].
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxTouch {
+    /// Which finger it is: the same from its touch to its lift, and no other's of the event.
+    pub finger: u32,
+    /// Its place right of the trackpad's middle, in 1/100 mm, within
+    /// [`RGFX_TOUCH_HALF_WIDTH`] of it.
+    pub x: i32,
+    /// Its place above the middle (away from the person), within [`RGFX_TOUCH_HALF_HEIGHT`].
+    pub y: i32,
+}
+
+/// `TOUCHES`: every finger on the guest's trackpad at the host's time `time_us`, `count` of them in
+/// `fingers`. A finger of the last `TOUCHES` that this one leaves out has lifted, and
+/// one it did not have has touched. The host sends the fingers of gestures alone, two or more, so
+/// they never move the guest's pointer, and one with no finger at each gesture's end. One that
+/// finds the ring held or full waits for the next refresh, and a later one of the same fingers
+/// takes its place (docs/graphics-kext/design.md, "The guest's trackpad").
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxTouches {
+    /// [`RGFX_EVT_TOUCHES`], `seqno` 0.
+    pub header: RgfxMsgHeader,
+    /// The fingers in `fingers`, at most [`RGFX_TOUCHES_MAX`]; those past them are 0.
+    pub count: u32,
+    /// When they were there, on a clock of the host's in microseconds, wrapping, so that the guest's
+    /// trackpad tells of them as far apart in time; 0 where the host does not say.
+    pub time_us: u32,
+    /// The fingers.
+    pub fingers: [RgfxTouch; RGFX_TOUCHES_MAX as usize],
+    /// 0.
+    pub reserved_54: u32,
+}
+
 /// [`RgfxPointerOver`]'s `buttons`: the left button held.
 pub const RGFX_POINTER_BUTTON_LEFT: u32 = 1 << 0;
 /// [`RgfxPointerOver`]'s `buttons`: the right button held.
@@ -2771,6 +2851,7 @@ const _: () = {
     assert!(offset_of!(RgfxPointerLook, display) == 16);
     assert!(offset_of!(RgfxScroll, fine_up) == 24);
     assert!(offset_of!(RgfxScrollStep, flags) == 32);
+    assert!(offset_of!(RgfxTouches, fingers) == 24);
     assert!(RGFX_CONTROL_RING_DATA_SIZE.is_power_of_two());
     assert!(
         RGFX_RING_HEADER_SIZE as u64 + RGFX_CONTROL_RING_DATA_SIZE as u64 <= RGFX_CONTROL_RING_SPAN
@@ -3356,6 +3437,13 @@ pub const RGFX_PAGES_WHY_OTHER: u32 = 7;
 /// [`RGFX_SURFACE_PAGES_WHY_SHIFT`]: the pages were unchanging, and the kext refused the block so
 /// marked.
 pub const RGFX_PAGES_WHY_REFUSED: u32 = 8;
+/// [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_READ_ONLY`], where the host offers
+/// [`RGFX_FEATURE_EXT_PAGES_NO_MEMORY`]: the guest can do without the block, its process getting no
+/// buffer, so the host answers [`RGFX_STATUS_NO_MEMORY`] rather than run out of memory for its copy
+/// of the pages. The kext marks every process's blocks so but WindowServer's, which draws every
+/// program's windows. One without [`RGFX_SURFACE_PAGES_READ_ONLY`] is
+/// [`RGFX_STATUS_INVALID_ARGUMENT`].
+pub const RGFX_SURFACE_PAGES_REFUSABLE: u32 = 1 << 12;
 
 /// Where a `SURFACE_PAGES` message's [`RgfxSurfacePagesLayout`] starts: right after its
 /// [`RgfxSurfacePagesCache`].

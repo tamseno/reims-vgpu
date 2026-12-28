@@ -1915,6 +1915,7 @@ sit in BAR0 from 0x800.
 | 0x054 | `GUEST_BUNDLE` | WO | what the accelerator found of its Metal bundle as WindowServer opened the display, once a boot ("The guest's bundle, told to the host", below); reads 0, and a host that does not know it ignores the write |
 | 0x058 | `FEATURES_EXT` | RO | feature bits 64-95 the host offers ("Negotiated features", below); a write is ignored |
 | 0x05c | `DRIVER_FEATURES_EXT` | RW | the bits 64-95 the guest's driver took of those `FEATURES_EXT` offers that are taken ("Negotiated features", below); a write while `STATUS` is 1 is ignored, a reset clears it, and a read answers the bits taken |
+| 0x060 | `GUEST_CLOCK` | WO | whether the kext set the guest's clock at the last `RESUMED`: 1 where it did, 2 where it found no way to; and 3, once a start, from an arm64 kext that sets it at each one ("The resume", below); reads 0, and a host that does not know it ignores the write |
 
 **The wire's version.** `VERSION` reads `RGFX_VERSION`
 (`crates/reims-vgpu-graphics/src/wire.rs`), the version of the wire the host
@@ -2458,6 +2459,8 @@ only where no negotiation can carry it.
   a barrier over what its own pass renders where it reads that through an image
   the pass's end copies into the planes, so by kinds alone it would refuse one
   whose barrier is over another texture.
+- Bit 79, `PAGES_NO_MEMORY`: "The host's memory for its copies", below. The
+  kexts use it with no word to the bundle.
 
 **BAR2: the region.** A 64-bit prefetchable BAR over host memory (1 GiB),
 mapped write-back by the guest. The device places the control rings at fixed
@@ -3138,7 +3141,8 @@ guest ask `GET_DISPLAYS` again; `VBLANK` comes while the guest has it on; and
 each of the rest goes only to a guest that took its bit or named the device it
 is for: `POINTER_OVER` ("The pointer across displays"), `POINTER_MOTION` and
 `POINTER_LOOK` ("A pointer for games"), `SCROLL` and `SCROLL_STEP`
-("Scrolling"), `STOP_REQUEST` and `RESUMED`.
+("Scrolling"), `TOUCHES` ("The guest's trackpad"), `STOP_REQUEST` and
+`RESUMED`.
 
 **Display.** The first mode offered, which the guest prefers, is the host
 window's size, its width rounded down to a multiple of 16 pixels and its height
@@ -3385,9 +3389,12 @@ a tick, its next refresh comes at the grid's last tick before the thread woke,
 with no burst of the ticks it passed, and the count moves on by each of them
 (`Shared::refresh_ticks` in `reims-vgpu-graphics`). The count moves at
 every refresh, `VBLANK` on or off, and the next `VBLANK` carries the count of
-one dropped for want of room. It stands while an unplugged display's refreshes
-wait for its wake, after which the display's grid starts again, and while the
-device is quiesced for a save, which raises no `VBLANK`. Between those, two
+one dropped for want of room. A tick before the guest enabled `VBLANK` counts
+without sending an event, even if the refresh thread woke for it after the
+enable. Repeating the enable keeps the first request's time. The count stands
+while an unplugged display's refreshes wait for its wake, after which the
+display's grid starts again, and while the device is quiesced for a save,
+which raises no `VBLANK`. Between those, two
 `VBLANK`s at one rate lie as many periods apart as their counts, and the kext
 takes the display's period from the two (`RgfxVblankClock.hpp`). The host's
 monotonic clock runs at the counter's own rate, as the guest's does (an x86-64
@@ -3594,10 +3601,21 @@ reims-vgpu-window's `geometry::fit`), blanks the scanout, sends `SET_SCANOUT`,
 and copies the picture back. The display reads the picture, black, and the
 picture again. So does a mode WindowServer sets before it draws. Nothing else
 draws meanwhile, as IOFramebuffer has the kernel's console let go of the screen
-before the open, and gives it the new rows after. The first present of a surface
-ends this: the picture under it is blanked (`clearBootScreen`). The option ROM
-can't follow the window instead: macOS takes its one mode and framebuffer before
-the kernel starts. An arm64 guest's kext moves no picture yet.
+before the open, and gives it the new rows after. So a verbose boot's text is
+whole up to its last line, and the kernel writes none after the open (filmed on
+macOS 26.7.2); a panic's message in the few seconds from there to WindowServer's
+first frame was not seen. The first present of a surface ends this: the picture
+under it is blanked (`clearBootScreen`). The option ROM can't follow the window
+instead: macOS takes its one mode and framebuffer before the kernel starts.
+
+An arm64 guest's display starts, and sets its mode, long before WindowServer,
+and no one takes the screen from the kernel's console then, whose rows stay the
+boot arguments'. Its kext moves nothing: while the display shows the boot screen
+it keeps a mode with other rows to itself (`holdScanout`), so picture and
+console stay whole, and sends the `SET_SCANOUT` once the display shows a surface
+(`clearBootScreen`). Nothing but that console draws in an arm64 guest's scanout:
+WindowServer's frames are its swaps' surfaces, on the accelerator and in software
+alike, so a guest that shows none needs no other rows.
 
 **QEMU's console.** `reims-graphics-pci`'s QEMU console carries the window's
 input, and shows what the display shows: at each of its updates the device asks
@@ -3809,8 +3827,15 @@ fits its mode to display 0's share of the span, as the host splits it.
 **One cursor slot.** The region keeps one cursor slot (`RGFX_CURSOR_SPAN` at
 its end). The host copies a `SET_CURSOR`'s image out of the region before it
 answers (`control.rs`, `set_cursor`), so the kexts set every display's image
-through the one slot in turn: the framebuffer that owns the device holds a lock
-from its write into the slot to the command's answer.
+through the one slot in turn (`RgfxCursorSlot.hpp`): it is taken from the write
+into it to the command's answer, which the work loop takes. The display class
+sets an image in its gate, which every swap needs, so nothing waits there for the
+answer or for the ring's room. An image that finds the slot taken is kept in its
+framebuffer, the newest alone, and the work loop's next pass sends it, a display
+at a time in turn. A slot whose answer has not come after 5 s takes the next
+image all the same. A refusal comes too late for the caller: it is logged, once a
+status, and on arm64 the next swap sets the image again; IOFramebuffer draws no
+cursor in software in its place.
 
 **Interrupts.** Every display's events go on the control completion ring,
 MSI-X vector 0, as now: `RGFX_MSIX_VECTORS` stays 1. Four displays at 120 Hz
@@ -4302,7 +4327,8 @@ So the guest gets a mouse of its own, whose motion has no edge:
   WindowServer, NSEvent, CGEvent, event taps, GCMouse and IOHIDManager. Display
   0's driver starts it once its own start is done, only where the guest took
   the bit, so a guest without it sees no new device, and stops it at its stop.
-  It has a work loop of its own, and so has the scroller: IOHIDDevice handles a
+  It has a work loop of its own, and so have the scroller and the trackpad
+  ("The guest's trackpad"): IOHIDDevice handles a
   report in the gate of the device's work loop, IOService's answer to which is
   the provider's, so the display's, and the class holds that gate while a swap
   or a mode change waits for a command's answer. The thread that takes the
@@ -4336,6 +4362,22 @@ So the guest gets a mouse of its own, whose motion has no edge:
   times a second leaves the 32 KiB ring's room to the answers and `VBLANK`s of a
   guest that takes nothing for a while. A reset forgets the hidden cursor and
   the owed motion.
+- **A guest whose CPU is emulated** is sent motion alone at most every 4 ms
+  (`MOTION_HOLD_NS`): what moves meanwhile is owed and joins, and goes with the
+  first move after that, at a display's next refresh, or right before a press, a
+  release or scrolling, none of which waits. macOS works through each move in
+  several processes. Measured in two boots of macOS 26.6.2 under TCG on 6
+  vCPUs, with the same distance a second: at 1000 moves a second as they came,
+  WindowServer took 1.5 to 4.2 times the CPU time it took at 250, and the
+  process of the HID drivers 2.7 to 4.2 times. With the hold, 20 s of 1000 moves
+  a second went as 4,808 and 3,462 events, and both took about as much as at 250
+  without it. In a third boot, ten clicks among 20 s of such motion came to a
+  program up to 18 s late without the hold, and with it nine within 0.2 s and
+  one after 1.7 s. macOS scales motion by the size of each report, so the camera
+  may turn up to about twice as far for the same movement of a very fast mouse:
+  1.7 to 2.3 times at 1000 moves a second, measured at three speeds. QEMU says
+  so of its guest (`guest_cpu_emulated`); a guest on the host's own CPU is sent
+  every move as it comes.
 - **A guest that stands still.** The device counts how long the guest answers
   within a hide where a window asks (`PointerLink::settle`): it posts a
   `SUBMIT_ROOM` record, which the guest only has to take, looks at the ring's
@@ -4464,8 +4506,8 @@ instead:
   up, after each start, the kext sends `SCROLL_DEVICES` (11) naming it
   (`RGFX_SCROLL_DEVICE_WHEEL`), and hands each `SCROLL` (0x106, `RgfxScroll`) to
   it as reports of at most 127 notches each way, with the buttons its last
-  `POINTER_MOTION` left held. The arm64e kext sends none: vmapple's tablet
-  scrolls smoothly and sideways.
+  `POINTER_MOTION` left held. The arm64e kext names its trackpad alone ("The
+  guest's trackpad"): vmapple's tablet scrolls smoothly and sideways.
 - **The guest's precise scroller.** Beside the mouse the x86-64 kext starts
   "Reims vGPU Scroller" (product 0x5248): the mouse's descriptor and reports,
   with a physical range on the wheel and pan against their logical -127 to 127,
@@ -4615,7 +4657,8 @@ instead:
   | Linux, Wayland | that the fingers scroll and that they lift (`wl_pointer.axis_source`, `axis_stop`); no momentum, which is left to the client | the protocol's text (`wayland.xml`, version 5). SDL 3.4.22 drops both events (read, `SDL_waylandevents.c`), so the window listens beside it (`native/linux/fingers.rs`) | the gesture, then the guest's own coast |
   | Linux, an X server's touchpad on libinput | that a touchpad scrolls (the driver's `libinput Tapping Enabled` property, which it gives no other device) and that the fingers lift (a scroll event whose valuators have not changed); no momentum | read, not run with fingers on a touchpad: the X server's libinput driver posts libinput's last event of a scroll as it is (`xf86libinput_handle_axis`), and GTK 3 takes it for the end. SDL 3.4.22 sends on each change of the valuators and nothing else (`SDL_x11xinput2.c`), so the window reads the events in SDL's hook ahead of it (`native/linux/x11_fingers.rs`) | the gesture, then the guest's own coast |
   | Linux, XWayland, or an X server's touchpad on another driver | distance alone, as SDL's event has it | read: XWayland sends the event of the lift too, but shows every pointer as one device of its own, a wheel among them, without the property (`xwayland-input.c`) | the distance |
-  | Windows | distance alone, as SDL's event has it | read: `WM_MOUSEWHEEL` and `WM_MOUSEHWHEEL` carry an amount (`SDL_windowsevents.c`). That the system's coasting comes as more of them is taken from its documented behaviour: the lab's Windows host has no touchpad to measure with | the distance |
+  | Windows 11 with the touchpad calls (`RegisterTouchpadCapableWindow`), a precision touchpad | each finger of a gesture of two, with its place on the touchpad | measured on 26H2 with fingers the system injects (`native/windows/touchpad.rs`), and with none on a touchpad: the lab's Windows host has none | the fingers themselves, on the guest's trackpad ("The guest's trackpad"); no scroll |
+  | Windows, any other | distance alone, as SDL's event has it, the system's own coasting among it | `WM_MOUSEWHEEL` and `WM_MOUSEHWHEEL` carry an amount (`SDL_windowsevents.c`); they are what Windows makes of a gesture a window does not take (measured, 26H2) | the distance |
 
   The coast begins at the speed of the last 80 ms, and there is none where
   the fingers had stopped for 50 ms or went slower than 50 points a second.
@@ -4624,15 +4667,125 @@ instead:
   never sends one leaves no fingers resting in the guest; the next scroll
   begins another gesture. Once it has sent one, fingers rest as long as they
   like.
-- **Compatibility.** A guest that does not send `SCROLL_DEVICES` (the arm64e
-  kext, a kext built before it, the option ROM, Ambrosia's module) is sent no
-  `SCROLL`, and its scrolling reaches the tablet as before. One that sends it
+- **Compatibility.** A guest that does not send `SCROLL_DEVICES` (a kext built
+  before it, the option ROM, Ambrosia's module), or names a trackpad alone (the
+  arm64e kext), is sent no `SCROLL`, and its scrolling reaches the tablet as
+  before. One that sends it
   without `RGFX_SCROLL_DEVICE_GLIDE` (a kext built before the glide) is sent
   `SCROLL`: whole notches, and distances with no phase. One that names
   `_GLIDE` without `RGFX_SCROLL_DEVICE_PHASES` gets its glides, no phase and no
   coast, whose speed it would take for a distance. A host built before
   it reads the two flags it knows and sends the newer kext `SCROLL`, whose
   notches turn the mouse's wheel in reports.
+
+## The guest's trackpad
+
+A gesture is more than its scrolling: macOS follows a sideways swipe through a
+browser's history, zooms by a pinch and turns by a twist, and each app asks it
+how far the fingers have come. It works all of that out from where the fingers
+are. So where the host tells the window that ("When the fingers lift" has which
+hosts do), the guest gets a trackpad of its own with those fingers on it, and
+macOS makes of them what it makes of a real one's, by the guest's own
+settings.
+- **The device.** The kext's `RgfxTrackpadDevice` is an `IOHIDDevice`
+  named "Reims vGPU Trackpad" with the numbers of Apple's Magic Trackpad 2
+  (vendor 0x05AC, product 0x0265), by which macOS's own driver takes it
+  (`AppleMultitouchTrackpadHIDEventDriver`, which the kernels of arm64 VMs have
+  too: read from those of macOS 14.6.1, 15.6.1, 26.0 and 27.3.1).
+  `RgfxTrackpad.hpp` has its
+  descriptor, the feature reports the driver asks for and the report that
+  holds the fingers, and says where each number comes from. Its surface is 160
+  by 114 mm.
+- **Where a finger is.** A report's place counts in 1/50 mm. macOS takes `x` as
+  it is and puts `y` 50 mm up from it, against edges the device gives in
+  1/100 mm, so the surface goes from -7 to 107 mm on that scale. With edges
+  taken from the reports' own scale macOS 11 and 14 put every finger on the top
+  edge: sideways gestures worked and no other did, while 26 passed (measured on
+  11.7.11, 14.8.9 and 26.7.2 with a tool that reads macOS's own contacts).
+- **The wire.** The kext names the trackpad it can make in `SCROLL_DEVICES`
+  (`RGFX_SCROLL_DEVICE_TOUCHES`), and the device then posts `TOUCHES` (0x10b,
+  `RgfxTouches`): every finger on the trackpad now, five at most, with its
+  place from the middle in 1/100 mm, and when. A finger left out has lifted.
+  While the ring is held or full, the last eight are kept in order; past them a
+  move takes the place of the last one, and a touch and a lift are never lost
+  (`PointerLink::touches`).
+- **The reports' pace.** macOS 26 takes the speed a scroll coasts at from when
+  the trackpad's last reports come and how far the fingers went from one to the
+  next. The host's words of the fingers come unevenly, a few at once after a
+  while with none, and as often as its touchpad reports. Told as they came, ten
+  swipes of one speed coasted 1.3 to 8 times too far (measured, 26.7.2 on a busy
+  Windows host). So `TOUCHES` says when the fingers were there (`time_us`), and
+  the kext's reports go through that time in even steps of 8 ms, 8 ms apart or
+  more, each with every finger where it was then, between two words' places.
+  Where the words do not reach that far yet it waits for them, and is so much
+  behind the host from there, 50 ms at most, which it makes up little by little
+  (`RgfxTrackpadFingers`, whose doc has the measurements).
+- **When it is there.** A guest shows its Trackpad settings for as long as it
+  has a trackpad, so the kext makes it only for a host that has a touchpad: at
+  the first `TOUCHES`, one of no finger, which the window has sent as the
+  pointer first moves over it, on Linux once a touchpad has scrolled or
+  pinched there, on a Mac once fingers have rested, pinched or twisted there
+  (`PointerLink::has_touchpad`), and which each start of the
+  guest gets again. Windows is asked for its touchpads as the window opens: the
+  first gesture on one plugged in later scrolls by the wheel, and has the guest
+  make its trackpad. The device then stays until the guest's next start. Where
+  macOS's driver has not taken it 30 s later the kext names its devices again
+  without it, and the host's scrolling goes to the scroller.
+- **Which fingers.** The window sends a gesture that began over the image, of
+  two fingers or more, to its end, wherever the pointer goes meanwhile. A
+  finger alone moves the pointer, which the host's does, and a click or a tap
+  is the host's own too, so neither is sent. The gestures of three fingers and
+  four that the host's shell acts on go the same way while the guest gets the
+  shell's keys (`crate::grab` in the window crate), wherever the pointer is. A
+  finger goes as far in the guest as on the touchpad, and a gesture begins as
+  near the trackpad's edge as it did the touchpad's (`touch.rs` in the window
+  crate). Linux tells of a pinch only how far its fingers have come apart
+  (Wayland's `zwp_pointer_gesture_pinch_v1`, the X server's
+  `XI_GesturePinchUpdate`, both by SDL): the window puts two fingers of its
+  own in the middle of the trackpad and moves them apart and together by as
+  much (`touch::apart`). AppKit tells a Mac's window of a pinch and of a twist
+  (`magnifyWithEvent:`, `rotateWithEvent:`), and the two fingers turn as far
+  too (`touch::Turning`).
+- **Linux's sideways swipe** stays a scroll ("Scrolling"), though on this
+  trackpad it could go back in a browser, as macOS then sets how far it
+  scrolls. Fingers on this trackpad scroll 170 points for 30 mm in 1.5 s, 230
+  in 0.6 s, 530 in 0.25 s and 2300 in 0.1 s, the coast included (measured,
+  26.7.2). Linux's scrolling gives 350 points for them at any speed (worked
+  out from libinput's scale), so a slow swipe would go half as far as it does.
+- **A Mac's sideways swipe** goes to this trackpad, and the rest of a Mac's
+  scrolling to vmapple's tablet. By the tablet no browser follows a swipe: macOS
+  takes the first step of its sideways gesture and drops the rest, and Safari
+  went back for one of five swipes, whose first step was 50 points
+  (`trackSwipeEventWithOptions:` and Safari, measured on 27.3), where fingers
+  begin with 1 or 2. AppKit tells a view that asks where the fingers are
+  (`NSTouch`), so a gesture that begins more sideways than up or down has its two
+  fingers put on the guest's trackpad until they lift, and the window drops what
+  AppKit tells of its scrolling and momentum.
+- **Coasting.** macOS coasts on from the gesture by itself, until a finger
+  touches the trackpad. The host's window knows how long that is from the speed
+  the fingers lifted at (`Gesture::coast`, from times measured on 11.7.11,
+  14.8.9 and 26.7.2), and has Windows tell it of a touch meanwhile, or sees it
+  among the Mac's fingers. It then rests a finger on the guest's trackpad for
+  half a second: macOS stops at once, and makes no click of a touch that long
+  with tapping to click on (measured, from 0.4 s).
+- **One movement, one way.** The window decides for each of the touchpad's
+  movements, as it begins, whether its fingers go to the guest's trackpad or
+  its distance scrolls the guest, and Windows sends a window that takes a
+  gesture's fingers no scroll of it. AppKit tells of both, and the window drops
+  the scroll of a swipe whose fingers it sends. An arm64 guest's scrolling is
+  vmapple's tablet's, not the kext's: the kext names its trackpad alone, so the
+  device refuses the window's scroll and the window sends it to the tablet, and
+  no scroll and no finger goes both ways.
+- **No finger left behind.** A guest that starts again has a new trackpad with
+  none on it, and the device forgets at the guest's reset what it owed the last
+  one. A VM that comes back from a suspension has lost the window whose lift
+  would have come, so the kext lifts every finger at `RESUMED` ("The resume"),
+  on an arm64 guest too, where only a stop or the host's sleep sends one so far.
+- **Compatibility.** A guest that does not name `RGFX_SCROLL_DEVICE_TOUCHES`
+  (every kext built before it) is sent no `TOUCHES`: the
+  window leaves the touchpad's gesture to Windows, whose wheel messages scroll
+  the guest as before. A host built before it reads the flags it knows, and the
+  kext makes no trackpad.
 
 ## The resume
 
@@ -4659,15 +4812,7 @@ the clock its firmware keeps. The resume does the same:
 - **The second.** The machine's clock counts whole seconds, so a guest that
   reads it is up to a second behind. QEMU tells it once more as the host's next
   second begins, after a load, a stop and a wake alike.
-- **arm64 guests** are told nothing: an arm64 kernel's `clock_wakeup_calendar`
-  takes the time asleep from the counter itself (read from xnu's source), so
-  QEMU has the counter count it. Under HVF the counter follows
-  `mach_continuous_time`, which counts the host's sleep, and runs on while the
-  VM is stopped (`target/arm/hvf/hvf.c`); under KVM the host's counter runs on
-  through a sleep, and `vmapple` keeps KVM's from standing still at a stop
-  (`kvm-no-adjvtime`). The guest's uptime counts that time too. Under TCG a
-  guest's clock stays behind by both.
-- **The kext.** The x86-64 kext takes the bit. At each `RESUMED` it enters one
+- **The kext.** Both kexts take the bit. At each `RESUMED` a kext enters one
   thread call, which asks RgfxGate (`callPlatformFunction`, `rgfx-resumed`)
   with no lock of the kext's held, as reading the machine's clock may wait for
   it. RgfxGate calls the kernel's
@@ -4677,6 +4822,38 @@ the clock its firmware keeps. The resume does the same:
   RgfxGate looks it up by name through Graft at the call; the x86-64 kernels of
   macOS 11.7.11, 12.7.6, 13.7.8, 14.8.9, 15.8.2 and 26.7.2 define it. Where it
   is not found, the clock stays behind until the guest's time service sets it.
+- **What the user is told.** After each `RESUMED` the kext writes whether the
+  clock was set into `GUEST_CLOCK` (0x060), once a call. The library writes it
+  to the log ([api.md](../api.md), "The guest drivers' lines"), and reims-ctl
+  says where it was not, as it brings a VM back, in its `show` and its pane.
+  It needs no feature, as `GUEST_BUNDLE`.
+- **arm64 guests.** An arm64 kernel has the function and no name for it (read
+  from the code of macOS 27.0.1's `kernel.release.vmapple`). It names the one
+  function that calls it, `IOPMrootDomain::powerChangeDone`, in which the step
+  is the call right before that of `clock_get_calendar_microtime`, also named.
+  RgfxGate looks there once, at the guest's start, and takes the place only
+  where it is the only one and the function there has the step's own signs
+  (`guest/rgfxgate/src/rgfx_wake.h`): a wrong call would panic the kernel. On
+  any doubt it logs one line, and the clock is left alone. There the function
+  takes what the VM's clock chip (`kern.monotonicclock_usecs`) has gained on
+  the time counter as time asleep, to the microsecond.
+- **The arm64 guest's word.** An arm64 guest's waits follow the counter its
+  clock follows: Safari ends a WebGL page whose wait for its GPU process passes
+  15 seconds by it (read from WebKit's source). So a counter that counts a stop
+  keeps the clock right and may cost the page, and one that stands still is
+  right only for a guest that sets its clock. The arm64e kext says which it is:
+  where RgfxGate found the kernel's step and the driver took `RESUMED`, it writes
+  3 into `GUEST_CLOCK` once RgfxGate's service is there, after the start's reset.
+  The library tells the host (`guest_sets_clock`), and QEMU keeps it in one
+  place, which every accelerator reads (`system/guest-clock.h`). It is taken back
+  at each reset of the device and at a 2, and a saved VM carries it. A guest that
+  says nothing, which macOS's installer and Recovery, a guest without the kext
+  and one of another system do, keeps a counter that counts the time under HVF
+  and KVM.
+- **Once, not twice.** For a guest that said it, the counter goes on from the
+  stop, and HVF does not move it on at a Mac's wake: moved on after the guest was
+  told, it would have the clock ahead by the whole sleep. What stands still where
+  is in [qemu.md](../qemu.md), "arm64 guests: the clock".
 
 ## The stop request
 
@@ -5861,6 +6038,49 @@ same pages.
 Memory that is neither takes a read-only block, with why not in the block's
 flags (`RGFX_PAGES_WHY_*`), a diagnostic the host counts its copies by.
 
+**The host's memory for its copies.** The host's copy of a read-only block, one
+of unchanging pages too, is as long as the block, in memory beside the guest's.
+A program that lays buffers over gigabytes of files, as one that runs a language
+model does, takes as many of the host's, which would run out. So the kext marks
+each such block `RGFX_SURFACE_PAGES_REFUSABLE`, but WindowServer's, where the
+device offers `PAGES_NO_MEMORY`. The host answers one of 16 MiB or more
+`RGFX_STATUS_NO_MEMORY` where its copy would leave the host less than 2 GiB and a
+sixteenth of its memory, past the guest's RAM not touched yet and the copies it
+owes for blocks named before, or less than 1 GiB of what the VM's GPU may hold of
+the host's memory, at most as much as the guest's RAM
+(`crates/reims-vgpu/src/graphics/decode/surface_pages/copy_room.rs`). Before
+that it lets go of the copies it keeps for no block, whose room then counts. The
+kext answers the bundle `kIOReturnCannotWire`, the bundle asks again for half a
+second, and the app's buffer is nil, as where the guest itself has too little
+memory left to wire. The program's thread waits meanwhile, so the buffers refused
+after it are asked for once each, with no wait, until ten seconds have passed
+with no refusal (`RgfxCopyAsks`, `RgfxWireRoom.hpp`). The host counts the
+refusals (`read-only-pages-no-memory`) and logs the first.
+
+**Why such a file is copied, not read in place** (decided 2026-12-28). A block
+over a file on a writable volume could be imported as it lies and copied only
+where a shader may write it or keeps its address. No kind of GPU gains enough by
+it. A 256 MiB file lay in 16,400 to 46,500 runs of an x86-64 macOS 26 guest's
+pages (**measured**), and programs ask for gigabytes:
+- NVIDIA (RTX 2080, **measured**): a submission costs the same with none and with
+  1 GiB imported in 196,608 runs, 2 µs to submit and 40 µs to its fence. But an
+  import by pointer takes a kernel mapping a run. A quarter of a
+  `vm.max_map_count` of 1,048,576, the most to be taken with QEMU's own maps at
+  stake, holds 1.4 to 4 GiB of such files, and of the kernel's default of 65,530
+  0.1 to 0.25 GiB. The rest would be copied as now.
+- Intel (Iris Xe, **measured**): a submission costs 0.5 µs more for each import,
+  whatever its bytes and runs. It imports by pointer as well, within the same
+  mappings.
+- AMD: the pages go in as dma-bufs of at most 1,024 runs, each 0.55 µs a
+  submission (`crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs`), so 8 GiB cost
+  each submission 0.3 to 0.8 ms.
+
+The mappings themselves slow nothing (**measured** up to 900,000 of them: page
+faults, maps and unmaps as with none, 0.4 s more at the exit); only their limit
+counts. Against those gigabytes stand a check in the kext that the process may
+write the file, a copy forced wherever a buffer's address can leave, and the
+guest's files open to a GPU write where either is wrong.
+
 **Import addresses.** Where the guest took `IMPORT_ADDRESSES` (feature bit
 61), a no-copy buffer over a pages block lies at the GPU address the host
 gives the block's view, rather than at a pick in the context's range. Every
@@ -6725,6 +6945,12 @@ creates"): its buffer is answered at its take, and its walk waits for the pipeli
 (`a_surface_s_buffer_naming_an_equal_of_a_living_pipeline_is_answered_as_it_is_taken`). Apple's
 OpenGL renderer creates its copies' state anew for every copy between textures.
 
+Answering such a buffer at its take too, and holding only the present, was looked at and not
+built. The order of the surface's accesses would stay right, but the desktop would stand during
+each compile, as it did before this rule. An OpenGL swap gives us no present to hold: it commits by
+the same call as a copy in the middle of a frame, and then hands its surface to WindowServer with
+no call of ours.
+
 A guest whose bundle sends no such op never sees the event,
 and a bundle sends it only where the bit is set, which it reads in the device info's
 `features_lo`. What Metal does, on the M3, the 5300M and the 630
@@ -7189,7 +7415,9 @@ committed in. The bundle names the order instead, as it posts each buffer:
   slots: the buffers' waits run from later posts to earlier ones, and cannot
   meet in a cycle.
 - A buffer named that the host has not walked yet holds back the buffer that
-  names it until it is committed. The host takes each queue's ring on a thread
+  names it until it is prepared: its own begin has returned, and no buffer of
+  its queue up to it still holds a video op uncommitted, so one with a video op
+  is prepared only by its commit. The host takes each queue's ring on a thread
   of its own, so it may take a buffer before one it names on another queue is
   walked. Waiting on the GPU alone, the naming buffer could wait for itself:
   the named buffer's begin may fill a device cache the naming buffer uses (a
@@ -7199,7 +7427,7 @@ committed in. The bundle names the order instead, as it posts each buffer:
   named buffer's signal, which comes with that buffer's commit after its walk;
   and the walk's decode waits on the CPU for the fill. Seen on the Windows host,
   where a guest's video decodes stopped there. So the naming buffer's
-  begin waits, on its queue's thread, until the named buffer is committed,
+  begin waits, on its queue's thread, until the named buffer is prepared,
   before any of its uses counts among a cache's users and before it takes its
   ticket in the commit order ("Commit order", below); then it waits on the GPU
   as any other buffer. Only a queue the host holds, whose ring has published

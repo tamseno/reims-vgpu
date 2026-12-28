@@ -65,6 +65,8 @@
 //!   caches' users until its commit returns; a download with nothing to copy is answered under
 //!   it. A view's mapping and import are made with
 //!   neither held ([`surface_pages::SurfaceViews::surface_pages`]).
+//! - `copy_room` ([`surface_pages::copy_room::CopyRoom`]), the host's room for copies of read-only
+//!   pages, while a `SURFACE_PAGES` has the host read it; before `surface_views`.
 //! - `unsettled` ([`worker::Unsettled`]), the blocks whose `SURFACE_PAGES` the surface
 //!   worker has yet to carry out, or whose view, made after its answer, the views worker has yet
 //!   to make, taken alone; a message that names one waits for it holding no
@@ -138,26 +140,27 @@ use reims_vgpu_graphics::wire::{
     RGFX_RENDER_PIPELINE_PRIVATE_STATE, RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED,
     RGFX_RENDER_PIPELINE_SUPPORT_ICB, RGFX_RENDER_PIPELINE_TESSELLATION_FACTOR_SCALE,
     RGFX_RESOURCE_ID_LIMIT, RGFX_RESOURCE_ID_SMALL_CHUNK, RGFX_RESOURCE_ID_SMALL_CHUNKS,
-    RGFX_SAMPLER_CREATE_EXT_OFFSET, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_OK,
-    RGFX_STATUS_REFUSED, RGFX_SURFACE_FACTS_OFFSET, RGFX_SURFACE_NO_WRITERS,
+    RGFX_SAMPLER_CREATE_EXT_OFFSET, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NO_MEMORY,
+    RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RGFX_SURFACE_FACTS_OFFSET, RGFX_SURFACE_NO_WRITERS,
     RGFX_SURFACE_PAGES_ATTACH, RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_COPY_ON_WRITE,
     RGFX_SURFACE_PAGES_DEFERRED, RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_READ_ONLY,
-    RGFX_SURFACE_PAGES_UNCHANGING, RGFX_SURFACE_PAGES_WHY_MASK, RGFX_YCBCR_MATRIX_DCI_P3,
-    RGFX_YCBCR_MATRIX_ITU_R_601_4, RGFX_YCBCR_MATRIX_ITU_R_709_2, RGFX_YCBCR_MATRIX_ITU_R_2020,
-    RGFX_YCBCR_MATRIX_NONE, RGFX_YCBCR_MATRIX_OTHER, RGFX_YCBCR_MATRIX_P3_D65,
-    RGFX_YCBCR_MATRIX_SMPTE_240M_1995, RgfxBufferAtOffset, RgfxBufferCreate,
-    RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxCbComplete, RgfxCbScheduled,
-    RgfxCbSubmitted, RgfxColorAttachmentDesc, RgfxComputePipelineCreate, RgfxDepthStencilCreate,
-    RgfxEventSignalled, RgfxFunctionConstant, RgfxHeapCreate, RgfxHeapOverHostMemory,
-    RgfxHeapTextureSizeAndAlign, RgfxLinearTextureFromBuffer, RgfxLinkedFunction,
-    RgfxMeshPipelineReflection, RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectCreate,
-    RgfxObjectDestroy, RgfxPageRun, RgfxPipelineReflection, RgfxQueueCreate, RgfxQueueCreateFlags,
-    RgfxRenderPipelineCreate, RgfxRenderPipelinePrivateState, RgfxResourceIdChunk,
-    RgfxSamplerCreate, RgfxSamplerCreateExt, RgfxSamplerState, RgfxSharedEventCreate,
-    RgfxSharedEventSetValue, RgfxSizeAndAlign, RgfxStencilDescriptor, RgfxSurfaceFacts,
-    RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxSurfaceWriter, RgfxSurfaceWriters,
-    RgfxTextureCreate, RgfxTextureDescriptor, RgfxTextureDidModifyData, RgfxTextureFromBuffer,
-    RgfxTextureFromIOSurface, RgfxVertexAttribute, RgfxVertexBufferLayout, RgfxVideoSessionCreate,
+    RGFX_SURFACE_PAGES_REFUSABLE, RGFX_SURFACE_PAGES_UNCHANGING, RGFX_SURFACE_PAGES_WHY_MASK,
+    RGFX_YCBCR_MATRIX_DCI_P3, RGFX_YCBCR_MATRIX_ITU_R_601_4, RGFX_YCBCR_MATRIX_ITU_R_709_2,
+    RGFX_YCBCR_MATRIX_ITU_R_2020, RGFX_YCBCR_MATRIX_NONE, RGFX_YCBCR_MATRIX_OTHER,
+    RGFX_YCBCR_MATRIX_P3_D65, RGFX_YCBCR_MATRIX_SMPTE_240M_1995, RgfxBufferAtOffset,
+    RgfxBufferCreate, RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxCbComplete,
+    RgfxCbScheduled, RgfxCbSubmitted, RgfxColorAttachmentDesc, RgfxComputePipelineCreate,
+    RgfxDepthStencilCreate, RgfxEventSignalled, RgfxFunctionConstant, RgfxHeapCreate,
+    RgfxHeapOverHostMemory, RgfxHeapTextureSizeAndAlign, RgfxLinearTextureFromBuffer,
+    RgfxLinkedFunction, RgfxMeshPipelineReflection, RgfxMeshRenderPipelineCreate, RgfxMsgHeader,
+    RgfxObjectCreate, RgfxObjectDestroy, RgfxPageRun, RgfxPipelineReflection, RgfxQueueCreate,
+    RgfxQueueCreateFlags, RgfxRenderPipelineCreate, RgfxRenderPipelinePrivateState,
+    RgfxResourceIdChunk, RgfxSamplerCreate, RgfxSamplerCreateExt, RgfxSamplerState,
+    RgfxSharedEventCreate, RgfxSharedEventSetValue, RgfxSizeAndAlign, RgfxStencilDescriptor,
+    RgfxSurfaceFacts, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxSurfaceWriter,
+    RgfxSurfaceWriters, RgfxTextureCreate, RgfxTextureDescriptor, RgfxTextureDidModifyData,
+    RgfxTextureFromBuffer, RgfxTextureFromIOSurface, RgfxVertexAttribute, RgfxVertexBufferLayout,
+    RgfxVideoSessionCreate,
 };
 use reims_vgpu_video::core::device_memory::{DeviceMemory, MemoryLife};
 use reims_vgpu_vulkan::answer::{Most, Timed};
@@ -201,7 +204,8 @@ const SURFACE_PAGES_FLAGS: u32 = RGFX_SURFACE_PAGES_CACHED
     | RGFX_SURFACE_PAGES_READ_ONLY
     | RGFX_SURFACE_PAGES_UNCHANGING
     | RGFX_SURFACE_PAGES_COPY_ON_WRITE
-    | RGFX_SURFACE_PAGES_WHY_MASK;
+    | RGFX_SURFACE_PAGES_WHY_MASK
+    | RGFX_SURFACE_PAGES_REFUSABLE;
 
 /// Where a heap over a block of the Shared pool lies, as its entry's span names it: this plus its
 /// offset in the pool ([`RGFX_CMD_HEAP_OVER_POOL`]). Past any offset in the region, so no region
@@ -1233,6 +1237,10 @@ impl<P: Platform> TableWalk<P> {
     }
 }
 
+/// The bytes a device may still hold of the host's memory (`ApiPlatform::memory_room`), `None` where
+/// it has no limit.
+type DeviceRoom<P> = fn(&<P as Platform>::Device) -> Option<u64>;
+
 /// What the decoder keeps for every context, behind locks of its own (the module doc's list).
 pub(crate) struct Shared<P: Platform> {
     /// The platform whose device the decoder drives, held for the descriptor builders
@@ -1303,6 +1311,9 @@ pub(crate) struct Shared<P: Platform> {
     /// The views of the IOSurfaces whose blocks name their own guest pages ([`surface_pages`]),
     /// under their lock, whose long holds are logged ([`surface_pages::ViewsLock`]).
     surface_views: surface_pages::ViewsLock<P>,
+    /// The host's room for its copies of read-only pages, where the device has it asked
+    /// ([`GraphicsDecoder::set_copy_room`]); without it, no block is refused for want of room.
+    copy_room: OnceLock<(surface_pages::copy_room::CopyRoom, DeviceRoom<P>)>,
     /// The region's stretches or blocks imported whole ([`region_stretch`]).
     region_stretches: Mutex<region_stretch::Stretches<P>>,
     /// The device's resets so far, the views' count ([`surface_pages::SurfaceViews::resets`]):
@@ -2190,6 +2201,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 ),
                 Arc::clone(&views_now),
             ),
+            copy_room: OnceLock::new(),
             region_stretches: Mutex::default(),
             views_resets,
             guest_memory: OnceLock::new(),
@@ -2978,6 +2990,43 @@ impl<P: Platform> GraphicsDecoder<P> {
             .set_view_run_imports(imports);
     }
 
+    /// `room` is asked for the host's copy of each large read-only pages block the guest can do
+    /// without ([`RGFX_SURFACE_PAGES_REFUSABLE`]), and refuses one it has no room for. Set once, at
+    /// the device's make. `device_room` says what the device may still hold of the host's memory
+    /// (`ApiPlatform::memory_room`), of which the copies are a part.
+    pub(crate) fn set_copy_room(
+        &self,
+        room: surface_pages::copy_room::CopyRoom,
+        device_room: DeviceRoom<P>,
+    ) {
+        // A second is the caller's mistake, and the first stands.
+        let _ = self.shared.copy_room.set((room, device_room));
+    }
+
+    /// Whether the host, and what `device` may hold of its memory, have room for the copy of the
+    /// read-only pages block `pages` names by `runs`, its process mapping them as `access`: the
+    /// views' cache's copy, where it keeps one, or one of its own ([`surface_pages::copy_room`]).
+    fn has_copy_room(
+        &self,
+        device: &P::Device,
+        pages: &RgfxSurfacePages,
+        runs: &[RgfxPageRun],
+        access: PagesAccess,
+    ) -> bool {
+        let Some((room, device_room)) = self.shared.copy_room.get() else {
+            return true;
+        };
+        let views = &self.shared.surface_views;
+        pages.length < surface_pages::copy_room::LEAST
+            || (views.lock()).keeps_copy(&self.platform, pages, runs, access)
+            || room.take(
+                pages.length,
+                self.platform.clock().now_mono(),
+                device_room(device),
+                views,
+            )
+    }
+
     /// Carries out the `SURFACE_PAGES` `settle` began: the view of `runs` for the block `pages`
     /// names, which its `BUFFER_OVER_SURFACE_PAGES` buffers lie over, with a buffer over it on
     /// `device` that holds its import: [`RGFX_STATUS_OK`], else [`RGFX_STATUS_REFUSED`] with
@@ -2991,7 +3040,10 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// a block of pages that never change, which the platform's known import reads once,
     /// [`RGFX_SURFACE_PAGES_COPY_ON_WRITE`] saying the process maps them copy-on-write (one
     /// marked unchanging and not read-only, or copy-on-write and not unchanging, is
-    /// [`RGFX_STATUS_INVALID_ARGUMENT`]); else
+    /// [`RGFX_STATUS_INVALID_ARGUMENT`]), and one marked [`RGFX_SURFACE_PAGES_REFUSABLE`] with it
+    /// a block the guest can do without: [`RGFX_STATUS_NO_MEMORY`], with nothing made, where the
+    /// host has no room for its copy of the pages ([`surface_pages::copy_room`]; one so marked and
+    /// not read-only is [`RGFX_STATUS_INVALID_ARGUMENT`]); else
     /// one marked [`RGFX_SURFACE_PAGES_CACHED`] may be given a device cache, and with it one
     /// marked [`RGFX_SURFACE_PAGES_DEFERRED`] or [`RGFX_SURFACE_PAGES_ATTACH`] is a deferred
     /// block or its pages ([`Self::deferred_surface_pages`]); and one with a flag outside
@@ -3193,6 +3245,20 @@ impl<P: Platform> GraphicsDecoder<P> {
             (true, false) => PagesAccess::ReadOnly,
             (true, true) => PagesAccess::Unchanging { copy_on_write },
         };
+        // Only a read-only block's pages are copied, so only one of those is refused for want of
+        // memory.
+        let refusable = flags & RGFX_SURFACE_PAGES_REFUSABLE != 0;
+        if refusable && !read_only {
+            log::warn!(
+                "the IOSurface block at {:#x}: marked refusable with flags {flags:#x}, which are no \
+                 read-only pages': refused",
+                pages.block_offset
+            );
+            return Some(RGFX_STATUS_INVALID_ARGUMENT);
+        }
+        if refusable && !self.has_copy_room(device, pages, runs, access) {
+            return Some(RGFX_STATUS_NO_MEMORY);
+        }
         // A cached block's own layout lays out its cache.
         let carried = match layout {
             Some(layout) if cached && !private => {
@@ -6717,6 +6783,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     pub(crate) fn prepare_pipeline(&self, message: &[u8]) -> Result<PipelineJob<P>, DecodeError> {
         self.record_create(message);
         let mut job = self.read_pipeline(message)?;
+        job.names = function_names(message);
         job.record = self.take_record(job.obj_id);
         Ok(job)
     }
@@ -6762,6 +6829,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 seen_from: self.table_clock(m.obj_id),
                 key: self.pipeline_key(message),
                 what,
+                names: String::new(),
                 record: None,
                 shape: PipelineShape::Compute {
                     kernel,
@@ -6809,6 +6877,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             seen_from: self.table_clock(m.obj_id),
             key: self.pipeline_key(message),
             what,
+            names: String::new(),
             record: None,
             shape: PipelineShape::Render {
                 vertex,
@@ -6920,6 +6989,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             seen_from: self.table_clock(m.obj_id),
             key: None,
             what,
+            names: String::new(),
             record: None,
             shape: PipelineShape::Mesh(Box::new(MeshShape {
                 object,
@@ -7024,6 +7094,9 @@ pub(crate) struct PipelineJob<P: Platform> {
     /// What its compile is handed with ([`describe`]): its kind, formats, layout and functions'
     /// keys, never a name of the guest's.
     what: String,
+    /// Its functions by name ([`function_names`]), for the log's lines of what stands and of what
+    /// is refused.
+    names: String,
     /// The pipeline's record, where records are kept ([`record`]).
     record: Option<Arc<record::Record<P>>>,
     /// The pipeline's functions and descriptor.
@@ -7035,6 +7108,11 @@ impl<P: Platform> PipelineJob<P> {
     /// thread's record of it name (`crate::graphics::compile`, "The compile in flight").
     pub(crate) fn what(&self) -> &str {
         &self.what
+    }
+
+    /// Its functions by name ([`function_names`]).
+    pub(crate) fn names(&self) -> &str {
+        &self.names
     }
 
     /// The create's key, where it has one.
@@ -7061,6 +7139,7 @@ impl<P: Platform> PipelineJob<P> {
             seen_from: self.seen_from,
             key: self.key,
             what: self.what.clone(),
+            names: self.names.clone(),
             record: self.record.clone(),
             shape: PipelineShape::Compute {
                 kernel: (library.clone_ref(), name.clone(), constants.clone()),
@@ -7372,6 +7451,9 @@ pub(crate) struct CompiledPipeline<P: Platform> {
     key: Option<PipelineKey>,
     /// Why it was refused, for the host's log; `None` for a made pipeline.
     refusal: Option<String>,
+    /// A refused pipeline's functions by name ([`function_names`]), for the same line; empty for a
+    /// made one.
+    names: String,
     /// A made pipeline's record, where records are kept ([`record`]).
     record: Option<Arc<record::Record<P>>>,
 }
@@ -7387,6 +7469,7 @@ impl<P: Platform> CompiledPipeline<P> {
             mesh: None,
             key: None,
             refusal: Some(reason.into()),
+            names: String::new(),
             record: None,
         }
     }
@@ -7400,6 +7483,7 @@ impl<P: Platform> CompiledPipeline<P> {
             mesh: None,
             key: None,
             refusal: None,
+            names: String::new(),
             record: None,
         }
     }
@@ -7427,6 +7511,11 @@ impl<P: Platform> CompiledPipeline<P> {
     /// Why the platform made no pipeline; `None` for a made one.
     pub(crate) fn refusal(&self) -> Option<&str> {
         self.refusal.as_deref()
+    }
+
+    /// A refused pipeline's functions by name ([`function_names`]); empty for a made one.
+    pub(crate) fn names(&self) -> &str {
+        &self.names
     }
 
     /// The second step of a made pipeline's make ([`ComputePipeline::finish`],
@@ -7475,13 +7564,14 @@ pub(crate) const FINISH_FAILED: &str = "pipeline-finish-failed";
 /// [`compile_pipeline`] in the lane's refusal scope ([`refusing`]): a platform refusing the
 /// compile refuses the create, and a refusal's reason gives the pipeline's functions by their
 /// stages and the constants each was specialised with, for the host's log
-/// ([`PipelineFunctions`]), and no name of the guest's.
+/// ([`PipelineFunctions`]); their names are beside it ([`CompiledPipeline::names`]).
 pub(crate) fn compile_refusing<P: Platform>(
     device: &P::Device,
     job: PipelineJob<P>,
 ) -> CompiledPipeline<P> {
     let (obj_id, seqno, kind, key) = (job.obj_id, job.seqno, job.kind(), job.key);
     let functions = job.functions();
+    let names = job.names.clone();
     let record = job.record.clone();
     let mut compiled = match refusing(|| compile_pipeline::<P>(device, job)) {
         Ok(compiled) => compiled,
@@ -7494,16 +7584,15 @@ pub(crate) fn compile_refusing<P: Platform>(
     }
     if let Some(reason) = compiled.refusal.as_mut() {
         reason.push_str(&format!("; its functions: {functions}"));
+        compiled.names = names;
     }
     compiled
 }
 
 /// A pipeline create's functions, for the host's log: each stage's function by its stage and the
 /// constants it is specialised with, then each linked function's by its stage's linked list. No
-/// function's name is in it: a name is the guest's, and the host's log carries none of the
-/// guest's names. The diagnostics that do name them write files of their own, which stay on the
-/// host and never reach the log (`REIMS_VGPU_REFUSED_AIR_DIR` for a state the translator refused,
-/// `REIMS_VGPU_RECORD` for every call; docs/api.md, "The environment"). A constant reads
+/// function's name is in it: what tells refusals apart holds none of the guest's names. The log's
+/// line names the stages' functions beside it ([`function_names`]). A constant reads
 /// `index:Type=value (bytes)`, its value as its lanes read it, little-endian (an integer's in hex,
 /// a float's in decimal in as few digits as read back to it, a bool's as `true` or `false`; a
 /// vector's lanes in parentheses), then its bytes in the order they come:
@@ -7959,6 +8048,57 @@ fn set_str_tail(message: &[u8], offset: u32, len: u32) -> Result<Option<String>,
         return Ok(None);
     }
     Ok(Some(str_tail(message, offset, len)?.to_owned()))
+}
+
+/// The most characters of a function's name a line of the log has ([`function_names`]).
+const NAME_SHOWN: usize = 128;
+
+/// The functions pipeline create `message` names, each by its stage and its name in its library, for
+/// the log's lines of a create that stands or is refused, so a user's log says which of an app's
+/// pipelines it was: `kernel blur`, `vertex main_v, fragment main_f`. The guest's names are cut to
+/// [`NAME_SHOWN`] characters, a control character in one shown as `?`, so none starts a line of its
+/// own. Empty for a message of another type; a name its message does not hold is left out.
+pub(crate) fn function_names(message: &[u8]) -> String {
+    let stages = |stages: &[(&str, u32, u32)]| {
+        let mut out = String::new();
+        for &(stage, offset, len) in stages {
+            let Ok(name @ [_, ..]) = tail(message, offset, len, 1) else {
+                continue;
+            };
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(stage);
+            out.push(' ');
+            let name = String::from_utf8_lossy(name);
+            let shown = |c: char| if c.is_control() { '?' } else { c };
+            out.extend(name.chars().take(NAME_SHOWN).map(shown));
+        }
+        out
+    };
+    match read::<RgfxMsgHeader>(message).map(|header| header.r#type) {
+        Some(RGFX_CMD_COMPUTE_PIPELINE_CREATE) => read(message)
+            .map(|m: RgfxComputePipelineCreate| stages(&[("kernel", m.name_offset, m.name_len)])),
+        Some(RGFX_CMD_RENDER_PIPELINE_CREATE) => {
+            read(message).map(|m: RgfxRenderPipelineCreate| {
+                stages(&[
+                    ("vertex", m.vertex_name_offset, m.vertex_name_len),
+                    ("fragment", m.fragment_name_offset, m.fragment_name_len),
+                ])
+            })
+        }
+        Some(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE) => {
+            read(message).map(|m: RgfxMeshRenderPipelineCreate| {
+                stages(&[
+                    ("object", m.object_name_offset, m.object_name_len),
+                    ("mesh", m.mesh_name_offset, m.mesh_name_len),
+                    ("fragment", m.fragment_name_offset, m.fragment_name_len),
+                ])
+            })
+        }
+        _ => None,
+    }
+    .unwrap_or_default()
 }
 
 /// The reflection reply for a made render pipeline: the state's own queries (the
@@ -12737,6 +12877,26 @@ lacks {part}"
         for reason in [kernel, made_none, state] {
             assert!(!reason.contains(secret), "{reason}");
         }
+    }
+
+    /// A create's functions are named for the log by their stages, a name with a line's end in it
+    /// on one line and a long one cut, and a name past its message left out
+    #[test]
+    fn a_create_s_functions_are_named_for_the_log() {
+        let named = |name: &str| super::function_names(&compute_create_named(100, name));
+        assert_eq!(named("blur"), "kernel blur");
+        assert_eq!(named("a\nreims-vgpu: b"), "kernel a?reims-vgpu: b");
+        assert_eq!(
+            named(&"n".repeat(1000)),
+            format!("kernel {}", "n".repeat(super::NAME_SHOWN))
+        );
+        let mut past = compute_create_named(100, "blur");
+        edit_head(&mut past, |m: &mut RgfxComputePipelineCreate| {
+            m.name_len = 1 << 20;
+        });
+        assert_eq!(super::function_names(&past), "");
+        assert_eq!(super::function_names(&[0; 4]), "");
+        assert_eq!(super::function_names(&[0; 64]), "");
     }
 
     /// A linked function the guest gave a specialized name is made by descriptor with that name,

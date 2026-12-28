@@ -289,10 +289,16 @@ fn posted_behind(
     before: SyncsBefore,
     end: impl FnOnce() + Send + 'static,
 ) {
+    let after_sync = move || {
+        if before.is_empty() {
+            end();
+        } else {
+            before.then(Box::new(end));
+        }
+    };
     match synced {
-        Some(synced) => synced.then(completed, Box::new(move || before.then(Box::new(end)))),
-        None if before.is_empty() => end(),
-        None => before.then(Box::new(end)),
+        Some(synced) => synced.then(completed, Box::new(after_sync)),
+        None => after_sync(),
     }
 }
 
@@ -1123,7 +1129,7 @@ pub(crate) struct Begun<P: Platform> {
 /// and its post at its decode ([`video::Landed`]), which posts its record.
 type TurnCell = Arc<Mutex<Option<CompletionTurn>>>;
 
-/// Only a decode that can finish ahead of its platform end has two contenders.
+/// The platform end owns the turn, except where a decode may post the record first.
 enum EndTurn {
     Owned(CompletionTurn),
     Shared(TurnCell),
@@ -1139,7 +1145,7 @@ impl EndTurn {
 }
 
 /// What a command buffer's completion handler ends besides its record: its turn of its completion
-/// post ([`TurnCell`]), and, where it may post its completion at its decode, its decode's place
+/// post ([`EndTurn`]), and, where it may post its completion at its decode, its decode's place
 /// among those completed ahead of their ends ([`super::surface_order::CompletedAhead`]) and what
 /// its end tells once that post is on its ring ([`BothDone`], [`super::AheadSinks::finished`]).
 struct Ending<P: Platform> {
@@ -3161,7 +3167,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 Some(sink) => sink(record, Box::new(move || both.came(None))),
                 None => both.came(None),
             };
-            turn.finish(Some(post));
+            turn.finish(post);
         })
     }
 
@@ -3743,7 +3749,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 if let Some(signals) = signals {
                     signals.finish();
                 }
-                turn.finish(Some(post));
+                turn.finish(post);
                 drop(entry);
             };
             posted_behind(synced, completed, before, end);
@@ -8793,6 +8799,26 @@ pub(super) mod tests {
         assert!(drained.load(Ordering::SeqCst));
         assert_eq!(in_flight(&r), 0);
         assert!(!r.dec.shared.completed_ahead.holds(BLOCK));
+    }
+
+    /// A decode eligible to post early can still lose its turn to the platform end.
+    #[test]
+    fn a_late_decode_notice_cannot_post_a_second_completion() {
+        let (mut r, seen, records, ends) = video_posting();
+        let message = writes_cached_video(100, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+        let landed = Arc::clone(&seen.landings.lock()[0]);
+        assert!(!landed.posted());
+        r.p.world().complete_all(CompleteOn::Caller);
+        let at_end = posted(&records);
+        assert_eq!(at_end.len(), 1);
+        assert_eq!((at_end[0].0, at_end[0].1), (100, RGFX_CB_OK));
+        landed.decoded();
+        assert_eq!(posted(&records), at_end);
+        assert!(
+            ends.lock().is_empty(),
+            "no completion went ahead of its end"
+        );
     }
 
     /// A decode told of as done once a later buffer of its queue is committed, its own

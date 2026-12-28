@@ -1524,7 +1524,8 @@ pub fn problems(vm: &Vm, host: Host) -> Vec<String> {
 /// Warnings about the host, or the guest's last boot, for a start that would still work, which a
 /// start prints before it runs QEMU, the interface shows in the VM's view and a report lists
 /// (`reims-ctl report` prints the AES one in the terminal too):
-/// that this host gives VMs no AES instructions ([`aes_note`]), the sound's, what of the host's
+/// that this host gives VMs no AES instructions ([`aes_note`]), an accelerator its QEMU lists and
+/// can't run with ([`crate::engine::refused_note`]), the sound's, what of the host's
 /// Wi-Fi and Bluetooth a VM with wireless on does without ([`crate::wireless::left_out`]), and the
 /// rest, which are about the library, which a VM on VMware SVGA does not run.
 pub fn warnings(vm: &Vm, host: Host) -> Vec<String> {
@@ -1555,7 +1556,9 @@ pub fn aes_note(vm: &Vm, aes: Option<bool>) -> Option<String> {
 fn warnings_on(vm: &Vm, host: Host, aes: Option<bool>) -> Vec<String> {
     let mut w = Vec::new();
     w.extend(aes_note(vm, aes));
-    if crate::qemu::has_sound(vm, host)
+    let found = crate::engine::installed(vm.config.profile, host);
+    w.extend(crate::engine::refused_note(&found));
+    if crate::qemu::has_sound(vm, host, found.name.as_deref())
         && let Ok(qemu) = crate::install::qemu_binary(vm.config.profile)
     {
         let backends = crate::install::audio_backends(&qemu);
@@ -1610,6 +1613,17 @@ const DRIVERS_LEFT: &str = "reims-vgpu: guest drivers left: ";
 const BUNDLE_NOT_USED: &str = "reims-vgpu: guest bundle not used: ";
 const BUNDLE_USED: &str = "reims-vgpu: guest bundle used: ";
 
+/// How the library's lines start that say whether the guest's graphics driver set macOS's clock as
+/// the VM came back from a suspend or a stop, or the host from its sleep (docs/api.md, "The guest
+/// drivers' lines").
+const CLOCK_SET: &str = "reims-vgpu: guest clock set: ";
+const CLOCK_NOT_SET: &str = "reims-vgpu: guest clock not set: ";
+
+/// How long a start that brought a VM back waits for one of those lines. The guest answers within
+/// milliseconds of running on, one whose CPU is emulated in more of them; one whose macOS had not
+/// loaded the driver yet doesn't.
+const CLOCK_WAIT: Duration = Duration::from_secs(3);
+
 /// How the library's line starts that a display's window draws no more, its GPU lost, while the VM
 /// runs on (docs/api.md, "The window's lines").
 const WINDOW_STOPPED: &str = "reims-vgpu: window stopped: ";
@@ -1662,6 +1676,8 @@ pub struct GuestDrivers {
     pub picked: Option<String>,
     /// The host's graphics driver was updated while the VM ran, and its heavy GPU work fails.
     pub driver_updated: bool,
+    /// Whether the guest's clock was set the last time the VM came back, where it did.
+    pub clock: Option<bool>,
 }
 
 impl GuestDrivers {
@@ -1690,6 +1706,10 @@ impl GuestDrivers {
             self.bundle = Some(line[i + BUNDLE_NOT_USED.len()..].trim_end().to_string());
         } else if line.contains(BUNDLE_USED) {
             self.bundle = None;
+        } else if line.contains(CLOCK_SET) {
+            self.clock = Some(true);
+        } else if line.contains(CLOCK_NOT_SET) {
+            self.clock = Some(false);
         }
     }
 }
@@ -1906,6 +1926,7 @@ pub fn guest_drivers_warning(vm: &Vm) -> Vec<String> {
     let mut said = guest_drivers_in(&vm.qemu_log());
     // Nothing to warn of.
     said.picked = None;
+    said.clock = said.clock.filter(|set| !set);
     if said == GuestDrivers::default() {
         return Vec::new();
     }
@@ -1919,6 +1940,14 @@ pub fn guest_drivers_warning(vm: &Vm) -> Vec<String> {
     w.extend(other_gpu(vm).map(|gpus| other_gpu_warning(vm.name(), &gpus)));
     w.extend(on_cpu(vm).map(|cpu| on_cpu_warning(vm.name(), &cpu)));
     w
+}
+
+/// What to tell of a VM that came back, or whose host slept, with its macOS clock left behind.
+fn clock_behind(name: &str) -> String {
+    format!(
+        "{name}'s clock may be behind by the time it stood still, as this version of macOS gives \
+         reims-vgpu's driver no way to set it. To put it right, restart macOS in it."
+    )
 }
 
 /// What to tell where `said` is what the library said of `name`'s current run (`running`) or its
@@ -1949,6 +1978,9 @@ fn guest_drivers_advice(
             "The graphics driver on this computer seems to have been updated while {name} ran, so \
              heavy GPU work in its apps fails. Shut {name} down and start it again."
         ));
+    }
+    if said.clock == Some(false) && running {
+        w.push(clock_behind(name));
     }
     if said.left && kexts_old {
         let (ran, stop) = if running {
@@ -2154,9 +2186,10 @@ fn context_of(
     // the CPU questions together (one help result) and the same for SMBIOS.
     // Only the device help lookups run on the extra worker. On Windows the
     // actual keyboard layout belongs to the caller's thread.
-    let overlap = cfg!(windows)
-        && vm.config.profile == Profile::Q35X86_64
-        && vm.config.profile.accel(host) == "whpx";
+    let profile = vm.config.profile;
+    let accel = profile.accel(host);
+    let overlap =
+        (cfg!(windows) && profile == Profile::Q35X86_64 && accel == "whpx") || accel == "tcg";
     let (machine, devices) = probe_pair(
         overlap,
         || {
@@ -2166,7 +2199,11 @@ fn context_of(
             (model, avx512, features)
         },
         || {
+            let engine = crate::engine::found(profile, host, &qemu).name;
+            let holds = tablet_holds(profile, host, engine.as_deref(), &qemu);
             (
+                engine,
+                holds,
                 whpx_nested_virt_off(vm, host, &qemu),
                 keyboard_layout(&qemu),
             )
@@ -2174,7 +2211,7 @@ fn context_of(
     );
     let (model, avx512_xstate, cpu_extra_features) = machine;
     let (smbios_error_correction, smbios_memory_slots) = model;
-    let (whpx_nested_virt_off, has_layout) = devices;
+    let (engine, tablet_holds, whpx_nested_virt_off, has_layout) = devices;
     Ctx {
         host,
         host_cpus: crate::create::host_cpus(),
@@ -2208,6 +2245,8 @@ fn context_of(
         smbios_memory_type: smbios_memory_type(vm, &qemu),
         smbios_error_correction,
         smbios_memory_slots,
+        engine,
+        tablet_holds,
         cpu_brand: crate::host::cpu_brand(),
         keyboard: has_layout.then(crate::keyboard::host),
         screen: crate::host::has_screen(&vm.config.extra_env),
@@ -2266,6 +2305,15 @@ fn left_installer(vm: &Vm) -> Option<String> {
              reims-ctl eject {name} takes it out at the next start"
         )
     })
+}
+
+/// Whether the tablet of a VM of `profile`, run by QEMU's own accelerator `engine` or by none, holds
+/// moves of the pointer: where the VM's CPU is emulated ([`crate::engine::emulated`]) and `qemu`'s
+/// tablet has the property. One without it, an older QEMU or one of the user's, would end at its
+/// start on the setting, so it runs as it always did.
+fn tablet_holds(profile: Profile, host: Host, engine: Option<&str>, qemu: &Path) -> bool {
+    crate::engine::emulated(profile, host, engine)
+        && crate::install::device_has_property(qemu, qemu::TABLET, qemu::TABLET_HOLD) == Some(true)
 }
 
 /// Ask two independent groups of QEMU questions. The caller keeps the
@@ -3624,7 +3672,7 @@ fn bring_back(
         ..qemu::invocation(vm, &ctx)?
     };
     let loading = crate::suspend::LOADING.one();
-    let (pid, launch_note, notes) = run_qemu(vm, host, &ctx, &inv, false, extras, progress)
+    let (pid, launch_note, mut notes) = run_qemu(vm, host, &ctx, &inv, false, extras, progress)
         .map_err(|e| match e.is::<CalledOff>() {
             true => e,
             false => anyhow!("{}", crate::suspend::kept(vm, &e)),
@@ -3637,11 +3685,22 @@ fn bring_back(
     }
     drop(loading);
     drop(held);
+    let window = start_window(vm, &ctx, progress);
+    if vm.config.graphics() == Graphics::ReimsVgpu {
+        let mut set = None;
+        crate::work::until(CLOCK_WAIT, || {
+            set = guest_drivers_in(&vm.qemu_log()).clock;
+            set.is_some()
+        });
+        if set == Some(false) {
+            notes.push(clock_behind(vm.name()));
+        }
+    }
     Ok(Started {
         pid,
         launch_note,
         notes,
-        window: start_window(vm, &ctx, progress),
+        window,
         first_boot: false,
     })
 }
@@ -5765,6 +5824,27 @@ mod tests {
     const USED_LINE: &str = "reims-vgpu: guest bundle used: the guest's Metal bundle is of this \
                              host's wire version, 3, on this boot, so macOS draws its desktop \
                              with Metal again\n";
+
+    /// The clock's lines of a run: the last one holds, a clock left behind is told while the VM
+    /// runs, and one that was set is not.
+    #[test]
+    fn a_clock_left_behind_is_told_until_it_is_set() {
+        let behind =
+            "reims-vgpu: guest clock not set: the guest's graphics driver didn't find it\n";
+        let set = "reims-vgpu: guest clock set: macOS counts the time as time asleep\n";
+        let said = guest_drivers_said(&format!("----\n{set}{behind}"));
+        assert_eq!(said.clock, Some(false));
+        let told = guest_drivers_advice("t", &said, true, false);
+        assert!(
+            told.len() == 1 && told[0].contains("restart macOS"),
+            "{told:?}"
+        );
+        assert!(guest_drivers_advice("t", &said, false, false).is_empty());
+        let said = guest_drivers_said(&format!("----\n{behind}{set}"));
+        assert_eq!(said.clock, Some(true));
+        assert!(guest_drivers_advice("t", &said, true, false).is_empty());
+        assert_eq!(guest_drivers_said(&format!("{behind}----\n")).clock, None);
+    }
 
     /// What the library's guest drivers' lines in `log`, QEMU's log, say since the start's `----`.
     fn guest_drivers_said(log: &str) -> GuestDrivers {
@@ -10425,6 +10505,41 @@ mod tests {
         assert_eq!(on(DiskController::Virtio, &ahead), None);
         assert_eq!(on(DiskController::Ahci, &ahead), None);
         assert_eq!(on(DiskController::Nvme, &older), None);
+    }
+
+    /// The tablet holds moves only for a guest whose CPU is emulated, and only of a QEMU whose
+    /// tablet can: an older one, or another the user names, ends at its start on the setting.
+    #[test]
+    fn a_tablet_that_cannot_hold_moves_is_not_asked_to() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("tablet-holds");
+        let older = "#!/bin/sh\necho '  head=<uint32>  -  (default: 0)'\n";
+        let holds = format!(
+            "{older}echo '  move-hold-us=<uint32>  -  (default: 0)'\necho $* >> $0.asked\n"
+        );
+        let holds = crate::testenv::program(&env.root.join("holds"), &holds);
+        let older = crate::testenv::program(&env.root.join("older"), older);
+        let none = env.root.join("none");
+        let on = |os, arch| Host { os, arch };
+        let arm = Profile::VmappleArm64;
+        for os in [Os::Linux, Os::Windows] {
+            let x86 = on(os, Arch::X86_64);
+            assert!(tablet_holds(arm, x86, None, &holds));
+            assert!(!tablet_holds(arm, x86, None, &older));
+            assert!(!tablet_holds(arm, x86, None, &none));
+        }
+        let asked = || std::fs::read_to_string(env.root.join("holds.asked")).unwrap();
+        let before = asked();
+        assert_eq!(before.trim(), "-device usb-vmapple-tablet,help");
+        for (profile, host, engine) in [
+            (arm, on(Os::Linux, Arch::X86_64), Some("swift")),
+            (arm, on(Os::Mac, Arch::Aarch64), None),
+            (arm, on(Os::Linux, Arch::Aarch64), None),
+            (Profile::Q35X86_64, on(Os::Linux, Arch::X86_64), None),
+        ] {
+            assert!(!tablet_holds(profile, host, engine, &holds));
+        }
+        assert_eq!(asked(), before);
     }
 
     /// The settings of an x86-64 VM as a reims-ctl from before NVMe was the default wrote them,

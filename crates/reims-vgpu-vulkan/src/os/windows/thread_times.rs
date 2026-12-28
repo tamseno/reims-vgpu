@@ -1,8 +1,9 @@
 //! The process's threads for the pacing line (`crate::pacing`), read at a host's ask.
-//! QEMU holds its main lock while asking. Walk only this process's threads: a ToolHelp walk
-//! takes a syscall per thread on the entire machine. The process snapshot requests no memory
-//! clone, contexts or handles. Use each live thread's limited information for its CPU time
-//! (`GetThreadTimes`, in 100 ns units) and name (`GetThreadDescription`).
+//! QEMU holds its main lock while asking. A ToolHelp walk has to check the owner of every
+//! thread on the host. `PssCaptureSnapshot` with `PSS_CAPTURE_THREADS` gives just
+//! this process's threads, without cloning its address space or capturing thread contexts.
+//! Both walks open each live thread for its CPU time (`GetThreadTimes`, in 100 ns units) and
+//! name (`GetThreadDescription`, which `std` and QEMU set whole).
 
 use std::ptr::{null, null_mut};
 
@@ -36,8 +37,9 @@ fn process_threads() -> Option<Vec<ThreadTime>> {
     let size = u32::try_from(size_of::<PSS_THREAD_ENTRY>()).ok()?;
     let mut snapshot = null_mut();
     let mut marker = null_mut();
-    // SAFETY: the current process's pseudo-handle needs no close; both out-pointers are live.
+    // SAFETY: takes nothing and returns a pseudo-handle that needs no close.
     let process = unsafe { GetCurrentProcess() };
+    // SAFETY: a live process and a writable out-pointer. No thread contexts are requested.
     if unsafe { PssCaptureSnapshot(process, PSS_CAPTURE_THREADS, 0, &mut snapshot) }
         != ERROR_SUCCESS
     {
@@ -49,34 +51,42 @@ fn process_threads() -> Option<Vec<ThreadTime>> {
         unsafe { PssFreeSnapshot(process, snapshot) };
         return None;
     }
-    let mut threads = Vec::new();
-    let mut entry = PSS_THREAD_ENTRY::default();
-    let result = loop {
+    let threads = walk_threads(|entry| {
         // SAFETY: both handles are live and the buffer has exactly the thread entry's size.
-        let status = unsafe {
+        unsafe {
             PssWalkSnapshot(
                 snapshot,
                 PSS_WALK_THREADS,
                 marker,
-                std::ptr::from_mut(&mut entry).cast(),
+                std::ptr::from_mut(entry).cast(),
                 size,
             )
-        };
+        }
+    });
+    // SAFETY: the marker and snapshot this opened, each released once after their last use.
+    unsafe {
+        PssWalkMarkerFree(marker);
+        PssFreeSnapshot(process, snapshot);
+    }
+    threads
+}
+
+/// Only the end of the walk makes a complete sample. An error after a few entries must
+/// discard those entries too, since the fallback will visit the same threads again.
+fn walk_threads(mut next: impl FnMut(&mut PSS_THREAD_ENTRY) -> u32) -> Option<Vec<ThreadTime>> {
+    let mut threads = Vec::new();
+    let mut entry = PSS_THREAD_ENTRY::default();
+    loop {
+        let status = next(&mut entry);
         if status != ERROR_SUCCESS {
-            break status;
+            return (status == ERROR_NO_MORE_ITEMS).then_some(threads);
         }
         if entry.Flags & PSS_THREAD_FLAGS_TERMINATED == 0
             && let Some(thread) = read(entry.ThreadId)
         {
             threads.push(thread);
         }
-    };
-    // SAFETY: the marker and snapshot this opened, each released once after their last use.
-    unsafe {
-        PssWalkMarkerFree(marker);
-        PssFreeSnapshot(process, snapshot);
     }
-    (result == ERROR_NO_MORE_ITEMS).then_some(threads)
 }
 
 /// The fallback where a process snapshot was unavailable.
@@ -179,6 +189,19 @@ fn description(handle: HANDLE) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    #[test]
+    fn a_failed_walk_discards_the_threads_seen_so_far() {
+        let mut steps = [ERROR_SUCCESS, ERROR_ACCESS_DENIED].into_iter();
+        let sample = walk_threads(|entry| {
+            // SAFETY: takes nothing and returns this thread's ID.
+            entry.ThreadId = unsafe { GetCurrentThreadId() };
+            steps.next().unwrap()
+        });
+        assert!(sample.is_none());
+    }
 
     /// The process's own threads are read: a named one by its name, its CPU time counted.
     #[test]
@@ -192,22 +215,22 @@ mod tests {
                 for i in 0..50_000_000u64 {
                     spin = std::hint::black_box(spin.wrapping_add(i));
                 }
-                tx.send(()).unwrap();
+                // SAFETY: takes nothing and returns this thread's ID.
+                let id = unsafe { GetCurrentThreadId() };
+                tx.send(u64::from(id)).unwrap();
                 done_rx.recv().unwrap();
             })
             .unwrap();
-        rx.recv().unwrap();
+        let id = rx.recv().unwrap();
         let threads = process_threads().expect("the current process can be walked");
-        let lane = threads
-            .iter()
-            .find(|t| t.name == "reims-vgpu.graphics-lane-0x40000001")
-            .unwrap();
-        assert!(lane.cpu_ns > 0, "{threads:?}");
-        for sample in [thread_times(), toolhelp_threads()] {
-            let matches: Vec<_> = sample.iter().filter(|t| t.id == lane.id).collect();
-            assert_eq!(matches.len(), 1);
-            assert_eq!(matches[0].name, lane.name);
-            assert!(matches[0].cpu_ns >= lane.cpu_ns);
+        let mut elapsed = 0;
+        for sample in [threads, thread_times(), toolhelp_threads()] {
+            let mut matches = sample.iter().filter(|t| t.id == id);
+            let lane = matches.next().expect("the named thread is still alive");
+            assert!(matches.next().is_none());
+            assert_eq!(lane.name, "reims-vgpu.graphics-lane-0x40000001");
+            assert!(lane.cpu_ns > 0 && lane.cpu_ns >= elapsed, "{sample:?}");
+            elapsed = lane.cpu_ns;
         }
         done_tx.send(()).unwrap();
         thread.join().unwrap();

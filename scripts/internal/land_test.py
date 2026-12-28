@@ -295,6 +295,62 @@ class Fixes(FixBranch):
         self.assertEqual((helper, test), ([3, 4, 5, 6], [9, 10, 11, 12, 13, 14, 16, 17]))
 
 
+class Fork(FixBranch):
+    """A commit of QEMU's goes to its fork as the landing's last step before its own push."""
+
+    def setUp(self):
+        super().setUp()
+        self.fork, self.qemu = self.main.parent / "fork.git", self.main / "vendor/qemu"
+        self.git("init", "-q", "--bare", str(self.fork))
+        self.git("clone", "-q", str(self.fork), str(self.qemu))
+        (self.main / ".git/info/exclude").write_text("vendor\n")
+        self.first = self.qemu_commit("first")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/ours", cwd=self.qemu)
+        self.commit("The fork", {".gitmodules": f'[submodule "vendor/qemu"]\n\tpath = vendor/qemu\n\turl = {self.fork}\n'
+                                                "\tbranch = ours\n"})
+        self.move(self.first)
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+
+    def qemu_commit(self, name):
+        self.git("commit", "-q", "--allow-empty", "-m", name, cwd=self.qemu)
+        return self.git("rev-parse", "HEAD", cwd=self.qemu)
+
+    def move(self, commit):
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},vendor/qemu")
+        self.git("commit", "-q", "-m", "QEMU")
+
+    def at(self):
+        return self.git("rev-parse", "ours", cwd=self.fork)
+
+    def lands_it(self, *words, **how):
+        return self.land("--push", "--no-boot", "a test", *words, "fix", **how)
+
+    def test_the_commit_goes_there_only_once_every_leg_is_green(self):
+        new, seen = self.qemu_commit("new"), []
+        self.move(new)
+        self.during = lambda: seen.append(self.at())
+        self.assertEqual(self.lands_it(), 0)
+        self.assertEqual((seen, self.at()), ([self.first], new))
+        self.assertLess(self.said.index("is on its fork's ours"), self.said.index("landed"))
+
+    def test_a_red_leg_or_a_call_without_a_push_leaves_the_fork_as_it_was(self):
+        self.move(self.qemu_commit("new"))
+        self.commit("and the library", {LIBRARY: "// more\n"})
+        self.assertEqual(self.lands_it(legs=lambda landing, name: (name, False)), 1)
+        self.assertEqual(self.land("--no-boot", "a test", "fix"), 0)
+        self.assertEqual(self.at(), self.first)
+
+    def test_one_that_another_landing_overtook_is_refused(self):
+        self.move(self.qemu_commit("new"))
+        self.git("checkout", "-q", "-b", "theirs", self.first, cwd=self.qemu)
+        theirs = self.qemu_commit("theirs")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/ours", cwd=self.qemu)
+        with self.assertRaises(SystemExit) as end, contextlib.redirect_stderr(io.StringIO()) as said:
+            self.lands_it()
+        self.assertEqual((end.exception.code, self.runs, self.at()), (1, [], theirs))
+        self.assertIn("is not on top of its fork's ours", said.getvalue())
+
+
 class Guards(FixBranch):
     """A `:bug:` commit of product code says what keeps its kind from coming back."""
 
@@ -626,7 +682,8 @@ class Behind(Origin):
 class Scripts(Origin):
     def test_a_landings_own_scripts_ask_for_the_lints_whose_xtask_runs_their_tests(self):
         for name in ("land.py", "land_test.py", "dispatch.sh", "without-card.sh", "tidy_disk.py", "tidy_disk_test.py",
-                     "dev-env.sh", "dev_env_test.py", "mini-base.sh", "mini_base_test.py"):
+                     "dev-env.sh", "dev_env_test.py", "mini-base.sh", "mini_base_test.py", "windows-tests.sh",
+                     "windows_tests_test.py", "windows-gpu-job.sh", "test-archive.sh", "test_archive_test.py"):
             with self.subTest(name):
                 base = self.git("rev-parse", "HEAD")
                 self.commit(name, {f"scripts/internal/{name}": f"# {name}\n"})
@@ -662,6 +719,11 @@ class Place(Origin):
     def test_the_first_with_room_takes_it(self):
         self.assertEqual(self.place([99, 90, 0], [(1, 50, 5, False)]), ("n1", True))
 
+    def test_one_that_refused_is_left_out_where_there_is_another(self):
+        place = lambda *full: self.asked([0, 0, 0], [], lambda: land.place("linux", 8, self.main, full=full))[0]
+        self.assertEqual(place(["node=n0"]), ["node=n1"])
+        self.assertEqual(place(*([f"node=n{n}"] for n in range(3))), ["node=n0"])
+
     def test_where_all_are_full_the_shortest_queue_takes_it(self):
         # A lane's jobs, of a lower priority, start behind the landing's.
         queued = [(n, ram, priority, False) for n, ram, priority in ((0, 18, 5), (1, 13, 5), (2, 6, 5), (2, 6, 5), (2, 90, 3))]
@@ -676,6 +738,23 @@ class Place(Origin):
         self.assertEqual(self.place([99, 99, 0], [(0, 60, 5, False), (1, 70, 5, False), (2, 1, 5, True)]), ("n0", False))
         # But not to a lane's.
         self.assertEqual(self.place([99, 99, 0], [(0, 60, 5, False), (2, 1, 4, True)]), ("n2", True))
+
+
+class WithTheSuite(unittest.TestCase):
+    """The video crate's tests on hardware run in the jobs of tests-gpus, on the card of their vendor."""
+
+    def test_the_video_legs_go_with_the_suite_that_builds_for_them(self):
+        both = ["lints", "tests-gpus", "video-amd", "video-nvidia", "conformance"]
+        self.assertEqual(land.with_the_suite(both), ["video-amd", "video-nvidia"])
+        self.assertEqual(land.with_the_suite(["video-amd"]), [], "alone, it builds for itself")
+        with mock.patch.object(land, "git",
+                               lambda *_, **__: types.SimpleNamespace(stdout="node=a gpu=1002:1900")), \
+                mock.patch.object(land, "place", lambda *_: (["node=a"], True)):
+            line, _ = land.archive_line(land.LEGS["tests-gpus"], None, folded=["video-amd", "video-nvidia"])
+        given = [line[n + 1].partition("=") for n, word in enumerate(line) if word == "--ignored"]
+        self.assertEqual([vendor for vendor, _, _ in given], ["1002", "10de"])
+        self.assertIn("test(/^vaapi::/)", given[0][2])
+        self.assertIn("test(/^nvidia::/)", given[1][2])
 
 
 class Here(unittest.TestCase):
@@ -697,7 +776,7 @@ class Here(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def landing(self):
-        return land.Landing(self.root, self.root, types.SimpleNamespace(again=[]), "base")
+        return land.Landing(self.root, self.root, types.SimpleNamespace(again=[], priority=4), "base")
 
     def begin(self, landing, script, *mended):
         """LANDING's run of SCRIPT on a thread, and the list its exit code goes to."""
@@ -737,6 +816,19 @@ class Here(unittest.TestCase):
             for _ in range(100):  # init may take a moment to reap it
                 os.kill(int((self.root / "background").read_text()), 0)
                 time.sleep(0.05)
+
+    def test_every_job_of_a_landing_takes_its_priority(self):
+        landing = self.landing()
+        landing.options.card = []
+        landing.send = mock.Mock(side_effect=KeyboardInterrupt)  # what it was sent is all that is asked
+        landing.here = mock.Mock(return_value=(1, None))
+        with mock.patch.object(land, "git", lambda *_, **__: types.SimpleNamespace(stdout="")):
+            with self.assertRaises(KeyboardInterrupt):
+                landing.job("lints", 1, land.Leg("lints", []), land.Step("true", 1, 1), ["node=a"])
+            landing.archive("tests-gpus", land.LEGS["tests-gpus"])
+        line = landing.send.call_args.args[0]
+        self.assertEqual(line[line.index("--priority") + 1], "4")
+        self.assertIn("PRIORITY=4", landing.here.call_args.args[1])
 
     def test_a_second_call_waits_for_the_first_ones_cards_and_runs_none(self):
         script = f"echo ran >> '{self.root}/runs'; until [ -e '{self.root}/go' ]; do sleep 0.05; done"
@@ -825,6 +917,13 @@ class Here(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         return landing, lambda: landing.job("videotoolbox", 1, leg, leg.steps[0], ["macos"])[0], said, answers
+
+    def test_a_leg_refused_there_goes_to_another_machine_of_its_kind(self):
+        landing, run, said, _ = self.one_job("a runs", None)
+        with mock.patch.object(land, "place", lambda *_, full: (["node=other"], False)):
+            self.assertEqual(run(), 0)
+        self.assertEqual(said, ["videotoolbox: goes to node=other: a runs there", "videotoolbox: job a-1 (node=other)"])
+        self.assertEqual((self.root / f"{'0' * 12}-videotoolbox.on").read_text(), "node=other")
 
     def test_a_leg_waits_for_its_turn_on_a_machine_of_one_job(self):
         _, run, said, left = self.one_job("a runs", "a runs", "b waits", None)

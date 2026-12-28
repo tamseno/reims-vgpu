@@ -680,6 +680,12 @@ pub trait Host: Send + Sync + 'static {
         0
     }
 
+    /// Whether the guest's CPU is emulated: it is then sent a fast mouse's motion in fewer,
+    /// longer moves ([`PointerLink::motion`]). The same for the device's life. The default is no.
+    fn guest_cpu_emulated(&self) -> bool {
+        false
+    }
+
     /// The bytes of the host GPU's memory the device caches of deferred blocks may hold
     /// ([`RGFX_FEATURE_SURFACE_DEFERRED`]), which `DEFERRED_BUDGET_LO` and `_HI` read: the same
     /// for the device's life, so the kext's one read at its start holds, and 0 where the host
@@ -1114,6 +1120,23 @@ pub trait Host: Send + Sync + 'static {
     fn guest_bundle(&self, bundle: GuestBundle) {
         let _ = bundle;
     }
+
+    /// The guest's kext wrote `GUEST_CLOCK`: whether it `set` the guest's wall clock at a `RESUMED`
+    /// ([`Device::resumed`]), once for each. Called on the writing thread, inside the write; it
+    /// waits for nothing. The default does nothing.
+    fn guest_clock(&self, set: bool) {
+        let _ = set;
+    }
+
+    /// Whether the guest sets its wall clock itself at each `RESUMED` from now on: true where its
+    /// kext wrote [`RGFX_GUEST_CLOCK_SETS`] to `GUEST_CLOCK`, false where it wrote
+    /// [`RGFX_GUEST_CLOCK_NOT_SET`], and at each reset, whatever the last call said. Called on the
+    /// writing thread, inside the write, or on the thread of a [`Device::reset`], with no lock of the
+    /// device's held; it may wait for a lock the host holds while it calls the device, but at a
+    /// reset not for one the host holds around that. The default does nothing.
+    fn guest_sets_clock(&self, sets: bool) {
+        let _ = sets;
+    }
 }
 
 /// How long after its make a ring-0 answer given through a [`CompleteAnswer`], a [`PoolAnswer`] or
@@ -1388,6 +1411,8 @@ pub(crate) struct Shared {
     /// look at what is owed until that is no longer, so no other posts the same one again; a
     /// thread that finds it held leaves it to its holder.
     pointer_posting: Mutex<()>,
+    /// Whether the host has a touchpad whose gestures it tells ([`PointerLink::has_touchpad`]).
+    touchpad: AtomicBool,
     /// Held by the thread that posts the owed `POINTER_MOTION`s ([`Shared::post_motion`]), so
     /// they go out in their order; a thread that finds it held leaves them to its holder.
     motion_posting: Mutex<()>,
@@ -1564,6 +1589,13 @@ fn keeps_order(last: &RgfxPointerMotion, by: (i32, i32), wheel: i32) -> bool {
 /// keeps its ring's room for its answers and `VBLANK`s, however long and fast the mouse moves.
 const POINTER_POSTED_MAX: usize = 32;
 
+/// How long after a `POINTER_MOTION` a guest whose CPU is emulated ([`Host::guest_cpu_emulated`])
+/// is sent no further one for motion alone, in nanoseconds: what moves meanwhile is held and
+/// joined, 250 moves a second in place of a mouse's 1,000. macOS works through each move in several
+/// processes, which takes such a guest much CPU time (docs/graphics-kext/design.md, "A pointer for
+/// games").
+const MOTION_HOLD_NS: u64 = 4_000_000;
+
 /// The most of the time between two answers counted as time the guest answered ([`Settle`]), in
 /// nanoseconds: over a refresh at 60 Hz, which looks where the pointer stands still, and far
 /// under the settle a window asks for, so a guest that stood still for any length and answers
@@ -1657,6 +1689,11 @@ struct Pointer {
     /// another thread, full, or behind answers handed over goes at the next motion or the next
     /// refresh of any display ([`Shared::pointer_motion`]).
     motion: VecDeque<RgfxPointerMotion>,
+    /// When the last `POINTER_MOTION` was posted, on the device's clock, and its buttons.
+    motion_sent: Option<(u64, u32)>,
+    /// Whether what is owed of the motion waits for [`MOTION_HOLD_NS`] alone, not for the ring
+    /// ([`Pointer::holds_motion`]).
+    motion_held: bool,
     /// The control completion ring's count through each event of the pointer's posted and not seen
     /// taken, oldest first, about [`POINTER_POSTED_MAX`] at most.
     posted: VecDeque<u64>,
@@ -1672,6 +1709,9 @@ struct Pointer {
     /// The scrolling not posted yet, oldest first, posted after the owed motion as it is
     /// ([`Shared::scroll`]).
     scroll: VecDeque<ScrollStep>,
+    /// Where the fingers on the guest's trackpad were, not posted yet, oldest first, posted after
+    /// the owed scrolling as it is ([`Shared::touches`]).
+    touches: VecDeque<RgfxTouches>,
     /// Until when what was scrolled last may still glide or coast in the guest, on the device's
     /// clock: none once its end is sent ([`Shared::end_glide`]).
     glides_until: Option<u64>,
@@ -1777,6 +1817,48 @@ fn scroll_event(step: &ScrollStep) -> RgfxScroll {
         fine_right: step.fine.1,
     }
 }
+
+/// A finger of a gesture on the host's touchpad ([`PointerLink::touches`]), on the trackpad the
+/// guest has: its place right of the middle and above it, in 1/100 mm, within
+/// [`RGFX_TOUCH_HALF_WIDTH`] and [`RGFX_TOUCH_HALF_HEIGHT`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Touch {
+    /// Which finger it is, from its touch to its lift.
+    pub finger: u32,
+    /// Its place right of the middle.
+    pub x: i32,
+    /// Its place above the middle.
+    pub y: i32,
+}
+
+/// `fingers`, at `time_us`, as a [`RgfxTouches`]: the first [`RGFX_TOUCHES_MAX`] of them.
+fn touches_event(fingers: &[Touch], time_us: u32) -> RgfxTouches {
+    let mut event = RgfxTouches {
+        header: event_header(RGFX_EVT_TOUCHES),
+        count: fingers.len().min(RGFX_TOUCHES_MAX as usize) as u32,
+        time_us,
+        ..RgfxTouches::default()
+    };
+    for (to, from) in event.fingers.iter_mut().zip(fingers) {
+        *to = RgfxTouch {
+            finger: from.finger,
+            x: from.x.clamp(-RGFX_TOUCH_HALF_WIDTH, RGFX_TOUCH_HALF_WIDTH),
+            y: from
+                .y
+                .clamp(-RGFX_TOUCH_HALF_HEIGHT, RGFX_TOUCH_HALF_HEIGHT),
+        };
+    }
+    event
+}
+
+/// Whether `a` and `b` have the same fingers.
+fn same_fingers(a: &RgfxTouches, b: &RgfxTouches) -> bool {
+    a.fingers.map(|f| f.finger) == b.fingers.map(|f| f.finger) && a.count == b.count
+}
+
+/// How many `TOUCHES` wait for room before a later one of the same fingers takes the last's place:
+/// what the guest reads a finger's speed from.
+const TOUCHES_KEPT: usize = 8;
 
 /// How long after a notch that glides a key or a button still ends its glide
 /// ([`PointerLink::end_glide`]): past the longest a guest glides one.
@@ -1917,11 +1999,14 @@ impl Pointer {
                     looked_at: _,
                 },
             motion: _,
+            motion_sent: _,
+            motion_held: _,
             posted: _,
             stood: _,
             settle: _,
             scroll_devices,
             scroll: _,
+            touches: _,
             glides_until: _,
             fine_left: _,
         } = self;
@@ -1999,6 +2084,22 @@ impl Pointer {
             };
             !step.is_empty()
         });
+        // Each says where every finger is, so the last is all there is to know.
+        self.touches.drain(..self.touches.len().saturating_sub(1));
+    }
+
+    /// Whether the motion owed at `now` is held for more to join it: it is motion alone, with the
+    /// buttons the guest knows, nothing of it waits for the ring, and the guest was sent the last
+    /// under [`MOTION_HOLD_NS`] ago. `first` where nothing was owed before it.
+    fn holds_motion(&self, first: bool, now: u64) -> bool {
+        let (Some(motion), Some((at, buttons))) = (self.motion.front(), self.motion_sent) else {
+            return false;
+        };
+        (first || self.motion_held)
+            && self.motion.len() == 1
+            && motion.wheel == 0
+            && motion.buttons == buttons
+            && now.saturating_sub(at) < MOTION_HOLD_NS
     }
 
     /// Forgets the distances of the motion owed, for a window that let the pointer go: they were
@@ -2186,7 +2287,9 @@ impl PointerLink {
     /// [`RGFX_FEATURE_POINTER_MOTION`], it is sent `POINTER_MOTION` ([`RgfxPointerMotion`]).
     /// Waits for no other thread: motion that finds the ring held or full, or
     /// [`POINTER_POSTED_MAX`] events of the pointer's not taken yet, joins the next of the same
-    /// buttons, and goes with it, or at the next refresh. Whether the guest takes it: false,
+    /// buttons, and goes with it, or at the next refresh. So does motion alone that comes within
+    /// [`MOTION_HOLD_NS`] of the last sent, for a guest whose CPU is emulated
+    /// ([`Host::guest_cpu_emulated`]). Whether the guest takes it: false,
     /// and nothing sent, where the guest did not take the feature or is not started, and once the
     /// device has ended.
     pub fn motion(&self, dx: i32, dy: i32, wheel: i32, buttons: u32) -> bool {
@@ -2237,6 +2340,36 @@ impl PointerLink {
         self.shared
             .upgrade()
             .is_some_and(|shared| shared.scroll(step))
+    }
+
+    /// The fingers of a gesture on the host's touchpad were at `fingers` at `time_us`, on a clock of
+    /// the caller's in microseconds that may wrap, or 0 for now, or lifted where there are none: where the guest has a trackpad of its own (`SCROLL_DEVICES`), it is sent `TOUCHES`
+    /// ([`RgfxTouches`]), and macOS makes of them what it makes of any trackpad's. One that finds
+    /// the ring held or full goes at the next refresh, or a later one of the same fingers in its
+    /// place. Waits for no other thread, as [`Self::motion`]. Whether the guest takes it: false,
+    /// and nothing sent, where it has no trackpad, it is not started, and once the device has
+    /// ended; the host's own scrolling goes on then.
+    pub fn touches(&self, fingers: &[Touch], time_us: u32) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.touches(fingers, time_us))
+    }
+
+    /// The host has a touchpad whose gestures it can tell ([`Self::touches`]): a guest that can have
+    /// a trackpad of its own makes it now, or as it next starts, so that it is there for the first
+    /// gesture. Whether the device was there to be told.
+    pub fn has_touchpad(&self) -> bool {
+        self.shared
+            .upgrade()
+            .map(|shared| shared.has_touchpad())
+            .is_some()
+    }
+
+    /// Whether the guest has a trackpad of its own ([`Self::touches`]) now.
+    pub fn takes_touches(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.takes_touches())
     }
 
     /// The person pressed a key or a button: what the guest still glides of a wheel's notches, or
@@ -2963,6 +3096,7 @@ impl Device {
             answers_owed: Arc::default(),
             pointer: Mutex::new(Pointer::default()),
             pointer_posting: Mutex::new(()),
+            touchpad: AtomicBool::new(false),
             motion_posting: Mutex::new(()),
             control_done: AtomicU64::new(0),
             gate: Gate::default(),
@@ -3313,7 +3447,9 @@ impl Device {
     /// host offers and knows; `DOORBELL` with a ring's id wakes its consumer;
     /// `DOORBELL_PAGE_BIND` binds a doorbell page to a context where the driver took
     /// [`RGFX_FEATURE_DOORBELL_PAGES`]; `GUEST_BUNDLE` tells the host what the accelerator found
-    /// of its Metal bundle ([`Host::guest_bundle`]). Other values and offsets are ignored. A reset
+    /// of its Metal bundle ([`Host::guest_bundle`]), and `GUEST_CLOCK` whether the kext set its
+    /// clock ([`Host::guest_clock`]) or sets it from now on ([`Host::guest_sets_clock`]). Other
+    /// values and offsets are ignored. A reset
     /// waits for the message the control thread is taking from the ring, and for the host's settle
     /// of the GPU work committed before it
     /// ([`Host::reset_settles`]); no write waits for the host's decoder.
@@ -3326,6 +3462,16 @@ impl Device {
                 .shared
                 .host
                 .guest_bundle(GuestBundle::from_register(value)),
+            RGFX_REG_GUEST_CLOCK if value == RGFX_GUEST_CLOCK_SET => {
+                self.shared.host.guest_clock(true);
+            }
+            RGFX_REG_GUEST_CLOCK if value == RGFX_GUEST_CLOCK_NOT_SET => {
+                self.shared.host.guest_sets_clock(false);
+                self.shared.host.guest_clock(false);
+            }
+            RGFX_REG_GUEST_CLOCK if value == RGFX_GUEST_CLOCK_SETS => {
+                self.shared.host.guest_sets_clock(true);
+            }
             RGFX_REG_DRIVER_FEATURES_LO => self.shared.take_driver_features(0, value),
             RGFX_REG_DRIVER_FEATURES_HI => self.shared.take_driver_features(32, value),
             RGFX_REG_DRIVER_FEATURES_EXT => self.shared.take_driver_features_ext(value),
@@ -4659,6 +4805,8 @@ impl Shared {
         self.driver_features.store(0, Ordering::Release);
         self.driver_features_ext.store(0, Ordering::Release);
         self.stop_asked.store(0, Ordering::Release);
+        // Until the next driver says so: a guest that restarts may be another system.
+        self.host.guest_sets_clock(false);
         self.region.close_tail();
         self.version_watch.reset();
         // No page is any context's: the kext binds them again as its contexts open.
@@ -5144,21 +5292,24 @@ impl Shared {
     }
 
     /// [`PointerLink::motion`]: the motion joins the last owed `POINTER_MOTION` where that loses no
-    /// order ([`keeps_order`]), else is owed after it, and the owed go out in order. Whether the guest
-    /// takes it.
+    /// order ([`keeps_order`]), else is owed after it, and the owed go out in order. For a guest whose
+    /// CPU is emulated, motion alone may be held ([`Pointer::holds_motion`]) until the motion that
+    /// comes after [`MOTION_HOLD_NS`], a press, a release or scrolling, each of which goes after
+    /// it, or the next refresh. Whether the guest takes it.
     pub(crate) fn pointer_motion(&self, dx: i32, dy: i32, wheel: i32, buttons: u32) -> bool {
         if !self.driver_took(RGFX_FEATURE_POINTER_MOTION) || !self.started() {
             return false;
         }
         let epoch = self.epoch.load(Ordering::Acquire);
         let taken = COMPLETE.taken(&self.region);
-        {
+        let held = {
             let mut pointer = self.pointer.lock();
             let pointer = pointer.at(epoch);
             if pointer.stood.is_none_or(|(at, _)| at != taken) {
                 pointer.stood = Some((taken, now_ns()));
             }
             let owed = &mut pointer.motion;
+            let first = owed.is_empty();
             let (full, apart) = (
                 owed.len() >= MOTION_OWED_MAX,
                 owed.len() < MOTION_OWED_APART,
@@ -5184,17 +5335,27 @@ impl Shared {
                     });
                 }
             }
+            pointer.motion_held =
+                self.host.guest_cpu_emulated() && pointer.holds_motion(first, now_ns());
+            pointer.motion_held
+        };
+        if !held {
+            self.post_motion(epoch, false);
         }
-        self.post_motion(epoch, false);
         self.wake_for_pointer();
         true
     }
 
     /// [`PointerLink::end_motion`]: holds the posts of the motion, each short, so none under way
-    /// takes back a distance forgotten.
+    /// takes back a distance forgotten. Motion held for more to join it goes first: the guest did
+    /// not keep it waiting.
     pub(crate) fn end_motion(&self) {
-        let _posting = self.motion_posting.lock();
         let epoch = self.epoch.load(Ordering::Acquire);
+        let held = self.pointer.lock().at(epoch).motion_held;
+        if held {
+            self.post_motion(epoch, false);
+        }
+        let _posting = self.motion_posting.lock();
         self.pointer.lock().at(epoch).forget_owed_motion();
     }
 
@@ -5274,10 +5435,35 @@ impl Shared {
         post
     }
 
-    /// `SCROLL_DEVICES`: the guest's devices that scroll are `devices` until the next reset.
+    /// `SCROLL_DEVICES`: the guest's devices that scroll are `devices` until the next reset. Where
+    /// the host has a touchpad for the trackpad among them, the guest is told.
     pub(crate) fn scroll_devices(&self, devices: u32) {
         let epoch = self.epoch.load(Ordering::Acquire);
         self.pointer.lock().at(epoch).scroll_devices = devices;
+        if self.touchpad.load(Ordering::Acquire) {
+            self.make_trackpad(epoch);
+        }
+    }
+
+    /// [`PointerLink::has_touchpad`].
+    pub(crate) fn has_touchpad(&self) {
+        if !self.touchpad.swap(true, Ordering::AcqRel) {
+            self.make_trackpad(self.epoch.load(Ordering::Acquire));
+        }
+    }
+
+    /// Owes a guest that can make a trackpad the `TOUCHES` of no finger it makes it at, which goes at
+    /// the next refresh.
+    fn make_trackpad(&self, epoch: u64) {
+        {
+            let mut pointer = self.pointer.lock();
+            let pointer = pointer.at(epoch);
+            if pointer.scroll_devices & RGFX_SCROLL_DEVICE_TOUCHES == 0 {
+                return;
+            }
+            pointer.touches.push_back(touches_event(&[], 0));
+        }
+        self.wake_for_pointer();
     }
 
     /// [`PointerLink::scroll`]: the step joins the last owed one where the two are alike, else is
@@ -5352,6 +5538,41 @@ impl Shared {
         true
     }
 
+    /// [`PointerLink::takes_touches`].
+    pub(crate) fn takes_touches(&self) -> bool {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.started()
+            && self.pointer.lock().at(epoch).scroll_devices & RGFX_SCROLL_DEVICE_TOUCHES != 0
+    }
+
+    /// [`PointerLink::touches`]: owed after the scrolling, and gone in order after it.
+    pub(crate) fn touches(&self, fingers: &[Touch], time_us: u32) -> bool {
+        if !self.takes_touches() {
+            return false;
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let event = touches_event(fingers, time_us);
+        {
+            let mut pointer = self.pointer.lock();
+            let owed = &mut pointer.at(epoch).touches;
+            if owed.len() >= TOUCHES_KEPT
+                && let Some(last) = owed.back_mut()
+                && same_fingers(last, &event)
+            {
+                *last = event;
+            } else {
+                // Each says where every finger is: where too many wait, the last is enough.
+                if owed.len() >= MOTION_OWED_MAX {
+                    owed.clear();
+                }
+                owed.push_back(event);
+            }
+        }
+        self.post_motion(epoch, false);
+        self.wake_for_pointer();
+        true
+    }
+
     /// [`PointerLink::end_glide`]: a step that ends the glide or the coast, where one may still go
     /// on.
     pub(crate) fn end_glide(&self) {
@@ -5380,7 +5601,13 @@ impl Shared {
             return;
         };
         loop {
-            let Some(event) = self.pointer.lock().at(epoch).motion.front().copied() else {
+            let owed = {
+                let mut pointer = self.pointer.lock();
+                let pointer = pointer.at(epoch);
+                pointer.motion_held = false;
+                pointer.motion.front().copied()
+            };
+            let Some(event) = owed else {
                 self.post_scroll(epoch, wait);
                 return;
             };
@@ -5394,7 +5621,9 @@ impl Shared {
                 return;
             }
             let mut pointer = self.pointer.lock();
-            let owed = &mut pointer.at(epoch).motion;
+            let pointer = pointer.at(epoch);
+            pointer.motion_sent = Some((now_ns(), event.buttons));
+            let owed = &mut pointer.motion;
             let Some(front) = owed.front_mut() else {
                 return;
             };
@@ -5419,7 +5648,7 @@ impl Shared {
                 let mut pointer = self.pointer.lock();
                 let pointer = pointer.at(epoch);
                 let Some(step) = pointer.scroll.front().copied() else {
-                    return;
+                    break;
                 };
                 (step, pointer.scroll_devices & RGFX_SCROLL_DEVICE_GLIDE != 0)
             };
@@ -5451,6 +5680,30 @@ impl Shared {
             }
             (front.end, front.coast) = (false, false);
             if front.scrolls_nothing() {
+                owed.pop_front();
+            }
+        }
+        self.post_touches(epoch, wait);
+    }
+
+    /// Posts the `TOUCHES` owed at reset count `epoch`, oldest first, as [`Self::post_scroll`] does
+    /// the scrolling: one replaced while it was posted stays owed.
+    fn post_touches(&self, epoch: u64, wait: bool) {
+        loop {
+            let Some(event) = self.pointer.lock().at(epoch).touches.front().copied() else {
+                return;
+            };
+            if self.control_handing.load(Ordering::Acquire)
+                || !matches!(
+                    self.post_from_pointer(&sized(&event), epoch, wait),
+                    Post::Done | Post::Dropped
+                )
+            {
+                return;
+            }
+            let mut pointer = self.pointer.lock();
+            let owed = &mut pointer.at(epoch).touches;
+            if owed.front() == Some(&event) {
                 owed.pop_front();
             }
         }
@@ -5550,6 +5803,7 @@ impl Shared {
             || !pointer.motion.is_empty()
             || !pointer.scroll.is_empty()
             || pointer.settle.is_some_and(|settle| !settle.is_done())
+            || !pointer.touches.is_empty()
     }
 
     /// After a post of the window's thread: where it left a pointer's event owed, display 0's

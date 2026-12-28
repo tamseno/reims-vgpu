@@ -325,6 +325,19 @@ blocks of 0.085 s. That driver tells macOS a delay of about 2 ms, whatever the h
 macOS the real one needs a driver of ours in the guest, which we don't have yet. We don't know of a
 workaround.
 
+## A USB audio interface may not play in a VM on a Windows host
+
+On a Windows host, a USB audio interface, sound card or headset that you give a VM with
+`reims-ctl usb` can show up in macOS and then lose its sound within a moment, over and over, in every
+app. A user reported it with an interface used through UsbDk. We found and fixed one cause: while
+nothing else of the device was in use, QEMU picked up its finished sound only once a second. We
+haven't tried a real device on a Windows host, so its sound may still break up. On a Linux host, the
+one device that has played in our tests was made in software.
+
+If your device's sound breaks up, use it through Windows instead: take it back with `reims-ctl usb
+VM --remove DEVICE`, choose it as Windows' sound output, and play through the VM's own sound device.
+That sound comes later ([Sound comes after video](#sound-comes-after-video)).
+
 ## A recording made in a VM on a busy computer has short gaps
 
 When all of your computer's processors are busy, as during a large build, what an app in a macOS VM
@@ -740,6 +753,15 @@ Terminal:
 log show --last boot --predicate 'eventMessage CONTAINS "makes no buffer over"'
 ```
 
+The host's memory can run short too. Where a program lays a buffer over a file it reads, as many a
+language model's weights are, QEMU keeps a copy of the buffer in the host's memory, on top of the
+VM's RAM. A buffer of 16 MB or more isn't made where its copy would leave the host less than 2 GB
+and a sixteenth of its memory. Nor is it where the VM's GPU would have less than 1 GB left of what
+it may use of the host's memory, which is at most as much as the VM's RAM. The VM's log then has a
+line with `gets no buffer`, which says how much the host or the VM's GPU had left. If it names the
+host, close programs on the host or give the VM less memory. If it names the VM's GPU, give the VM
+more memory. Then start the program again.
+
 ## Preview and Quick Look quit when they show a 3D model on an Apple silicon guest
 
 On an Apple silicon (arm64) guest running macOS 27, opening a 3D model, such as a `.usdz` file, in
@@ -754,8 +776,7 @@ shows 3D models there.
 With an AMD or Intel GPU, a render with Cycles on the graphics card in Blender 3.6 waits for ever
 instead of starting. This happens with the nightly builds from December 25 to December 28, and with
 the weekly release of December 28 (2026-12-28.5b25cbd). The weekly release of December 22 doesn't
-have the problem. With an NVIDIA GPU you won't see it, because Blender 3.6 renders on the processor
-there.
+have the problem. We haven't tried those builds with an NVIDIA GPU, so you may see it there too.
 
 Until it's fixed, render on the processor: in Blender's Render Properties, set "Device" to "CPU".
 We're testing a fix.
@@ -979,6 +1000,14 @@ once (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac). The point
 until macOS shows its cursor again, which it does when the recording or share stops, even if you
 switch to another window and back meanwhile.
 
+## A very fast mouse can turn a game's camera further in an emulated VM
+
+When a game holds the pointer in a VM whose CPU is emulated, such as an Apple silicon VM on an x86-64
+host, macOS gets a very fast mouse's movement in at most about 250 steps a second. macOS moves the
+pointer further for a larger step, so with a mouse that reports 1000 times a second the camera may
+turn up to about twice as far for the same movement. Without this, clicks in a game reached our test VM
+up to 18 seconds late. If the camera turns too far, lower the mouse sensitivity in the game.
+
 ## A very large pointer stops growing on an Intel Mac guest at a 2x size
 
 On an Intel (x86-64) macOS guest at a 2x (HiDPI) display size, macOS's pointer grows to about twice
@@ -991,28 +1020,38 @@ macOS 26.7.2, at 3840x2160 for 2x and at 1920x1080 for 1x.
 On an Apple silicon guest the pointer grows to its full size at 2x too, as macOS draws a large one
 itself. We checked that on macOS 27.3, at 3840x2160.
 
-## Touchpad gestures don't reach Intel Mac guests from every host
+## Touchpad gestures don't reach the guest from every host
 
-In an x86-64 macOS guest, a touchpad on your host scrolls by as far as your fingers move. On Linux
-under Wayland, and in an X11 session whose touchpad uses the libinput driver, the guest also learns
-when a swipe begins and ends, so pages stretch past their edge and spring back, and they coast on
-when you lift your fingers. We haven't tried the X11 part with a real touchpad yet. With another X11
-touchpad driver, and where the VM's window goes through XWayland, scrolling stops as you lift your
-fingers. Windows coasts by itself, but the guest sees that as more scrolling. In those three cases,
-pages stop at their edge.
+On Windows 11, a precision touchpad's two-finger gestures reach a macOS guest as they would
+from a Mac's own trackpad: pages stretch and coast, you zoom by pinching and turn by twisting, and a
+sideways swipe goes back and forward in Safari. The guest's Trackpad settings apply. While
+the VM's window has the keyboard, gestures of three and four fingers go to macOS too, for Mission
+Control and spaces; press Ctrl+Alt+Win and they are Windows' again, like its shortcuts. This needs a
+Windows 11 with Microsoft's touchpad calls for apps. We checked it on 26H2, with touchpad input that
+Windows can simulate, not yet with a real touchpad. On an older Windows a touchpad only scrolls the
+guest, and pages stop at their edge.
 
-An Apple silicon (arm64) guest on a Linux host, Wayland included, learns only how far your fingers
-move: when you lift them, scrolling stops at once, and pages don't stretch past their edge. On a Mac
-host it coasts and stretches.
+On Linux, a touchpad scrolls an x86-64 guest by as far as your fingers move. Under Wayland, and in an
+X11 session whose touchpad uses the libinput driver, the guest also learns when a swipe begins and
+ends, so pages stretch past their edge and spring back, and they coast on when you lift your fingers.
+We haven't tried the X11 part with a real touchpad yet. With another X11 touchpad driver, and where
+the VM's window goes through XWayland, scrolling stops as you lift your fingers, and pages stop at
+their edge. Pinching zooms under Wayland and on an X server that reports it, once you've scrolled or
+pinched over the window since the guest started; we haven't tried that with a real touchpad yet. Swiping
+sideways scrolls sideways but doesn't go back or forward in Safari or Chrome: use the browser's
+buttons, or Command-[ and Command-].
 
-In the same three cases, the VM's window tells a touchpad from a mouse wheel by its steps: a wheel
-turns by whole lines, and fingers move by parts of one. If every step of a swipe is a whole number
-of lines, the guest takes it for a wheel and speeds it up, so the page goes much further than your
-fingers. Most swipes have a step that isn't, and scroll as they should.
+An Apple silicon (arm64) guest on a Linux host zooms by a pinch the same way, but of a swipe it learns
+only how far your fingers move, under Wayland too: when you lift them, scrolling stops at once, and
+pages don't stretch past their edge. On a Mac host it coasts and stretches, and you zoom by pinching
+and turn by twisting, and a sideways swipe goes back and forward in Safari, once two fingers have
+rested on the trackpad over the window since the guest started. We haven't tried the Mac's pinch, twist
+and sideways swipe with a real trackpad yet.
 
-On any host, swiping sideways scrolls sideways, but doesn't go back or forward in Safari or Chrome.
-Both ask macOS how far a swipe has come, and for the guest's scrolling device macOS doesn't follow
-the fingers as it does on a real trackpad. Use the browser's buttons, or Command-[ and Command-].
+Where the guest learns no more than the distance, the VM's window tells a touchpad from a mouse wheel
+by its steps: a wheel turns by whole lines, and fingers move by parts of one. If every step of a swipe
+is a whole number of lines, the guest takes it for a wheel and speeds it up, so the page goes much
+further than your fingers. Most swipes have a step that isn't, and scroll as they should.
 
 ## Boot arguments and `csrutil` changes don't last on an Intel Mac guest
 
@@ -1191,8 +1230,9 @@ disk in the folder it deletes, and that disk would be lost.
 
 ## Some VMs can't be suspended
 
-`reims-ctl suspend` works for Intel Mac guests on Linux, with KVM and an AMD or Intel GPU. Where it
-can't save a VM it says why, and the VM runs on as it was. These are the usual cases:
+`reims-ctl suspend` works on Linux with an AMD or Intel GPU: for Intel Mac guests with KVM, and for
+arm64 guests on an x86-64 computer, which emulates their CPU. Where it can't save a VM it says why,
+and the VM runs on as it was. These are the usual cases:
 
 - **An NVIDIA GPU.** Its driver can't give a VM its graphics memory back where it was.
 - **An app is recording or playing a video that a suspend can't save.** A video that plays or is

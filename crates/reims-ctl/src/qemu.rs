@@ -110,11 +110,12 @@
 //! x86-64 VM's below by `-global` (the machine makes the controller itself), and its `uuid` is the
 //! VM's ECID, which the tickets of its macOS are bound to. It runs on HVF on a Mac, with the GIC in the kernel, on
 //! KVM on arm64 Linux, and on TCG, a thread for each vCPU, on x86-64 ([`Profile::accel_arg`]),
-//! where its CPU has no pointer authentication to protect it ([`Profile::emulated_cpu`]). On
+//! where its CPU has no pointer authentication to protect it ([`Profile::emulated_cpu`]),
+//! unless the QEMU has an accelerator of its own for such a VM ([`crate::engine`]). On
 //! Linux its RAM is a shared memfd allocated whole as QEMU starts, and on Windows a
 //! pagefile-backed section committed whole then, both as the x86-64 machine's.
 //! On a Linux host it takes the host's USB devices as an x86-64 VM does, on that controller's
-//! bus (usb.rs); it takes no host disk and no VMware SVGA. With audio on, under KVM and HVF,
+//! bus (usb.rs); it takes no host disk and no VMware SVGA. With audio on, under all but TCG,
 //! it has the same two virtio sound devices as an x86-64 VM, after the GPU, where QEMU puts them,
 //! and no HDA: arm64 macOS's AppleVirtIOSound drives them, on vendor/qemu's `virtio-sound-pci`
 //! whose capabilities vmapple links in address order, without which macOS 27's virtio transport
@@ -202,6 +203,12 @@ pub struct Ctx {
     /// ([`crate::create::cpu_layout`]).
     pub host_cores: Option<crate::create::HostCores>,
     pub qemu: PathBuf,
+    /// The accelerator of that QEMU's own that runs an arm64 VM on an x86-64 host, where it has one
+    /// ([`crate::engine::found`]).
+    pub engine: Option<String>,
+    /// Whether an arm64 VM's tablet holds moves of the pointer ([`TABLET_HOLD_US`]): where its CPU
+    /// is emulated ([`crate::engine::emulated`]) and QEMU's tablet can.
+    pub tablet_holds: bool,
     /// The audio backend for a VM that names none, decided at the start from what answers on the
     /// host then ([`crate::install::default_audio_backend`]); `none`, never read, for a VM that
     /// names one or has audio off.
@@ -930,6 +937,18 @@ fn host_disks(vm: &Vm, ctx: &Ctx, push: &mut impl FnMut(&[&str])) -> Result<()> 
     Ok(())
 }
 
+/// The pointer vmapple gives its guest, and its property for how long after the guest's last read of
+/// it a move with nothing behind it waits for the next ones, in microseconds.
+pub const TABLET: &str = "usb-vmapple-tablet";
+pub const TABLET_HOLD: &str = "move-hold-us";
+
+/// What [`TABLET_HOLD`] is for a VM whose CPU is emulated. macOS works through each move in several
+/// processes, and a fast mouse makes 1000 a second, which costs an emulated guest frames. With this
+/// it has at most 250, more than a display of 120 Hz shows. A press, a release or a scroll step is
+/// never held. A guest on the host's own CPU keeps every move: on HVF it had 935 to 999 of 1000 a
+/// second, and nothing to gain (measured, December 2026).
+const TABLET_HOLD_US: u32 = 4000;
+
 /// The name of the block node of an arm64 VM's qcow2 disk, which the firmware's drive reads through.
 const ROOT_NODE: &str = "root-disk";
 
@@ -953,9 +972,14 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     }
     let mem = format!("{}M", c.memory_mib);
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
-    push(&["-accel", c.profile.accel_arg(ctx.host)]);
-    if let Some(cpu) = c.profile.emulated_cpu(ctx.host) {
-        push(&["-cpu", cpu]);
+    // An accelerator of QEMU's own has the processor it runs the guest on, so the VM names none.
+    if let Some(engine) = &ctx.engine {
+        push(&["-accel", engine]);
+    } else {
+        push(&["-accel", c.profile.accel_arg(ctx.host)]);
+        if let Some(cpu) = c.profile.emulated_cpu(ctx.host) {
+            push(&["-cpu", cpu]);
+        }
     }
     let mut machine = format!("vmapple,uuid=0x{:016x}", v.ecid);
     let ram = ram(c, &mem, ctx);
@@ -1032,9 +1056,13 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
                 .map_or(String::new(), |r| format!(",resolution={}", opt(&r)))
         ),
     ]);
-    if has_sound(vm, ctx.host) {
+    if has_sound(vm, ctx.host, ctx.engine.as_deref()) {
         let sound = virtio_sound(vm, ctx, None);
         push(&sound.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    if ctx.tablet_holds {
+        let hold = format!("{TABLET}.{TABLET_HOLD}={TABLET_HOLD_US}");
+        push(&["-global", &hold]);
     }
     // On Linux, which alone gives it USB devices, the machine's own xHCI controller's ports, with
     // the keyboard and the tablet on the first two (hw/vmapple/vmapple.c), and the host's USB
@@ -1466,20 +1494,22 @@ pub fn refused_note(log: &str) -> Option<String> {
 }
 
 /// Whether `vm` started on `host` has sound devices: with audio on, an x86-64 VM does, and an
-/// arm64 VM under KVM and HVF (the module doc).
-pub fn has_sound(vm: &Vm, host: Host) -> bool {
-    vm.config.audio.enabled && silent(vm.config.profile, host).is_none()
+/// arm64 VM where its CPU isn't emulated (the module doc). `engine` is the accelerator of QEMU's
+/// own that runs it, if one does.
+pub fn has_sound(vm: &Vm, host: Host, engine: Option<&str>) -> bool {
+    vm.config.audio.enabled && silent(vm.config.profile, host, engine).is_none()
 }
 
-/// Why a VM of `profile` has no sound devices on `host`, whatever its audio setting.
-pub fn silent(profile: Profile, host: Host) -> Option<&'static str> {
-    (profile != Profile::Q35X86_64 && profile.accel(host) == "tcg")
+/// Why a VM of `profile`, run by QEMU's own accelerator `engine` or by none, has no sound devices
+/// on `host`, whatever its audio setting.
+pub fn silent(profile: Profile, host: Host, engine: Option<&str>) -> Option<&'static str> {
+    crate::engine::emulated(profile, host, engine)
         .then_some("an arm64 VM has sound only on a Mac or an arm64 Linux host")
 }
 
 /// What a VM of `profile` lacks of its sound on `host`, and why, as its create says it.
-pub fn lacks_sound(profile: Profile, host: Host) -> Option<String> {
-    silent(profile, host).map(|why| format!("no sound: {why}"))
+pub fn lacks_sound(profile: Profile, host: Host, engine: Option<&str>) -> Option<String> {
+    silent(profile, host, engine).map(|why| format!("no sound: {why}"))
 }
 
 /// What a start says where its VM names no audio backend and `chosen`, the default, is `none`
@@ -1567,10 +1597,10 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     push(&["-display", if qemu_window { "gtk" } else { "none" }]);
     // At an arm64 VM's first boot the guest's kernel writes its console to the serial port
     // (crate::prebuilt), which goes nowhere: a report takes every log of the VM's
-    // (crate::logs::bundle). Where QEMU emulates the CPU it goes to a buffer in QEMU's memory,
-    // which the start reads for the crash that boot can meet there (crate::first_boot).
+    // (crate::logs::bundle). Where the host's CPU doesn't run the VM it goes to a buffer in QEMU's
+    // memory, which the start reads for the crash that boot can meet there (crate::first_boot).
     let first_boot = c.profile == Profile::VmappleArm64 && crate::first_boot::left(vm);
-    if first_boot && crate::first_boot::emulated(vm, ctx.host) {
+    if first_boot && crate::first_boot::reads_console(vm, ctx.host) {
         let (id, size) = (crate::first_boot::CONSOLE, crate::first_boot::CONSOLE_SIZE);
         push(&["-chardev", &format!("ringbuf,id={id},size={size}")]);
         push(&["-serial", &format!("chardev:{id}")]);
@@ -1936,6 +1966,8 @@ pub(crate) mod tests {
             host_cpus: 16,
             host_cores: None,
             qemu: "/q/bin/qemu".into(),
+            engine: None,
+            tablet_holds: false,
             audio_backend: "pipewire".into(),
             sound: crate::os::SoundDevices {
                 output: true,
@@ -1974,7 +2006,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn arm64_vm() -> Vm {
+    pub(crate) fn arm64_vm() -> Vm {
         let mut vm = q35_vm();
         let c = &mut vm.config;
         c.profile = Profile::VmappleArm64;
@@ -2234,6 +2266,25 @@ pub(crate) mod tests {
             true,
         );
         assert_eq!(unix_paths(&inv.args), want);
+    }
+
+    /// The tablet of a VM whose CPU is emulated holds moves, and that alone is added to its command
+    /// line: any other VM's has not a word of it.
+    #[test]
+    fn an_emulated_vms_tablet_holds_moves() {
+        let args = |tablet_holds| {
+            let ctx = Ctx {
+                tablet_holds,
+                ..arm64_ctx(linux())
+            };
+            invocation(&arm64_vm(), &ctx).unwrap().args
+        };
+        let hold = ["-global", "usb-vmapple-tablet.move-hold-us=4000"];
+        let (mut held, plain) = (args(true), args(false));
+        let at = held.windows(2).position(|w| w == hold).unwrap();
+        held.drain(at..at + 2);
+        assert_eq!(held, plain);
+        assert!(!plain.iter().any(|a| a.contains("move-hold")), "{plain:?}");
     }
 
     /// An arm64 VM's saved serial number reaches QEMU once, beside the machine. With none saved,
@@ -4441,14 +4492,42 @@ pub(crate) mod tests {
             arch: Arch::Aarch64,
         };
         let mut vm = q35_vm();
-        assert!(has_sound(&vm, linux()));
+        assert!(has_sound(&vm, linux(), None));
         vm.config.audio.enabled = false;
-        assert!(!has_sound(&vm, linux()));
+        assert!(!has_sound(&vm, linux(), None));
         let mut vm = arm64_vm();
         vm.config.audio.enabled = true;
-        assert!(has_sound(&vm, arm_linux));
-        assert!(has_sound(&vm, mac()));
-        assert!(!has_sound(&vm, linux()));
+        assert!(has_sound(&vm, arm_linux, None));
+        assert!(has_sound(&vm, mac(), None));
+        assert!(!has_sound(&vm, linux(), None));
+    }
+
+    /// An arm64 VM on an x86-64 host runs on the accelerator of QEMU's own where it has one
+    /// ([`crate::engine`]), on its own processor, with the sound devices of a VM that isn't
+    /// emulated, whose ids other programs go by, `audio` and `audioin`.
+    #[test]
+    fn an_accelerator_of_qemus_own_takes_tcgs_place() {
+        let mut vm = arm64_vm();
+        vm.config.audio.enabled = true;
+        let args = |engine: Option<&str>| {
+            let ctx = Ctx {
+                engine: engine.map(String::from),
+                ..arm64_ctx(linux())
+            };
+            invocation(&vm, &ctx).unwrap().args
+        };
+        let count = |args: &[String], what: &str| args.iter().filter(|a| a.contains(what)).count();
+        let own = args(Some("swift"));
+        assert!(has(&own, &["-accel", "swift"]), "{own:?}");
+        assert_eq!(count(&own, "-accel"), 1);
+        assert_eq!(count(&own, "-cpu"), 0, "{own:?}");
+        for id in ["virtio-sound-pci,id=audio,", "virtio-sound-pci,id=audioin,"] {
+            assert_eq!(count(&own, id), 1, "{own:?}");
+        }
+        let tcg = args(None);
+        assert!(has(&tcg, &["-accel", "tcg,thread=multi"]), "{tcg:?}");
+        assert!(has(&tcg, &["-cpu", "max,pauth-null=on"]), "{tcg:?}");
+        assert_eq!(count(&tcg, "virtio-sound-pci"), 0, "{tcg:?}");
     }
 
     /// A start whose QEMU found PipeWire with no output device says so in one line, and one whose
@@ -4504,11 +4583,11 @@ pub(crate) mod tests {
         arm.config.audio.enabled = false;
         assert_eq!(said(&arm, mac()), "off");
 
-        let lacks = |host| lacks_sound(Profile::VmappleArm64, host);
+        let lacks = |host| lacks_sound(Profile::VmappleArm64, host, None);
         assert_eq!(lacks(linux()).unwrap(), none.replacen("off", "no sound", 1));
         assert_eq!(lacks(mac()), None);
         assert_eq!(lacks(arm_linux), None);
-        assert_eq!(lacks_sound(Profile::Q35X86_64, linux()), None);
+        assert_eq!(lacks_sound(Profile::Q35X86_64, linux(), None), None);
     }
 
     /// A disk on NVMe is on a controller of its own at slot 10, and a qcow2 version 3 image takes

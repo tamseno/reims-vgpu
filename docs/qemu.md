@@ -544,9 +544,8 @@ is its transport:
   without the device has nothing that sets it, so its counter counts a pause.
   When suspend comes to Windows hosts, `whpx_cpu_update_state` has to stop the
   guest's time (`WHvSuspendPartitionTime`) at every stop, not only at one for a
-  disk. This does not carry over to an arm64 guest: macOS there takes its time of
-  day from the counter alone, so a counter that stood still would leave the clock
-  behind for good.
+  disk. An arm64 guest's counter has a rule of its own ("arm64 guests: the
+  clock").
 - **The machine:** macOS places every 64-bit prefetchable BAR below 4 GiB,
   where a 1 GiB BAR needs the window to start at or below 0x4000_0000. So a
   q35 machine with the device keeps at most 1 GiB of the guest's RAM below
@@ -2319,6 +2318,25 @@ stalled for the call's length whenever another endpoint of the device was
 streaming. macOS also sends Set Latency Tolerance Value around each stream,
 which `qemu-xhci` carries out.
 
+macOS numbers the bus's frames by the controller's frame counter (MFINDEX, 14
+bits, 2.048 s) and the events of its wraps. It allows for an event it hasn't
+handled yet only while the counter is below 16 (**read from code**). So
+`qemu-xhci` posts a wrap's event before a read shows the wrapped count, and
+after one that came late holds the count a read gives below 16 for a
+millisecond (`/xhci/pci/mfindex-wrap` in tests/qtest/usb-hcd-xhci-test.c).
+Until 2026-12-28 the event came as late as the main loop was, and macOS took
+the frame for one of two seconds ago. **Measured** in a 26.7.2 guest with
+`usb-audio` and that event 5 ms late on purpose: 3 of 12 streams of 10 s lost
+45 to 57 % of their sound, with gaps of up to 2.5 s; with the mend none of 33
+lost more than 10 %.
+
+A vCPU reads that counter without the BQL, which the main loop can hold for
+milliseconds. It takes the BQL only where a wrap's event is due and not posted
+yet (`/xhci/pci/mfindex-wrap/vcpu`, a real vCPU that reads it without pause).
+**Measured**: no gain. In a 26.7.2 guest with `usb-audio`, macOS's
+"USBFrameTimeCorrelater preemption limit exceeded", which it logs where such a
+read takes it more than 80 µs, came no less often with this than without.
+
 **A USB camera.** macOS queues an isochronous TD that crosses a page as an
 Isoch TRB with ISP and Chain, then a Normal TRB with ISP and IOC, and waits for
 the Normal TRB's event after a short packet. `qemu-xhci` posts both
@@ -2424,6 +2442,19 @@ and reims-ctl's (`crates/reims-ctl/src/usb/windows.rs`):
 - QEMU asks libusb for UsbDk at every start. Where UsbDk is not installed,
   libusb's WinUSB backend opens only a device whose Windows driver is
   WinUSB, libusbK or libusb0 (Zadig gives a device one).
+- libusb has no file descriptors on Windows for the main loop to watch, so a
+  timer has it look for the transfers that are done (`usb_host_poll`): each
+  millisecond while any device has a transfer in flight, isochronous ones
+  among them, and each second otherwise. Until 2026-12-28 isochronous ones
+  did not count. A stream whose device had no other transfer in flight was
+  looked at each second, while its buffers hold 16 ms (128 packets, 8 a
+  millisecond). A user's USB audio interface failed within 100 ms of each
+  start in a 26.7.5 guest: that this was the cause is **inferred**, not
+  shown. **Tested** with a stand-in for libusb without descriptors
+  (`/xhci/pci/usb-host/iso-polled` in tests/qtest/usb-hcd-xhci-test.c).
+  **Measured** on a Windows host on 2026-12-28 with no guest running: a look
+  each millisecond takes 5 % of one processor thread, one each second 2 %. A
+  QEMU with no `usb-host` device has no such timer.
 - reims-ctl lists the devices through QEMU's own `libusb-1.0.dll`, beside
   QEMU's binary, as QEMU asks for them. With no QEMU installed, or no libusb
   beside it, it lists none, and says so. Names and drivers come from
@@ -2453,8 +2484,9 @@ QEMU could open, and named the disk Windows ran from on one of them, and
 `usb --add` and a start refused that one.
 
 **Unknown**: a device in a guest through `usb-host` on a Windows host,
-through WinUSB or UsbDk: none has been given one, and UsbDk has not been
-installed on a Windows host of ours.
+through WinUSB or UsbDk: none of ours has been given one, and UsbDk has not
+been installed on a Windows host of ours. A user gave one a USB audio
+interface through UsbDk: macOS listed it and its MIDI worked.
 ### x86-64 macOS guests: sleep
 
 Give an x86-64 macOS guest no ACPI S3:
@@ -2550,6 +2582,18 @@ default output and system output, and one with 2 input channels, the default
 input. macOS 26 for x86-64 ships no Intel HDA driver, so
 the codec plays the chime alone. `AppleUSBAudio`, which macOS does ship,
 drives a `usb-audio` device on the xHCI controller, output only.
+
+**A USB sound card's volume.** No VM of reims-ctl's has a `usb-audio` device.
+Its volume goes from -48 to 0 dB, over which macOS spreads its slider, and a
+level plays at the decibels the guest set (`/xhci/pci/usb-audio/volume` in
+tests/qtest/usb-hcd-xhci-test.c). **Measured** in a 26.7.2 guest: a quarter of
+the slider plays 24 dB under the full volume, as on the virtio device. With
+upstream's range, -128 to 8 dB played as a linear scale, it was 6 dB under.
+
+A VM with a `usb-audio` device can be suspended while it plays: the stream,
+the volume and the mute come back with it (`/xhci/pci/usb-audio/save`;
+**measured** in the same guest, whose player went on by itself). The up to
+32 ms of sound that wait in the device are lost.
 
 **A VM needs an output device.** Without one, a Media Source stream with an
 audio track fails in Safari with `MEDIA_ERR_DECODE` within 0.1 s of its first
@@ -4006,7 +4050,61 @@ with other jobs: with and without signing SSH answered after 145 to 340 s.
 A saved state of QEMU's says how its guest's pointers were signed, and a QEMU
 that loads it goes on that way; one from before the property refuses a state
 saved with it (`VM subsection 'cpu/pauth-null' in 'cpu' does not exist`).
-reims-ctl suspends no arm64 VM.
+reims-ctl keeps the QEMU a VM was suspended on until its next boot.
+
+### arm64 guests: the clock
+
+The guest's counter runs at 24 MHz, as on Apple silicon. Under HVF and KVM it is
+the CPU's own. Under TCG vendor/qemu works it out from the VM's clock as the
+exact product with the frequency (`target/arm/gtimer-count.h`). Upstream QEMU
+divides by a period in whole nanoseconds, 41 for 41.67, which makes the guest's
+clock 1.6 % fast. The timers are set in nanoseconds, for the first one at which
+the counter has reached a timer's value.
+
+**Measured** with macOS 26.6.2 on an x86-64 host, network time off, the guest's
+clock against the host's over ten minutes: 1.6260 % fast (9.8 s) with upstream's
+way, and within 1 ms with this one, one boot each. A display link over a window
+that changes at each refresh saw 59.05 refreshes a second of the guest's clock
+before, and 60.01 after, for a display of 60 Hz.
+
+QEMU's `qtest/arm-gtimer-test` holds the counter against the machine's real time
+clock over an hour, and `unit/test-arm-gtimer` holds the arithmetic.
+
+**Over a stop** the counter stands still for a guest whose kext said that it
+sets its clock itself ([graphics-kext/design.md](graphics-kext/design.md), "The
+resume"), under every accelerator. For any other guest it counts the stop under
+HVF and KVM, as nothing else would put that guest's clock right, and stands still
+under TCG, where the clock is then behind. A loaded VM's counter goes on from the
+save. `qtest/vmapple-save-test` holds this for both kinds of guest, over a stop,
+a reset and a save, on the accelerators the host has.
+
+**Where the host sleeps** with the VM running, the counter of a guest that sets
+its clock stands still under HVF, and under TCG on Linux. HVF moves any other
+guest's on by the sleep. Under KVM the host's counter runs on through the sleep,
+so the guest's clock is right, but its waits have aged by the sleep. TCG on a Mac
+is the same, and on Windows where the performance counter counts the sleep. (Read
+from the code: no host was put to sleep for it.)
+
+### arm64 guests: a fast mouse
+
+A mouse that reports 1000 times a second gives the guest as many moves, and
+macOS works through each in several processes. That costs an emulated guest
+frames. So reims-ctl gives an emulated VM
+`-global usb-vmapple-tablet.move-hold-us=4000`: a move with nothing behind it
+waits until 4 ms after the guest's last read, and the moves that come meanwhile
+join it, so the guest has at most 250 a second. A press, a release and a scroll
+step are never held. reims-ctl asks QEMU for the property first
+(`runtime::tablet_holds`), as one without it would end at its start.
+
+While a game holds the pointer, the moves come from the device's own mouse, and
+the library joins them alike for a guest under TCG
+([graphics-kext/design.md](graphics-kext/design.md), "A pointer for games").
+
+A guest on the host's own CPU keeps every move. **Measured** under HVF with
+macOS 26.6.2, 1000 moves a second sent over QMP: without the hold the guest had
+935 to 999 a second, and at least 99.87 % of a 120 Hz display's refreshes would
+have shown a new place. With it the guest had 230 to 231, with as many
+refreshes: nothing gained, and each place is up to 4 ms older.
 
 ### arm64 guests: waiting for a lock
 

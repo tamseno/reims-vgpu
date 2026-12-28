@@ -259,6 +259,9 @@ counts! {
     "rt-allocation-retries" allocation_retries, degrades;
     "rt-allocation-retries-made" allocation_retries_made;
     "rt-ring-spills" ring_spills, degrades;
+    // Rising with `rt-idle-frees-over-bound`: blocks a program takes and returns again and again,
+    // each let go of between.
+    "rt-shared-remade-after-frees" shared_remade_after_frees;
     "rt-private-remade-after-frees" private_remade_after_frees;
     "rt-submit-barriers" submit_barriers;
     "rt-managed-over-releases" managed_over_releases;
@@ -291,6 +294,9 @@ counts! {
     "rt-heap-moves" heap_moves;
     "rt-home-moves" home_moves;
     "rt-attachment-loop-reads" attachment_loop_reads;
+    // The render targets a pass read that an earlier pass had left ready for it: each is two
+    // layout moves of a whole image that were not made.
+    "rt-feedback-layouts-found" feedback_layouts_found;
     "rt-attachment-in-place-reads" attachment_in_place_reads;
     "rt-in-pass-barriers" in_pass_barriers;
     // The passes whose first draw waits for the GPU work before them at the pass's start, by why
@@ -1248,25 +1254,20 @@ fn device_line(
         .join("\t")
 }
 
-/// What a host whose GPU shares its memory keeps of it for itself, beside a sixteenth of it, past a
-/// VM's RAM and what the VM's device holds ([`limit_beside_the_guest`]).
-const HOST_S_OWN: u64 = 2 << 30;
-
 /// The least of the host's memory a device whose GPU shares it may hold for a guest of as much RAM
 /// ([`limit_beside_the_guest`]): past the most a guest's work was seen to hold, 3.19 GiB, in
 /// Geekbench's OpenCL run.
 const DEVICE_S_LEAST: u64 = 13 << 28;
 
 /// The most memory a device whose GPU shares the host's `host` bytes may hold for a guest of
-/// `guest_ram` bytes: what the guest's RAM, [`HOST_S_OWN`] and a sixteenth of the host's leave, in
+/// `guest_ram` bytes: what the guest's RAM and the host's own ([`crate::os::kept_for_host`]) leave, in
 /// whole MiB, at least [`DEVICE_S_LEAST`], and at most the guest's RAM. On a host of 16 GiB a guest of 8 has 5.
 /// The guest's RAM where the OS does not say what the host has. All the device holds counts there,
 /// its Private memory and textures too (rt's `DeviceOptions::host_memory_limit`).
 fn limit_beside_the_guest(guest_ram: u64, host: Option<u64>) -> u64 {
     host.map_or(guest_ram, |host| {
-        let left = (host.saturating_sub(guest_ram))
-            .saturating_sub(HOST_S_OWN)
-            .saturating_sub(host >> 4);
+        let left =
+            (host.saturating_sub(guest_ram)).saturating_sub(crate::os::kept_for_host(Some(host)));
         (left >> 20 << 20).max(DEVICE_S_LEAST).min(guest_ram)
     })
 }
@@ -3342,6 +3343,19 @@ mod tests {
         let mut places = OVER_ROWS.each_ref().map(|row| row.cause.index());
         places.sort_unstable();
         assert_eq!(places, rt::OverCause::ALL.map(rt::OverCause::index));
+    }
+
+    /// rt's allocations made again after an idle free of their length count by class, so a counts
+    /// line tells a program's Shared blocks let go of between its takes from its Private ones.
+    #[test]
+    fn the_remakes_after_idle_frees_count_by_class() {
+        let mut m = rt::Metrics::default();
+        m.shared_remade_after_frees = 3;
+        m.private_remade_after_frees = 4;
+        let now = folded_counts(&m);
+        let of = |code: &str| (now.iter()).find(|f| f.code == code).map(|f| f.now);
+        assert_eq!(of("rt-shared-remade-after-frees"), Some(3));
+        assert_eq!(of("rt-private-remade-after-frees"), Some(4));
     }
 
     /// The figures rt answers as a row of fields go to the codes of their row in its order

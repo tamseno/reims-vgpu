@@ -35,6 +35,12 @@
 # test job that fails says so in its last lines, naming the base, for a run again with MINIBASE=0
 # to tell a seed's fault from a compile error.
 #
+# The base renews itself. A run of every crate at a commit of development, as origin has it, publishes
+# its workspace as the next base once its tests ended, whatever they found, as the build has passed; it is
+# held for 24 hours, the longest that potluck holds, and the base before it for 30 minutes more, for a
+# job that still copies it. Any other run holds the base it started from for another 24 hours. A run
+# whose build found no base to start from says why in its last line.
+#
 # Environment: PRIORITY (the jobs' potluck priority, default 4), LANE (their `lane` label, default
 # windows-tests), BUILD_RAM and TEST_RAM (GiB each job reserves, its commit charge's limit on
 # Windows: default 12 for the build, and 26 for the tests, or 8 where NEXTEST-ARGS have a filter,
@@ -63,7 +69,8 @@
 # (job 167044), so they reserve 8 and leave the machine's memory to other jobs. A filter that keeps
 # most of the tests needs TEST_RAM=26.
 #
-# In a job, on Windows, it runs as `windows-tests.sh --job build|test|ctl [-p PACKAGE]... [-- ARGS]`.
+# In a job, on Windows, it runs as `windows-tests.sh --job build|test|ctl [--publish] [-p PACKAGE]...
+# [-- ARGS]`.
 set -u
 
 node=homelab-mac-mini-2018
@@ -77,6 +84,11 @@ if [ "${1:-}" = --job ]; then
   shift 2
 fi
 ctl=
+publish=
+if [ "${1:-}" = --publish ]; then
+  publish=1
+  shift
+fi
 if [ "${1:-}" = ctl ]; then
   ctl=1
   shift
@@ -109,11 +121,13 @@ if [ -n "$job" ]; then
     # Windows' own answer for the folder follows USERPROFILE, and the two are to agree.
     export LOCALAPPDATA="$USERPROFILE\\AppData\\Local"
   }
-  # left_none RC: RC, or 1 where the tests passed and left something in their directories. A test
-  # that fails or is ended may leave what it made.
+  # left_none RC: RC, or 1 where the tests passed and left something in their directories, or where those
+  # cannot be searched. A test that fails or is ended may leave what it made. Windows' own find comes first
+  # on a job's PATH.
   left_none() {
     local left
-    left=$(cd "$temp" && find t u/AppData/Local/Temp -mindepth 1 -maxdepth 1)
+    left=$(cd "$temp" && /usr/bin/find t u/AppData/Local/Temp -mindepth 1 -maxdepth 1) ||
+      left="unknown, as they cannot be searched $left"
     [ -z "$left" ] || echo "== windows-tests: left in the tests' temporary directories:" $left
     cd "$root" && rm -rf -- "$temp"
     [ "$1" != 0 ] && return "$1"
@@ -132,14 +146,18 @@ if [ -n "$job" ]; then
   fi
   args=()
   for p in "${packages[@]}"; do args+=(-p "$p"); done
-  # The build's mark, which the tests' job needs: it holds the GPU, and builds nothing.
+  # The build's mark, which the tests' job needs: it holds the GPU, and builds nothing. Nextest runs the
+  # programs that the build lists, and never asks cargo whether they are current: git's index has another
+  # time by then, for which reims-vgpu-c's build script, and the crate with it, would be built again.
   built=target/windows-tests.built
+  programs=target/windows-tests.programs.json metadata=target/windows-tests.metadata.json
   start=$(date +%s)
   case $job in
     build)
       rm -f "$built"
       bash scripts/internal/mini-base.sh seed || exit 1
-      cargo nextest run --target "$target" "${args[@]}" --no-run &&
+      cargo nextest list --target "$target" "${args[@]}" --list-type binaries-only --message-format json > "$programs" &&
+        cargo metadata --format-version 1 > "$metadata" &&
         bash scripts/internal/mini-base.sh built && git rev-parse HEAD > "$built"
       ;;
     test)
@@ -156,15 +174,18 @@ if [ -n "$job" ]; then
       for _ in $(seq 1 60); do [ -s "$mark" ] && break; sleep 1; done
       echo "== windows-tests: the screen is $(cat "$mark" 2>/dev/null || echo unknown)"
       own_temp
-      cargo nextest run --target "$target" "${args[@]}" --no-fail-fast "$@"
+      tests=(cargo nextest run --cargo-metadata "$metadata" --binaries-metadata "$programs" --no-fail-fast)
+      "${tests[@]}" "$@"
       rc=$?
       if [ $# = 0 ]; then
         echo "== windows-tests: the Vulkan tests again, on the shaders the driver kept"
-        cargo nextest run --target "$target" "${args[@]}" --no-fail-fast --no-tests=pass \
-          -E 'test(/vulkan/)' || rc=$?
+        "${tests[@]}" --no-tests=pass -E 'test(/vulkan/)' || rc=$?
       fi
       kill "$screen" 2>/dev/null
       left_none "$rc"
+      rc=$?
+      [ -z "$publish" ] || bash scripts/internal/mini-base.sh publish || rc=1
+      (exit "$rc")
       ;;
     ctl)
       # C for ring, under ureq's rustls, as on GitHub's Windows runner (.github/workflows/ci.yml).
@@ -228,6 +249,11 @@ for a in "$@"; do
   case $a in -E* | --filterset | --filterset=* | --filter-expr | --filter-expr=*) test_ram=8 ;; esac
 done
 key=${KEY:-windows-tests-$(git rev-parse --short=12 HEAD)-$sum}
+# What the tests' job does with its workspace: the next base, or one to look into.
+after=() hold=1h
+if [ "${packages[*]}" = "$default_packages" ] && git merge-base --is-ancestor HEAD refs/remotes/origin/development 2>/dev/null; then
+  after=(--publish) hold=24h
+fi
 
 # dispatch NAME OPTIONS... -- JOB-ARGS...: queues a job and prints its id. potluck's dispatch
 # returns once the job's workspace starts, so it runs in the background while the id is read.
@@ -300,7 +326,7 @@ while [ -z "$workspace" ]; do
   sleep 15
 done
 test=$(dispatch test --key "$key-test-$build" --workspace "$workspace" --gpu "$gpu" --ram "${TEST_RAM:-$test_ram}" \
-  --timeout 20m --hold 1h -- --job test "${job_args[@]}" -- "$@") || exit 1
+  --timeout 20m --hold "$hold" -- --job test ${after[@]+"${after[@]}"} "${job_args[@]}" -- "$@") || exit 1
 echo "windows-tests: tests $test queued in $workspace, key $key-test-$build (log $out/$head-test.log)"
 if ! wait_job "$build" "$out/$head-build.log"; then
   potluck cancel "$test" > /dev/null 2>&1
@@ -310,5 +336,18 @@ wait_job "$test" "$out/$head-test.log"
 rc=$?
 results "$out/$head-test.log"
 potluck why "$test" 2>&1 | grep -E 'peak memory'
-echo "windows-tests: exit $rc; workspace $workspace held for an hour (potluck release $workspace ends it)"
+echo "windows-tests: exit $rc; workspace $workspace held for $hold (potluck release $workspace ends it)"
+
+# hold WORKSPACE DURATION WHAT: from now, longer or shorter than it was held.
+hold() { potluck hold "$1" "$2" > /dev/null 2>&1 || echo "windows-tests: $3, $1, could not be held for $2" >&2; }
+base=$(sed -n 's/^mini-base: seeded from \([^ ]*\) .*/\1/p' "$out/$head-build.log" | tail -1)
+none=$(sed -n 's/^mini-base: \(.*\): a fresh build$/\1/p' "$out/$head-build.log" | tail -1)
+if grep -q "^mini-base: published $workspace:" "$out/$head-test.log"; then
+  next="the next base is this run's, $workspace"
+  [ -z "$base" ] || hold "$base" 30m "the base before"
+else
+  next="run this script on development's tip, with no arguments, to publish one"
+  [ -z "$base" ] || hold "$base" 24h "the base"
+fi
+[ -z "$none" ] || echo "windows-tests: THE BUILD STARTED FROM NOTHING, as $none; $next"
 exit "$rc"

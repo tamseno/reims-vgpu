@@ -1460,8 +1460,39 @@ fn only_the_rising_edge_arms_vblank() {
     assert_eq!((v.count, v.host_time_ns), (5, 220));
 }
 
-/// A saved subscription survives a host clock change. Only the count and enable
-/// belong to the guest, not the previous host's earliest interrupt timestamp.
+/// Deterministic refreshes before the rising edge still reach the host.
+#[test]
+fn a_tick_before_the_enable_is_counted_without_an_interrupt() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let set = |rig: &mut Rig, at, enabled| {
+        rig.device.shared.displays[0].state.lock().arm.test_time = Some(at);
+        let seq = rig.send(vblank(enabled));
+        assert_eq!(rig.complete(), (seq, RGFX_STATUS_OK));
+    };
+    set(&mut rig, 200, 1);
+    rig.device.shared.refresh(0, 100);
+    assert!(rig.event_now().is_none());
+    assert_eq!(rig.refreshes.load(Ordering::SeqCst), 1);
+    // The second enable leaves the first one's tick eligible.
+    set(&mut rig, 210, 2);
+    rig.device.shared.refresh(0, 200);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count, v.host_time_ns), (2, 200));
+    set(&mut rig, 250, 0);
+    rig.device.shared.refresh(0, 300);
+    set(&mut rig, 401, 1);
+    rig.device.shared.refresh(0, 400);
+    assert!(rig.event_now().is_none());
+    rig.device.shared.refresh(0, 500);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count, v.host_time_ns), (5, 500));
+    assert_eq!(rig.refreshes.load(Ordering::SeqCst), 5);
+}
+
+/// A saved display keeps its enable and count across a change of the host's clock.
 #[test]
 fn a_restored_vblank_does_not_inherit_the_old_host_clock() {
     let mut saver = Rig::new();
@@ -7973,11 +8004,14 @@ fn a_refused_private_take_reads_no_block() {
 }
 
 /// A host that records what the device tells it of the guest's drivers: how many drivers left at
-/// `VERSION` ([`Host::guest_driver_left`]) and each `GUEST_BUNDLE` ([`Host::guest_bundle`]).
+/// `VERSION` ([`Host::guest_driver_left`]), each `GUEST_BUNDLE` ([`Host::guest_bundle`]) and each
+/// `GUEST_CLOCK` ([`Host::guest_clock`], [`Host::guest_sets_clock`]).
 #[derive(Clone, Default)]
 struct DriversHost {
     left: Arc<AtomicU32>,
     bundles: Arc<Mutex<Vec<GuestBundle>>>,
+    clocks: Arc<Mutex<Vec<bool>>>,
+    sets_clock: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Host for DriversHost {
@@ -7987,6 +8021,12 @@ impl Host for DriversHost {
     }
     fn guest_bundle(&self, bundle: GuestBundle) {
         self.bundles.lock().push(bundle);
+    }
+    fn guest_clock(&self, set: bool) {
+        self.clocks.lock().push(set);
+    }
+    fn guest_sets_clock(&self, sets: bool) {
+        self.sets_clock.lock().push(sets);
     }
 }
 
@@ -8204,4 +8244,49 @@ fn a_sparse_framebuffer_counts_interrupts_not_dormant_ticks() {
         .refresh_ticks(0, 3 * FIRST + nominal, 1, nominal);
     rig.event().unwrap();
     assert_eq!(period(&rig), None);
+}
+
+/// `GUEST_CLOCK` tells the host whether the kext set the guest's clock, at each write of a value it
+/// knows, and reads 0.
+#[test]
+fn guest_clock_tells_the_host_whether_the_clock_was_set() {
+    let host = DriversHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    for value in [
+        RGFX_GUEST_CLOCK_NOT_SET,
+        0,
+        RGFX_GUEST_CLOCK_SET,
+        RGFX_GUEST_CLOCK_SET,
+        RGFX_GUEST_CLOCK_SETS,
+        4,
+    ] {
+        rig.device.mmio_write(RGFX_REG_GUEST_CLOCK.into(), value);
+    }
+    assert_eq!(*host.clocks.lock(), [false, true, true]);
+    assert_eq!(rig.device.mmio_read(RGFX_REG_GUEST_CLOCK.into()), 0);
+}
+
+/// The host is told that the guest sets its clock itself where the guest says so, and no longer at
+/// each reset, the guest's own and the host's, and where the guest found its clock not set: a guest
+/// that says nothing after a restart is one whose clock the host's counter has to keep right.
+#[test]
+fn a_guest_sets_its_clock_from_its_word_until_a_reset() {
+    let host = DriversHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    let told = |write: &dyn Fn()| {
+        host.sets_clock.lock().clear();
+        write();
+        host.sets_clock.lock().clone()
+    };
+    let write = |register: u32, value| rig.device.mmio_write(register.into(), value);
+    let says = || write(RGFX_REG_GUEST_CLOCK, RGFX_GUEST_CLOCK_SETS);
+    assert_eq!(told(&says), [true]);
+    let set = || write(RGFX_REG_GUEST_CLOCK, RGFX_GUEST_CLOCK_SET);
+    assert_eq!(told(&set), [false; 0], "one step taken changes nothing");
+    assert_eq!(told(&|| rig.device.reset()), [false]);
+    assert_eq!(told(&says), [true]);
+    assert_eq!(told(&|| write(RGFX_REG_STATUS, RGFX_STATUS_RESET)), [false]);
+    assert_eq!(told(&says), [true]);
+    let not_set = || write(RGFX_REG_GUEST_CLOCK, RGFX_GUEST_CLOCK_NOT_SET);
+    assert_eq!(told(&not_set), [false]);
 }

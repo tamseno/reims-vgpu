@@ -8,7 +8,11 @@ use super::*;
 
 /// A host that offers `POINTER_MOTION`, as one with a window does, and records what the device
 /// told it of the control completion ring.
-struct MotionHost(Arc<Mutex<Vec<RingDegradation>>>);
+struct MotionHost {
+    degraded: Arc<Mutex<Vec<RingDegradation>>>,
+    /// The guest's CPU is emulated.
+    emulated: bool,
+}
 
 impl Host for MotionHost {
     fn raise_interrupt(&self, _vector: u32) {}
@@ -16,14 +20,25 @@ impl Host for MotionHost {
         RGFX_FEATURE_POINTER_MOTION
     }
     fn ring_degraded(&self, kind: RingDegradation) {
-        self.0.lock().push(kind);
+        self.degraded.lock().push(kind);
+    }
+    fn guest_cpu_emulated(&self) -> bool {
+        self.emulated
     }
 }
 
 /// A rig of `count` displays whose host offers `POINTER_MOTION`.
 fn motion_rig(count: usize) -> Rig {
+    motion_rig_of(count, false)
+}
+
+/// [`motion_rig`], its guest's CPU `emulated` or the host's own.
+fn motion_rig_of(count: usize, emulated: bool) -> Rig {
     let degraded = Arc::new(Mutex::new(Vec::new()));
-    let host = MotionHost(Arc::clone(&degraded));
+    let host = MotionHost {
+        degraded: Arc::clone(&degraded),
+        emulated,
+    };
     let mut rig = Rig::with_displays(Box::new(host), Lanes::default(), count);
     rig.degraded = degraded;
     rig
@@ -689,12 +704,178 @@ fn held_back_motion_keeps_its_order_against_clicks_and_the_wheel() {
     );
 }
 
+/// A rig whose guest's CPU is emulated, or the host's own, and took `POINTER_MOTION`. The guest
+/// has been sent one move, whose hold a slow test does not outlive.
+fn sent_one(emulated: bool) -> Rig {
+    let mut rig = motion_rig_of(1, emulated);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    assert!(rig.device.pointer_link().motion(1, 1, 0, 0));
+    assert_eq!(motion(&mut rig), (1, 1, 0, 0), "the first goes at once");
+    sent_at(&rig, now_ns() + 60_000_000_000, 0);
+    rig
+}
+
+/// Has the last `POINTER_MOTION` posted at `at`, with `buttons`.
+fn sent_at(rig: &Rig, at: u64, buttons: u32) {
+    let shared = &rig.device.shared;
+    let epoch = shared.epoch.load(Ordering::Acquire);
+    shared.pointer.lock().at(epoch).motion_sent = Some((at, buttons));
+}
+
+/// An emulated guest is sent a fast mouse's moves joined, their sum exact, with the first after
+/// [`MOTION_HOLD_NS`], and what no move follows at the next refresh; one on the host's own CPU is
+/// sent each as it comes
+#[test]
+fn an_emulated_guest_is_sent_a_fast_mouses_moves_joined() {
+    let mut rig = sent_one(true);
+    let link = rig.device.pointer_link();
+    for by in [(3, -1), (-7, 2), (11, 5)] {
+        assert!(link.motion(by.0, by.1, 0, 0));
+    }
+    assert!(rig.event_now().is_none(), "held");
+    sent_at(&rig, now_ns().saturating_sub(MOTION_HOLD_NS), 0);
+    assert!(link.motion(100, 0, 0, 0));
+    assert_eq!(motion(&mut rig), (107, 6, 0, 0), "the hold is over");
+    sent_at(&rig, now_ns() + 60_000_000_000, 0);
+    assert!(link.motion(2, 0, 0, 0));
+    assert!(link.motion(3, 9, 0, 0));
+    assert!(rig.event_now().is_none(), "held again");
+    rig.refresh();
+    assert_eq!(motion(&mut rig), (5, 9, 0, 0), "the last");
+    assert!(rig.event_now().is_none(), "nothing more");
+
+    let mut rig = sent_one(false);
+    let link = rig.device.pointer_link();
+    for by in [(3, -1), (-7, 2), (11, 5)] {
+        assert!(link.motion(by.0, by.1, 0, 0));
+        assert_eq!(motion(&mut rig), (by.0, by.1, 0, 0), "each as it comes");
+    }
+}
+
+/// A press, a release, a notch and a trackpad's scrolling go to an emulated guest at once, each
+/// after the moves held before it
+#[test]
+fn what_an_emulated_guest_is_not_kept_from_sends_the_held_moves_first() {
+    let mut rig = sent_one(true);
+    let link = rig.device.pointer_link();
+    let left = RGFX_POINTER_BUTTON_LEFT;
+    let far = || now_ns() + 60_000_000_000;
+    assert!(link.motion(5, 6, 0, 0));
+    assert!(link.motion(0, 0, 0, left));
+    assert_eq!(motion(&mut rig), (5, 6, 0, 0));
+    assert_eq!(motion(&mut rig), (0, 0, 0, left), "a press");
+    sent_at(&rig, far(), left);
+    assert!(link.motion(7, 0, 0, left));
+    assert!(link.motion(8, 0, 0, left));
+    assert!(rig.event_now().is_none(), "a drag is held too");
+    assert!(link.motion(0, 0, 0, 0));
+    assert_eq!(motion(&mut rig), (15, 0, 0, left));
+    assert_eq!(motion(&mut rig), (0, 0, 0, 0), "a release");
+    sent_at(&rig, far(), 0);
+    assert!(link.motion(9, 0, 0, 0));
+    assert!(link.motion(0, 0, 1, 0));
+    assert_eq!(motion(&mut rig), (9, 0, 0, 0));
+    assert_eq!(motion(&mut rig), (0, 0, 1, 0), "a notch");
+    moved(&mut rig, scroll_devices(ALL_SCROLL_DEVICES));
+    sent_at(&rig, far(), 0);
+    assert!(link.motion(4, 0, 0, 0));
+    assert!(rig.event_now().is_none(), "held");
+    assert!(link.scroll(swiped((256, 0))));
+    assert_eq!(motion(&mut rig), (4, 0, 0, 0));
+    assert_eq!(
+        stepped(&mut rig).0,
+        (0, 0, 256, 0),
+        "a trackpad's scrolling"
+    );
+}
+
+/// The last moves before a pause reach an emulated guest with nothing after them, on a display that
+/// refreshes for nothing else, its `VBLANK` off and its refresh thread asleep with no timer: the
+/// held moves wake it, each time
+#[test]
+fn the_last_held_moves_before_a_pause_wake_an_idle_display() {
+    let host = Box::new(MotionHost {
+        degraded: Arc::default(),
+        emulated: true,
+    });
+    let mode = Mode {
+        refresh_mhz: 60_000,
+        ..MODE
+    };
+    let mut rig = Rig::made_of(host, Lanes::default(), 1, None, mode);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let link = rig.device.pointer_link();
+    assert!(link.motion(1, 0, 0, 0));
+    assert_eq!(motion(&mut rig), (1, 0, 0, 0));
+    for n in 1..=5 {
+        let asleep = || rig.device.shared.displays[0].idle.load(Ordering::SeqCst) != 0;
+        assert!(eventually(asleep), "the display is idle");
+        sent_at(&rig, now_ns() + 60_000_000_000, 0);
+        assert!(link.motion(n, -n, 0, 0));
+        assert_eq!(motion(&mut rig), (n, -n, 0, 0), "pause {n}");
+        assert!(eventually(|| !rig.device.shared.pointer_owed()));
+    }
+}
+
+/// A window that lets the pointer go sends an emulated guest what is held first, so no motion is
+/// lost to the hold; what waits for the ring's room is forgotten, as for any guest
+#[test]
+fn the_pointer_let_go_sends_the_held_moves() {
+    let mut rig = sent_one(true);
+    let link = rig.device.pointer_link();
+    assert!(link.motion(5, 6, 0, 0));
+    assert!(rig.event_now().is_none(), "held");
+    link.end_motion();
+    assert_eq!(motion(&mut rig), (5, 6, 0, 0));
+    link.end_motion();
+    rig.refresh();
+    assert!(rig.event_now().is_none(), "nothing more");
+}
+
+/// A mouse moved at 1,000 Hz for seconds reaches an emulated guest whole, however the hold's end,
+/// the refreshes and the guest's reads fall between the moves
+#[test]
+fn no_count_is_lost_to_the_hold() {
+    let mut rig = motion_rig_of(1, true);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let link = rig.device.pointer_link();
+    let (mut sent, mut got, mut events) = ((0, 0), (0, 0), 0);
+    let mut take = |rig: &mut Rig| {
+        while let Some(event) = rig.event_now() {
+            let m = RgfxPointerMotion::read_from_bytes(&event).unwrap();
+            got = (got.0 + m.dx, got.1 + m.dy);
+            events += 1;
+        }
+    };
+    for n in 0..2000 {
+        let by = (n % 7 - 2, 3 - n % 11);
+        assert!(link.motion(by.0, by.1, 0, 0));
+        sent = (sent.0 + by.0, sent.1 + by.1);
+        // 8 moves to each hold, however long the test takes over them.
+        let at = if n % 8 == 7 { 0 } else { now_ns() };
+        sent_at(&rig, at, 0);
+        if n % 100 == 99 {
+            rig.refresh();
+        }
+        if n % 3 == 0 {
+            take(&mut rig);
+        }
+    }
+    rig.refresh();
+    take(&mut rig);
+    assert_eq!(got, sent);
+    assert!(events < 600, "{events} events of 2000 moves");
+}
+
 /// What was held back goes once the guest has taken what lay on the ring, at display 0's next
 /// refresh, with no further move and with a display that is idle otherwise, its `VBLANK` off: its
 /// refresh thread keeps its beat while something is owed, and waits again once nothing is
 #[test]
 fn held_back_motion_goes_with_no_further_move() {
-    let host = Box::new(MotionHost(Arc::default()));
+    let host = Box::new(MotionHost {
+        degraded: Arc::default(),
+        emulated: false,
+    });
     let mode = Mode {
         refresh_mhz: 60_000,
         ..MODE
@@ -1314,6 +1495,177 @@ fn a_gesture_coasts_only_where_the_guest_takes_phases() {
         ((0, 0, 0, 0), (RGFX_SCROLL_STEP_END, 0, 0))
     );
     assert!(rig.quiet_for(100), "once");
+}
+
+/// The next event, as a `TOUCHES`: its fingers.
+fn touched(rig: &mut Rig) -> Vec<(u32, i32, i32)> {
+    let t = RgfxTouches::read_from_bytes(&rig.event().expect("a TOUCHES")).unwrap();
+    assert_eq!(
+        (t.header.r#type, t.header.size, t.header.seqno),
+        (RGFX_EVT_TOUCHES, 88, 0)
+    );
+    let (on, off) = t.fingers.split_at(t.count as usize);
+    assert!(off.iter().all(|f| *f == RgfxTouch::default()));
+    on.iter().map(|f| (f.finger, f.x, f.y)).collect()
+}
+
+/// `n` fingers `up` above the middle of the guest's trackpad.
+fn fingers(n: u32, up: i32) -> Vec<Touch> {
+    (0..n)
+        .map(|finger| Touch {
+            finger,
+            x: 100 * finger as i32,
+            y: up,
+        })
+        .collect()
+}
+
+/// The fingers of a gesture on the host's touchpad go to a guest whose devices name a trackpad, and
+/// to no other: a guest set from before the trackpad is sent none, and its host scrolls it as
+/// before. No event holds more than five fingers, nor one off the trackpad
+#[test]
+fn fingers_go_to_a_guest_with_a_trackpad_alone() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let link = rig.device.pointer_link();
+    for devices in [0, ALL_SCROLL_DEVICES] {
+        moved(&mut rig, scroll_devices(devices));
+        assert!(!link.takes_touches());
+        assert!(!link.touches(&fingers(2, 0), 0));
+    }
+    assert!(rig.quiet_for(100));
+    moved(
+        &mut rig,
+        scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES),
+    );
+    assert!(link.takes_touches());
+    assert!(link.touches(&fingers(2, -7), 0));
+    assert_eq!(touched(&mut rig), vec![(0, 0, -7), (1, 100, -7)]);
+    assert!(link.touches(&fingers(7, i32::MAX), 0));
+    let on = touched(&mut rig);
+    assert_eq!(on.len(), 5);
+    assert!(on.iter().all(|f| f.2 == RGFX_TOUCH_HALF_HEIGHT));
+    assert!(link.touches(&[], 0));
+    assert_eq!(touched(&mut rig), vec![]);
+    assert!(link.touches(&fingers(2, 0), 0));
+    touched(&mut rig);
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    assert!(!link.takes_touches(), "none named since the reset");
+    assert!(!link.touches(&fingers(2, 1), 0));
+}
+
+/// A guest whose own devices are a trackpad alone, an arm64 one, gets the fingers and none of the
+/// scrolling, which the host's tablet carries: the device refuses it, so the window sends it there
+#[test]
+fn a_guest_of_a_trackpad_alone_scrolls_by_the_tablet() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    moved(&mut rig, scroll_devices(RGFX_SCROLL_DEVICE_TOUCHES));
+    let link = rig.device.pointer_link();
+    assert!(!link.scroll(turned((1, 0))));
+    assert!(!link.scroll(swiped((256, 0))));
+    link.end_glide();
+    assert!(link.touches(&fingers(2, 3), 0));
+    assert_eq!(touched(&mut rig), vec![(0, 0, 3), (1, 100, 3)]);
+    assert!(rig.quiet_for(100), "the fingers alone");
+}
+
+/// A guest that starts again while fingers are on its trackpad hears of none of them: not of those
+/// owed to it before its reset, and of the host's touchpad alone once it has a trackpad again
+#[test]
+fn a_guest_that_starts_again_has_no_finger_down() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let link = rig.device.pointer_link();
+    let named = scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES);
+    moved(&mut rig, named.clone());
+    assert!(link.has_touchpad());
+    rig.refresh();
+    assert_eq!(touched(&mut rig), vec![]);
+    assert!(link.touches(&fingers(2, 5), 0));
+    assert_eq!(touched(&mut rig).len(), 2);
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    (rig.produced, rig.consumed, rig.seqno) = (0, 0, 0);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    assert!(!link.touches(&fingers(2, 6), 0), "no trackpad yet");
+    moved(&mut rig, named);
+    rig.refresh();
+    assert_eq!(touched(&mut rig), vec![], "the touchpad's word, no finger");
+    assert!(rig.quiet_for(100));
+}
+
+/// A host with a touchpad has the guest make its trackpad before the first gesture, by a `TOUCHES` of
+/// no finger: at once where the guest's devices name one already, and else as they do, at each start
+/// of the guest's. A guest that names none is told nothing, and a second word of the touchpad says
+/// nothing more
+#[test]
+fn a_host_s_touchpad_has_the_guest_make_its_trackpad() {
+    let with_a_trackpad = scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES);
+    for before in [true, false] {
+        let mut rig = motion_rig(1);
+        take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+        let link = rig.device.pointer_link();
+        if before {
+            assert!(link.has_touchpad());
+            moved(&mut rig, scroll_devices(ALL_SCROLL_DEVICES));
+            rig.refresh();
+            assert!(rig.quiet_for(100), "no trackpad to make");
+            moved(&mut rig, with_a_trackpad.clone());
+        } else {
+            moved(&mut rig, with_a_trackpad.clone());
+            rig.refresh();
+            assert!(rig.quiet_for(100), "no touchpad");
+            assert!(link.has_touchpad());
+        }
+        rig.refresh();
+        assert_eq!(touched(&mut rig), vec![]);
+        assert!(link.has_touchpad());
+        rig.refresh();
+        assert!(rig.quiet_for(100), "once");
+    }
+}
+
+/// Fingers that find the ring full are owed in order. Past the first few, one place of the same
+/// fingers takes the last one's, so the guest goes on from where they are now; a finger more or less,
+/// and the lift, keep a place of their own
+#[test]
+fn owed_fingers_keep_every_touch_and_lift() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    moved(
+        &mut rig,
+        scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES),
+    );
+    let count = 1400u64;
+    for _ in 0..count {
+        rig.send(vblank(0));
+    }
+    assert!(
+        eventually(|| !rig.degraded.lock().is_empty()),
+        "the ring never filled"
+    );
+    let link = rig.device.pointer_link();
+    for up in 0..40 {
+        assert!(link.touches(&fingers(2, up), 0));
+    }
+    assert!(link.touches(&fingers(3, 40), 0));
+    assert!(link.touches(&fingers(3, 41), 0));
+    assert!(link.touches(&[], 0));
+    for seqno in 3..=count + 2 {
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    }
+    rig.refresh();
+    let mut got = Vec::new();
+    while got.last().is_none_or(|&(_, on)| on != 0) {
+        let on = touched(&mut rig);
+        got.push((on.first().map_or(0, |f| f.2), on.len()));
+    }
+    let two = [0, 1, 2, 3, 4, 5, 6, 39].map(|up| (up, 2));
+    let then = [(41, 3), (0, 0)];
+    assert_eq!(got, [&two[..], &then[..]].concat());
+    assert!(rig.quiet_for(100), "nothing more");
 }
 
 /// Steps that find the ring full are owed in order: alike ones in the middle of a gesture or in

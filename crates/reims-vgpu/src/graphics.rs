@@ -91,9 +91,9 @@ use reims_vgpu_graphics::wire::{
     RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES,
     RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES, RGFX_FEATURE_EXT_DISPLAY_RATE,
     RGFX_FEATURE_EXT_MANAGED_OWN_COPY, RGFX_FEATURE_EXT_MANAGED_PLACE,
-    RGFX_FEATURE_EXT_PIPELINE_AWAIT, RGFX_FEATURE_EXT_QUEUE_COUNT,
-    RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES, RGFX_FEATURE_EXT_RESUMED,
-    RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_STOP_REQUEST,
+    RGFX_FEATURE_EXT_PAGES_NO_MEMORY, RGFX_FEATURE_EXT_PIPELINE_AWAIT,
+    RGFX_FEATURE_EXT_QUEUE_COUNT, RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES,
+    RGFX_FEATURE_EXT_RESUMED, RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_STOP_REQUEST,
     RGFX_FEATURE_EXT_SURFACE_HOLD, RGFX_FEATURE_EXT_TEXTURE_CREATOR,
     RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES, RGFX_FEATURE_HOST_TIME,
     RGFX_FEATURE_ICB_SLOTS, RGFX_FEATURE_ICB_SLOTS_IN_PAGES, RGFX_FEATURE_IMPORT_ADDRESSES,
@@ -170,6 +170,7 @@ use crate::graphics::decode::answers::Answer;
 use crate::graphics::decode::early::EarlyBuffers;
 use crate::graphics::decode::prepass::{Ahead, Prepass, WalkEnd};
 use crate::graphics::decode::shares::ListenSink;
+use crate::graphics::decode::surface_pages::copy_room;
 use crate::graphics::decode::worker::{Job, Settle, Unsettled, Worker};
 use crate::graphics::decode::{
     AheadSinks, Begun, CacheImports, CompiledPipeline, CompletionSink, DecodeError, Decoders,
@@ -229,6 +230,7 @@ mod media_foundation;
 mod nvidia;
 mod present;
 mod read;
+mod refused_creates;
 mod rt_window;
 mod sink;
 mod slow_answers;
@@ -311,6 +313,14 @@ pub type GraphicsRouteDoorbellFn =
 /// second.
 pub type ScanoutWrittenFn = Arc<dyn Fn(u32, Option<(u64, u64)>) -> bool + Send + Sync>;
 
+/// `(sets)`: whether the guest sets its wall clock itself at each `RESUMED`
+/// ([`GraphicsDevice::resumed`]) from now on: true as its kext says so, false as the kext says
+/// otherwise and at each reset, whatever the last call said. A load of a saved VM calls nothing: what
+/// the guest had said comes with the host's own state. Called on the host's thread inside
+/// [`GraphicsDevice::mmio_write_taking`] or [`GraphicsDevice::reset`], with no lock of the device's
+/// held; it must not wait for a lock the host holds around that call.
+pub type GuestSetsClockFn = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// Whether the device offers `DOORBELL_ASKS`, on which it routes its queues' plain doorbells to
 /// the host ([`GraphicsCallbacks::route_doorbell`]): where the host gives the route function, on
 /// Linux, whose eventfds the queues' threads sleep on and KVM's `ioeventfd` writes. A host on
@@ -376,6 +386,9 @@ pub struct GraphicsCallbacks {
     /// ([`ScanoutWrittenFn`]). Without it, every refresh draws the scanout again while the window
     /// shows it, at most 60 times a second.
     pub scanout_written: Option<ScanoutWrittenFn>,
+    /// Whether the guest sets its wall clock itself ([`GuestSetsClockFn`]). Without it the guest is
+    /// told of every stop all the same.
+    pub guest_sets_clock: Option<GuestSetsClockFn>,
 }
 
 /// A graphics device's config.
@@ -410,6 +423,9 @@ pub struct GraphicsConfig {
     /// The guest's architecture, which the device's answer of `isFramebufferReadSupported` follows
     /// (`device_info`'s `lane_flags`).
     pub guest_arch: GuestArch,
+    /// Whether the guest's CPU is emulated, not the host's own: the device then sends the guest a
+    /// fast mouse's motion in fewer, longer moves (`PointerLink::motion`).
+    pub guest_cpu_emulated: bool,
     /// The guest physical addresses the host can give the guest's Shared pool, with no RAM
     /// under them, which the device fills with blocks as the pool grows (`crate::pool`); `None`
     /// is no pool. The device takes from their start as many as its GPU's memory heaps hold,
@@ -891,6 +907,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let count = display_count(&config)?;
             let pool_host = pool_host(&config)?;
             let pool_host_memory = config.pool_host_memory;
+            let guest_cpu_emulated = config.guest_cpu_emulated;
             let size = usize::try_from(reims_vgpu_graphics::REGION_SIZE)
                 .map_err(|_| Error::HostResources)?;
             // A device with a connected state has the scanouts' tail past BAR 2: BAR 5.
@@ -1149,6 +1166,17 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             if let Some(run_imports) = platform.view_run_imports() {
                 decoder.set_view_run_imports(run_imports);
             }
+            // The host's copies of a program's read-only pages leave it memory of its own, and the
+            // GPU's device some of what it may hold there.
+            let host = reims_vgpu_vulkan::os::host_memory();
+            decoder.set_copy_room(
+                copy_room::CopyRoom::new(
+                    Arc::new(reims_vgpu_vulkan::os::free_memory),
+                    Arc::new(reims_vgpu_vulkan::os::free_memory_beside_guest),
+                    reims_vgpu_vulkan::os::kept_for_host(host),
+                ),
+                P::memory_room,
+            );
             // Each texture over a device cache is a view of its shape's image, the platform's
             // (`ApiPlatform::shape_image`, `decode::surface_shapes`).
             let in_place = Arc::clone(&platform);
@@ -1407,6 +1435,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 | RGFX_FEATURE_EXT_PIPELINE_AWAIT
                 | cb_pieces_flag
                 | RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES
+                | RGFX_FEATURE_EXT_PAGES_NO_MEMORY
                 | managed_features(unified_memory)
                 // A device of one memory may make an image in place over the guest's
                 // pages it imports by copying the bytes out and back, so it offers the hold that
@@ -1423,6 +1452,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 features_ext,
                 features_16k,
                 deferred_budget,
+                guest_cpu_emulated,
                 control: Arc::clone(&control),
                 vt,
                 vt_seen: Arc::default(),
@@ -2979,7 +3009,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// process's exit do (`reims_vgpu_vulkan::answer::write_counts`): the line of every kind
     /// counted since the process began, where any was and where it changed since it was last
     /// written, and the log's count of its repeated lines; then, as neither of those writes them,
-    /// the library's build line (`reims-vgpu: build <commit> on metal2vulkan <pin>`,
+    /// the answers the guest has waited for for a minute or more (`open_wait::say_standing`), the
+    /// library's build line (`reims-vgpu: build <commit> on metal2vulkan <pin>`,
     /// `reims_vgpu_vulkan::stamp::line`), the lines of each window's late frames, where one showed
     /// frames ([`late_frames`]), and, where the ask before this one was from 2 to 60 s earlier, the
     /// pacing line of the span between them (`reims_vgpu_vulkan::pacing`). What the
@@ -2989,6 +3020,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     pub fn write_counts() {
         entry::run(|| {
             reims_vgpu_vulkan::answer::write_counts();
+            open_wait::say_standing();
             let build = reims_vgpu_vulkan::stamp::line();
             reims_vgpu_vulkan::core::logging::write_stderr(&build);
             // Ahead of the pacing line, which `reims-ctl report` waits for before it takes the log.
@@ -5511,10 +5543,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         if create_waits::is_pipeline_create(r#type) {
             let (ty, seqno, obj_id) = message_identity(message);
             let me = Arc::downgrade(self);
+            let names = decode::function_names(message);
             self.create_waits.taken(obj_id, seqno, move || {
                 let place = (me.upgrade()).map_or_else(String::new, |me| me.pool.place(obj_id));
                 format!(
-                    "context {}'s create of {} pipeline {obj_id:#x} waits for its reply: {place}",
+                    "context {}'s create of {} pipeline {obj_id:#x} ({names}) waits for its reply: \
+                     {place}",
                     decode::context_of(obj_id),
                     pipeline_create_kind(ty)
                 )
@@ -6430,11 +6464,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 // The first of each why and kind of create at warn, and the rest counted under
                 // both, so the counts' line says which kinds were folded.
                 let made = pipeline_create_kind(ty);
-                let class = format!("{e:?} of a {made} create");
-                log::warn!(
-                    kind:% = class;
-                    "a {made} pipeline create (type {ty:#x}, seqno {seqno}, object {obj_id:#x}) \
-                     was not carried out: {e:?}"
+                refused_creates::say(
+                    &format!("{e:?} of a {made} create"),
+                    &decode::function_names(message),
+                    &format!(
+                        "a {made} pipeline create (type {ty:#x}, seqno {seqno}, object \
+                         {obj_id:#x}) was not carried out: {e:?}"
+                    ),
                 );
                 e.count();
                 // Refused at its op, and answered at once: its process waits for the reply.
@@ -6487,9 +6523,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             match (held, again) {
                 (Some(Held { fill, guesses }), Some(again)) if compiled.is_refused() => {
                     log::info!(
-                        "a pipeline create (seqno {}, object {:#x}) waits for its stage's fill",
+                        "a pipeline create (seqno {}, object {:#x}) waits for its stage's fill: {}",
                         creating.seqno,
-                        creating.obj_id
+                        creating.obj_id,
+                        again.names()
                     );
                     // What asks for it meanwhile moves its make again ahead.
                     self.pool.hold_create(creating.obj_id);
@@ -6612,10 +6649,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     }
 
     /// The reply step of a create's settling ([`Self::settle`]): logs the refusal of `compiled`,
-    /// the create `creating`'s compile, and posts its reply through `poster`, which ends the
-    /// create's wait for the counts line (`create_waits`). Every answer the
-    /// reply carries was made by the make's first step; the pipeline stays pending, so whatever
-    /// names it from now on waits for its store.
+    /// the create `creating`'s compile, with its functions' names ([`refused_creates`]), and posts
+    /// its reply through `poster`, which ends the create's wait for the counts line
+    /// (`create_waits`). Every answer the reply carries was made by the make's first step; the
+    /// pipeline stays pending, so whatever names it from now on waits for its store.
     fn post_reply(
         &self,
         compiled: &CompiledPipeline<P>,
@@ -6624,9 +6661,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     ) {
         let Creating { obj_id, seqno, .. } = creating;
         if let Some(reason) = compiled.refusal() {
-            log::warn!(
-                kind:% = reason;
-                "a pipeline create (seqno {seqno}, object {obj_id:#x}) was refused: {reason}"
+            refused_creates::say(
+                reason,
+                compiled.names(),
+                &format!(
+                    "a pipeline create (seqno {seqno}, object {obj_id:#x}) was refused: {reason}"
+                ),
             );
         }
         poster.post(&compiled.reply().bytes());
@@ -7441,6 +7481,8 @@ struct CallbackHost<P: ApiPlatform> {
     /// The deferred blocks' budget ([`deferred_budget`]), read once at the device's make, so the
     /// kext's one read holds.
     deferred_budget: u64,
+    /// The guest's CPU is emulated ([`GraphicsConfig::guest_cpu_emulated`]).
+    guest_cpu_emulated: bool,
     /// The Metal decoder, fed the Metal messages of ring 0 and of the queues' rings.
     control: Arc<GraphicsControl<P>>,
     /// The host's side of VideoToolbox's paravirtual messages ([`paravirt`]), over the decoders
@@ -7467,6 +7509,16 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         log::info!("the guest's accelerator found {bundle:?}");
         if let Some(line) = self.bundle_told.line(bundle) {
             guest_drivers::write(&line);
+        }
+    }
+
+    fn guest_clock(&self, set: bool) {
+        guest_drivers::write(&guest_drivers::clock_line(set));
+    }
+
+    fn guest_sets_clock(&self, sets: bool) {
+        if let Some(f) = &self.callbacks.guest_sets_clock {
+            f(sets);
         }
     }
 
@@ -7639,6 +7691,10 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
 
     fn deferred_budget(&self) -> u64 {
         self.deferred_budget
+    }
+
+    fn guest_cpu_emulated(&self) -> bool {
+        self.guest_cpu_emulated
     }
 
     fn surface_pages(

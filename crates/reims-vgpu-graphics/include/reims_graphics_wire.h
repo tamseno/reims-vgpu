@@ -1755,8 +1755,8 @@
 // [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
 // [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
 // [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`],
-// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`], [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`] and
-// [`RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES`] where the host offers them; 0 from a host older than
+// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`], [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`],
+// [`RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES`] and [`RGFX_FEATURE_EXT_PAGES_NO_MEMORY`] where the host offers them; 0 from a host older than
 // it, as at any offset a host does not know. A write is ignored. Bit 1 is offered by no host:
 // hosts built before the hold word left the block's header offered `SURFACE_HOLD` there, with the
 // word in the header, and kexts built before it take it; a write of it takes nothing, so such a
@@ -1973,6 +1973,33 @@
 // one over other textures. A guest without it sends a barrier of the resources' kinds as scopes,
 // render targets among them for any texture. Used with no take. Every host offers it.
 #define RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES (1 << 14)
+
+// `FEATURES_EXT` bit 15, feature bit 79, `PAGES_NO_MEMORY`: a read-only pages block's
+// `SURFACE_PAGES` may carry [`RGFX_SURFACE_PAGES_REFUSABLE`], and is then answered
+// [`RGFX_STATUS_NO_MEMORY`] where the host has too little memory left for its copy of the pages.
+// Used with no take. Every host offers it.
+#define RGFX_FEATURE_EXT_PAGES_NO_MEMORY (1 << 15)
+
+// `GUEST_CLOCK`, WO: what the guest's kext does at a [`RGFX_EVT_RESUMED`]. An arm64 guest's kext
+// writes [`RGFX_GUEST_CLOCK_SETS`] once a start, so the host knows that the guest makes up for time
+// its counter does not count; and each kext writes [`RGFX_GUEST_CLOCK_SET`] or
+// [`RGFX_GUEST_CLOCK_NOT_SET`] after each such event, so the host can tell its user where macOS's
+// clock may be behind. It reads 0. As [`RGFX_REG_GUEST_BUNDLE`], it needs no feature: a host that
+// does not know the register or a value ignores the write.
+#define RGFX_REG_GUEST_CLOCK 96
+
+// A [`RGFX_REG_GUEST_CLOCK`] value: the kernel's step at a wake ran, so the wall clock is right.
+#define RGFX_GUEST_CLOCK_SET 1
+
+// A [`RGFX_REG_GUEST_CLOCK`] value: the kext found no such step, so the wall clock is behind by the
+// time the guest's counter did not count. It takes [`RGFX_GUEST_CLOCK_SETS`] back.
+#define RGFX_GUEST_CLOCK_NOT_SET 2
+
+// A [`RGFX_REG_GUEST_CLOCK`] value: the kext found the kernel's step at a wake and takes it at each
+// [`RGFX_EVT_RESUMED`] from now on, until the device's next reset. The host then need not have the
+// guest's counter count the time the VM was stopped, or the host slept, and must not where it tells
+// the guest of it: the guest would count that time twice.
+#define RGFX_GUEST_CLOCK_SETS 3
 
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 // and the accelerator registered for it.
@@ -2281,6 +2308,11 @@
 // notches glide.
 #define RGFX_EVT_SCROLL_STEP 266
 
+// Event `TOUCHES` ([`RgfxTouches`]), sent only to a guest whose devices since its last start
+// ([`RGFX_CMD_SCROLL_DEVICES`]) take it ([`RGFX_SCROLL_DEVICE_TOUCHES`]): where the fingers of a
+// gesture on the host's touchpad are now, for the guest's own trackpad.
+#define RGFX_EVT_TOUCHES 267
+
 // `COMPLETE`'s status: the command was done.
 #define RGFX_STATUS_OK 0
 
@@ -2312,6 +2344,11 @@
 // work begun before the loss may still write what the guest lets go of. Nothing tells when it no
 // longer does, so the guest keeps it all from use, its pages wired, until the VM restarts.
 #define RGFX_STATUS_LOST 7
+
+// `COMPLETE`'s status, of a `SURFACE_PAGES` with [`RGFX_SURFACE_PAGES_REFUSABLE`]: the host has too
+// little memory left for its copy of the pages; nothing was done. It may have some later, as
+// blocks are released.
+#define RGFX_STATUS_NO_MEMORY 8
 
 // Scanout pixels: 32-bit BGRA8, `kIO32BGRAPixelFormat`, the one format there is.
 #define RGFX_SCANOUT_BYTES_PER_PIXEL 4
@@ -3255,6 +3292,11 @@
 // other guest.
 #define RGFX_SCROLL_DEVICE_PHASES (1 << 3)
 
+// [`RgfxScrollDevices`]'s `devices`: the guest has a trackpad of its own to put fingers on
+// ([`RGFX_EVT_TOUCHES`]), which macOS reads its gestures from. A host built before it reads the
+// other bits alone.
+#define RGFX_SCROLL_DEVICE_TOUCHES (1 << 4)
+
 // [`RgfxScrollStep`]'s `flags`: the notches glide, over a few of the guest's frames; without it
 // they turn the guest's wheel whole, at once.
 #define RGFX_SCROLL_STEP_GLIDE (1 << 0)
@@ -3285,6 +3327,15 @@
 
 // [`RgfxScrollStep`]'s `phase`: the fingers lifted without scrolling.
 #define RGFX_SCROLL_PHASE_CANCELLED 5
+
+// The most fingers a [`RgfxTouches`] holds.
+#define RGFX_TOUCHES_MAX 5
+
+// Half the width of the trackpad [`RgfxTouch`]'s `x` lies on, in 1/100 mm.
+#define RGFX_TOUCH_HALF_WIDTH 8000
+
+// Half its height, in 1/100 mm.
+#define RGFX_TOUCH_HALF_HEIGHT 5700
 
 // [`RgfxPointerOver`]'s `buttons`: the left button held.
 #define RGFX_POINTER_BUTTON_LEFT (1 << 0)
@@ -3469,6 +3520,14 @@
 // [`RGFX_SURFACE_PAGES_WHY_SHIFT`]: the pages were unchanging, and the kext refused the block so
 // marked.
 #define RGFX_PAGES_WHY_REFUSED 8
+
+// [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_READ_ONLY`], where the host offers
+// [`RGFX_FEATURE_EXT_PAGES_NO_MEMORY`]: the guest can do without the block, its process getting no
+// buffer, so the host answers [`RGFX_STATUS_NO_MEMORY`] rather than run out of memory for its copy
+// of the pages. The kext marks every process's blocks so but WindowServer's, which draws every
+// program's windows. One without [`RGFX_SURFACE_PAGES_READ_ONLY`] is
+// [`RGFX_STATUS_INVALID_ARGUMENT`].
+#define RGFX_SURFACE_PAGES_REFUSABLE (1 << 12)
 
 // Where a `SURFACE_PAGES` message's [`RgfxSurfacePagesLayout`] starts: right after its
 // [`RgfxSurfacePagesCache`].
@@ -7733,8 +7792,8 @@ typedef struct {
 // [`RGFX_EVT_SCROLL`] and no longer to the host's own pointing device (QEMU's USB tablet, which
 // has no sideways wheel), until the next reset or a `SCROLL_DEVICES` of none
 // (docs/graphics-kext/design.md, "Scrolling"). The x86-64 kext sends it once its mouse
-// ([`RGFX_FEATURE_POINTER_MOTION`]) is up; the arm64e kext, whose tablet scrolls smoothly and
-// sideways, sends none.
+// ([`RGFX_FEATURE_POINTER_MOTION`]) is up; so does the arm64e kext, whose tablet scrolls smoothly
+// and sideways, with its trackpad alone ([`RGFX_SCROLL_DEVICE_TOUCHES`]).
 typedef struct {
   // [`RGFX_CMD_SCROLL_DEVICES`].
   RgfxMsgHeader header;
@@ -8343,6 +8402,37 @@ typedef struct {
   // [`RGFX_TEXTURE_VIEW_SWIZZLE`]; 0 without it.
   uint32_t swizzle;
 } RgfxTextureView;
+
+// One finger of a [`RgfxTouches`].
+typedef struct {
+  // Which finger it is: the same from its touch to its lift, and no other's of the event.
+  uint32_t finger;
+  // Its place right of the trackpad's middle, in 1/100 mm, within
+  // [`RGFX_TOUCH_HALF_WIDTH`] of it.
+  int32_t x;
+  // Its place above the middle (away from the person), within [`RGFX_TOUCH_HALF_HEIGHT`].
+  int32_t y;
+} RgfxTouch;
+
+// `TOUCHES`: every finger on the guest's trackpad at the host's time `time_us`, `count` of them in
+// `fingers`. A finger of the last `TOUCHES` that this one leaves out has lifted, and
+// one it did not have has touched. The host sends the fingers of gestures alone, two or more, so
+// they never move the guest's pointer, and one with no finger at each gesture's end. One that
+// finds the ring held or full waits for the next refresh, and a later one of the same fingers
+// takes its place (docs/graphics-kext/design.md, "The guest's trackpad").
+typedef struct {
+  // [`RGFX_EVT_TOUCHES`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The fingers in `fingers`, at most [`RGFX_TOUCHES_MAX`]; those past them are 0.
+  uint32_t count;
+  // When they were there, on a clock of the host's in microseconds, wrapping, so that the guest's
+  // trackpad tells of them as far apart in time; 0 where the host does not say.
+  uint32_t time_us;
+  // The fingers.
+  RgfxTouch fingers[RGFX_TOUCHES_MAX];
+  // 0.
+  uint32_t reserved_54;
+} RgfxTouches;
 
 // One `Managed` buffer an [`RGFX_OP_UPLOADS_WRITTEN`] names, and the bytes its command buffer
 // wrote there from its start.

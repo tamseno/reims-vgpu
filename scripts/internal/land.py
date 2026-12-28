@@ -26,7 +26,8 @@ and moves origin's development and master to it.
 5. Origin is read again. Where it moved, the tip is rebased, and a leg runs again only where what
    came in asks for it too. A leg both do not ask for keeps its result.
 6. With --push, development and master move to the tip in one push, without force, and are read
-   back. The main checkout's development follows where it is checked out and clean, tidy_disk.py removes
+   back. A commit of QEMU's that this checkout's vendor/qemu has goes to its fork right before.
+   The main checkout's development follows where it is checked out and clean, tidy_disk.py removes
    what landings and lanes leave on this machine's disk and says what is left, and the Windows
    host's tests run after it, but where a later landing that runs them too comes before they begin.
    Nothing waits for those, so a landing keeps a record that it owes them until they end green. The next
@@ -57,6 +58,8 @@ and moves origin's development and master to it.
                 origin has TIP. Where that landing ends red, stop this one
   --leg LEG     run LEG alone, whatever the change asks for, on COMMIT as it is, and push nothing
   --again LEG   run LEG again though its job at this tip ended, or it was green on the same files
+  --priority N  the jobs' potluck priority, 5 unless said: lower for a trial of what is not to land yet, so
+                that it waits behind what is
   --dry-run     print the legs and their commands, and dispatch nothing
   --range A..B  with --dry-run, the legs of a range already in the history
 
@@ -198,7 +201,7 @@ RULES = [(re.compile(pattern), legs) for pattern, legs in (
     # The records of the prebuilt ROM and kext sets, which prove that they build, and README.md.
     (r"^(guest/|firmware/|README\.md$)", ("lints",)),
     # This script and those beside it, whose tests xtask's run.
-    (r"^scripts/internal/(land|dispatch|without-card|tidy_disk|dev[-_]env|mini[-_]base)", ("lints",)),
+    (r"^scripts/internal/(land|dispatch|without-card|tidy_disk|dev[-_]env|mini[-_]base|test[-_]archive|windows[-_](gpu|tests))", ("lints",)),
 )]
 # Paths that ask for no leg by themselves. A path neither here nor in a rule takes every library leg.
 NONE = re.compile(r"^(docs/|os/|assets/|scripts/internal/|\.github/|LICENSES?|vendor/qemu$|\.git[a-z]+$|[^/]+\.md$"
@@ -288,11 +291,16 @@ class Plan:
 
     def show(self, repo):
         print(f"{len(self.paths)} changed paths")
+        folded = with_the_suite(self.legs)
         for name in self.legs:
             leg = LEGS[name]
+            if name in folded:
+                print(f"\n{name} (with tests-gpus, on its card)")
+                continue
             if isinstance(leg, Archive):
+                suite = {"repeat": self.repeat, "folded": folded} if name == "tests-gpus" else {}
                 print(f"\n{name} (after the cheap ones; one build, then {', '.join(leg.kinds)})\n  "
-                      + shlex.join(archive_line(leg, repo, repeat=self.repeat if name == "tests-gpus" else None)[0]))
+                      + shlex.join(archive_line(leg, repo, **suite)[0]))
                 continue
             print(f"\n{name} ({'cheap, first' if leg.cheap else 'after the cheap ones'}; {leg.kind})")
             for step in leg.steps:
@@ -529,10 +537,10 @@ def machines(repo):
             stop(f"git's configuration names no machine for land.{kind}, whose jobs potluck would place on any")
 
 
-def dispatch_line(leg, step, words):
+def dispatch_line(leg, step, words, priority=5):
     """The dispatch of STEP on the machine WORDS names: `gpu=ID`, or a fact as `--on` takes it."""
     line = [str(DISPATCH), "--json", "--timeout", f"{step.minutes}m", "--ram", str(step.ram),
-            "--cpu", str(step.cpu), "--priority", "5", "--kill-on-stall", "--without-submodule", "vendor/qemu"]
+            "--cpu", str(step.cpu), "--priority", str(priority), "--kill-on-stall", "--without-submodule", "vendor/qemu"]
     if len(leg.steps) > 1 or step.gpu:
         line += ["--hold", "1h"]
     for word in words:
@@ -585,13 +593,14 @@ def kept(status):
             and (j["spec"]["request"]["exclusive"] or j["spec"].get("hold_line"))}
 
 
-def place(kind, ram, repo, workspace=None):
+def place(kind, ram, repo, workspace=None, full=()):
     """(the words of a machine of KIND, whether it has RAM GiB and its GPU free now): the one WORKSPACE is
-    on, where a step before made one; else of those git's configuration names the first with room, else, of
+    on, where a step before made one; else, but for those FULL where there is another, of those git's configuration names the first with room, else, of
     those that no job has to itself or waits for so, the one whose queue asks for the least; else any."""
     choices = [v.split() for v in git("config", "--get-all", f"land.{kind}", cwd=repo, check=False).stdout.splitlines()]
     if workspace:  # NODE-wNUMBER
         choices = [c for c in choices if f"node={workspace.rpartition('-w')[0]}" in c]
+    choices = [c for c in choices if c not in full] or choices
     if len(choices) < 2:
         return (choices[0] if choices else KINDS.get(kind, "").split()), False
     status = subprocess.run(["potluck", "status", "--json"], capture_output=True, text=True).stdout
@@ -634,9 +643,18 @@ def runtime(main, tip):
     return [f"{beside}@{rev}"] if here else []
 
 
-def archive_line(leg, repo, cards=(), repeat=None):
+VENDORS = {"amd": "1002", "nvidia": "10de", "intel": "8086"}
+
+
+def with_the_suite(legs):
+    """The legs of ignored tests among LEGS that tests-gpus runs in its own jobs, after the suite of their card: the
+    archive has their tests, so they need no build and no unpacking of their own."""
+    return [name for name in legs if name in ("video-amd", "video-nvidia")] if "tests-gpus" in legs else []
+
+
+def archive_line(leg, repo, cards=(), repeat=None, folded=()):
     """(the call of test-archive.sh for LEG, the kinds that no machine is named for). It is given every machine
-    of a kind, but where CARDS (--card) names one, that with room now first."""
+    of a kind, but where CARDS (--card) names one, that with room now first. The legs FOLDED run with it."""
     def machines(kind, ram, form):
         choices = [v.split() for v in git("config", "--get-all", f"land.{kind}", cwd=repo, check=False).stdout.splitlines()]
         first = place(kind, ram, repo)[0]
@@ -652,6 +670,9 @@ def archive_line(leg, repo, cards=(), repeat=None):
         else:
             missing.append(kind)
     line += ["--repeat", repeat] if repeat else []
+    for other in (LEGS[name] for name in folded):
+        for kind in other.kinds:
+            line += ["--ignored", f"{VENDORS[kind]}={other.arguments[-1]}"]
     return line + (["--", *leg.arguments] if leg.arguments else []), missing
 
 
@@ -685,7 +706,7 @@ class Landing:
         self.stopping = threading.Event()
         self.lock = threading.Lock()
         self.live = set()
-        self.repeat = None
+        self.repeat, self.folded = None, []
         self.ctl_green = False  # reims-ctl's tests, and nothing that asks for them came in since
 
     def head(self):
@@ -709,7 +730,7 @@ class Landing:
 
         def send(words, copy=""):
             key = hashlib.sha256(" ".join([*words, text]).encode()).hexdigest()[:8]
-            return self.send([*dispatch_line(leg, step, words), *extra, *carry,
+            return self.send([*dispatch_line(leg, step, words, self.options.priority), *extra, *carry,
                               "--key", f"land-{tip[:12]}-{name}-{number}-{key}{again}", "--label", f"land={name}",
                               "--", "bash", "-lc", text], log.with_suffix(f".dispatch{copy}"))
 
@@ -721,10 +742,17 @@ class Landing:
             ahead = ONE_JOB.search(said)
             if not ahead:
                 return 2, log, None
-            if ahead[1] != told:
+            # A leg's first step may go to another machine of its kind, which has no such turn to wait for.
+            other = place(leg.kind, max(s.ram for s in leg.steps), self.repo, full=[words])[0]
+            moves = number == 1 and other != words and any(w.startswith("node=") for w in other)
+            if moves:
+                say(f"{name}: goes to {' '.join(other)}: {ahead[1]}")
+                words = other
+                (self.out / f"{tip[:12]}-{name}.on").write_text(" ".join(words))
+            elif ahead[1] != told:
                 told = ahead[1]
                 say(f"{name}: waits for its turn: {told}")
-            if self.stopping.wait(ASKS_AGAIN):
+            if self.stopping.wait(1 if moves else ASKS_AGAIN):
                 return 130, log, None
             job, sent = send(words)
         say(f"{name}: job {job} ({' '.join(words)}{', step ' + str(number) if len(leg.steps) > 1 else ''})")
@@ -845,11 +873,12 @@ class Landing:
 
     def archive(self, name, leg):
         """(exit code, log) of one of test-archive.sh's legs."""
-        line, missing = archive_line(leg, self.repo, self.options.card, self.repeat if name == "tests-gpus" else None)
+        suite = {"repeat": self.repeat, "folded": self.folded} if name == "tests-gpus" else {}
+        line, missing = archive_line(leg, self.repo, self.options.card, **suite)
         for kind in missing:
             say(f"{name}: NOT RUN on {kind}: git's configuration names no machine for it (land.{kind})")
         logs = self.out / f"{self.head()[:12]}-{name}"
-        code, log = self.here(name, ["env", "PRIORITY=5", f"OUT={logs}", f"LANE=land-{name}",
+        code, log = self.here(name, ["env", f"PRIORITY={self.options.priority}", f"OUT={logs}", f"LANE=land-{name}",
                                      *(f"CARRY={named}" for named in self.runtime), *line],
                               lambda log: self.cards_alone(name, leg, log))
         if code == 0:  # each card's is held for a run again of what failed
@@ -860,7 +889,7 @@ class Landing:
     def cards_alone(self, name, leg, log):
         """Whether every card that LOG says is red had a few failures alone, and those pass when run once more by
         themselves, in the workspace that has the archive."""
-        ignored = " --run-ignored all" if "--run-ignored" in leg.arguments else ""
+        ignored = " --run-ignored all" if "--run-ignored" in leg.arguments or self.folded else ""
         cards = re.findall(r"^FAIL (\S+?)/(\S+) \(exit \d+\).*, log (\S+)$", log.read_text(errors="replace"), re.M)
         passed = []
         for gpu, node, at in cards:
@@ -918,7 +947,8 @@ class Landing:
             named = {c.partition("=")[0] for c in self.options.card}
             kinds = [k for k in leg.kinds if k in named
                      or git("config", "--get-all", f"land.{k}", cwd=self.repo, check=False).stdout.strip()]
-            runs = [*kinds, *self.options.card, *leg.arguments, name == "tests-gpus" and self.repeat or ""]
+            runs = [*kinds, *self.options.card, *leg.arguments]
+            runs += [self.repeat or "", *self.folded] if name == "tests-gpus" else [""]
         else:
             runs = [step.body.replace("$LAND_BASE", self.base) for step in leg.steps] + driver(self.repo)
         what = json.dumps([git("rev-parse", "HEAD^{tree}", cwd=self.tree), name, *runs])
@@ -976,6 +1006,8 @@ class Landing:
         """Whether the legs of PLAN (those in ONLY alone, where given) are green."""
         self.repeat = plan.repeat
         legs = [name for name in plan.legs if only is None or name in only]
+        self.folded = with_the_suite(legs)
+        legs = [name for name in legs if name not in self.folded]
         self.boots = {}
         if only is None or "boot" in only:
             self.boots = {f"boot-{n}": command for n, command in enumerate(self.options.boot, 1)}
@@ -987,7 +1019,8 @@ class Landing:
                 rest.append("ctl-tests")
             if not names:
                 continue
-            say(f"{stage}: {', '.join(names)}")
+            say(f"{stage}: {', '.join(names)}"
+                + (f" (with {', '.join(self.folded)})" if self.folded and "tests-gpus" in names else ""))
             green = True
             with ThreadPoolExecutor(len(names)) as pool:
                 for done in [pool.submit(self.finish, name, stage == "legs") for name in names]:
@@ -1211,8 +1244,30 @@ def ci_is_red(url):
     return ended[0] if ended and ended[0]["conclusion"] != "success" else None
 
 
-def published(tree, plan):
-    """Refuses a tip that names a commit of QEMU's or metal2vulkan's that nobody else can fetch."""
+def to_the_fork(main, tree, commit, url, push):
+    """Whether COMMIT, one of QEMU's that nobody can fetch yet, may go to QEMU's fork at URL with the landing of TREE:
+    MAIN's vendor/qemu has it, on top of the branch that .gitmodules names. With PUSH it goes there. The landing does
+    that last: a landing held or red then leaves the fork as it was, and the next one's QEMU goes on what was landed."""
+    here, tip = Path(main) / "vendor/qemu", git("rev-parse", "HEAD", cwd=tree)
+    if not here.is_dir() or git("cat-file", "-e", f"{commit}^{{commit}}", cwd=here, check=False).returncode != 0:
+        return False
+    branch = git("config", "--blob", f"{tip}:.gitmodules", "submodule.vendor/qemu.branch", cwd=tree)
+    git("fetch", "-q", "--no-tags", url, f"refs/heads/{branch}", cwd=here)
+    at = git("rev-parse", "FETCH_HEAD", cwd=here)
+    if git("merge-base", "--is-ancestor", at, commit, cwd=here, check=False).returncode != 0:
+        stop(f"vendor/qemu's {commit[:12]} is not on top of its fork's {branch}, which is at {at[:12]}", 1)
+    if push:
+        r = git("push", "--no-tags", "origin", f"{commit}:refs/heads/{branch}", cwd=here, check=False)
+        if r.returncode != 0:
+            stop(f"vendor/qemu's {commit[:12]} did not go to its fork: {r.stderr.strip()}", 1)
+    say(f"vendor/qemu's {commit[:12]} " + (f"is on its fork's {branch}" if push else
+                                           f"goes to its fork's {branch} right before the push"))
+    return True
+
+
+def published(main, tree, plan, push=False):
+    """Refuses a tip that names a commit of QEMU's or metal2vulkan's that nobody else can fetch, but one of QEMU's that
+    goes to its fork with the landing (to_the_fork())."""
     tip = git("rev-parse", "HEAD", cwd=tree)
     named = []
     if "vendor/qemu" in plan.paths:
@@ -1230,6 +1285,8 @@ def published(tree, plan):
         git("fetch", "-q", "--no-tags", "--filter=tree:0", url, f"+{heads}:{heads}", cwd=bare)
         on = git("for-each-ref", "--contains", commit, heads.rstrip("*"), cwd=bare, check=False)
         if on.returncode != 0 or not on.stdout:
+            if name == "vendor/qemu" and to_the_fork(main, tree, commit, url, push):
+                continue
             stop(f"{name}'s {commit[:12]} is not on {heads} of {url}: push it there first", 1)
 
 
@@ -1426,6 +1483,7 @@ def main():
     p.add_argument("--after")
     p.add_argument("--checked")
     p.add_argument("--range")
+    p.add_argument("--priority", type=int, choices=range(1, 6), default=5)
     o = p.parse_args()
     repo = git("rev-parse", "--show-toplevel")
     if bool(o.range) == bool(o.branches) or (o.range and not o.dry_run):
@@ -1492,7 +1550,7 @@ def main():
     if plan.pin or o.after:  # the landing before may hold a pin
         landing.runtime = runtime(main_checkout, landing.head())
     elif o.push:
-        published(tree, plan)
+        published(main_checkout, tree, plan)
     only = None
     if checked:
         only = unchecked(tree, plan, landing.head(), checked, done) + (["boot"] if o.boot else [])
@@ -1510,8 +1568,7 @@ def main():
                     tell_untested()
                     say(f"every leg is green at {landing.head()}; --push lands it")
                     return 0
-                if plan.pin:
-                    published(tree, plan)
+                published(main_checkout, tree, plan, push=True)
                 owes = plan.windows and not any("windows-tests.sh" in command for command in o.boot)
                 if push(main_checkout, tree, url, owes):
                     if o.fixes_ci:

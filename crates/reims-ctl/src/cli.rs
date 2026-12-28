@@ -1320,6 +1320,11 @@ impl crate::snapshot::checkpoint::Guest for Here<'_> {
         crate::suspend::fits(self.vm)
     }
 
+    fn could_keep(&self, kept: &[PathBuf]) -> Result<()> {
+        let args = crate::suspend::arguments(self.vm)?;
+        crate::suspend::could_keep(self.vm, &args, kept)
+    }
+
     fn free(&self) -> Result<u64> {
         reims_restore::pipeline::free_space(&self.vm.dir)
     }
@@ -2749,8 +2754,9 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     if let Some(n) = firewall_note(&vm.config.network.forwards, windows) {
         println!("{name}: {n}");
     }
+    let engine = crate::engine::installed(vm.config.profile, host).name;
     if vm.config.audio.enabled
-        && let Some(lacks) = crate::qemu::lacks_sound(vm.config.profile, host)
+        && let Some(lacks) = crate::qemu::lacks_sound(vm.config.profile, host, engine.as_deref())
     {
         println!("{name} has {lacks}");
     }
@@ -2821,7 +2827,10 @@ fn start_and_wait(
             println!("{w}");
         }
         // A first boot's wait says it of that boot.
-        if !started.first_boot && crate::first_boot::emulated(vm, host) {
+        let engine = crate::engine::of(vm, host);
+        if !started.first_boot
+            && crate::engine::emulated(vm.config.profile, host, engine.as_deref())
+        {
             println!("{}", emulated_line(name));
         }
     };
@@ -2858,7 +2867,7 @@ fn window_line(name: &str, window: &runtime::StartWindow) -> Option<String> {
 }
 
 /// What a start from the command line says after its pid and window of a finished arm64 VM whose
-/// CPU QEMU emulates ([`crate::first_boot::emulated`]), of which nothing else is said until macOS
+/// CPU QEMU emulates ([`crate::engine::emulated`]), of which nothing else is said until macOS
 /// shows. It names no figure, as the time varies with the host and the release: on x86-64 Linux
 /// hosts macOS 26's Dock came 345 to 521 s after the start, and macOS 27's Setup Assistant 604 to
 /// 645 s after it (measured, December 2026).
@@ -3191,7 +3200,9 @@ fn describe_with(
     let mut v: Vec<(String, String)> = Vec::new();
     let mut add = |k: &str, val: String| v.push((k.into(), val));
     add("state", runtime::state_line(vm, runtime::pid(vm), paused));
-    add("kind", c.profile.describe(host).into());
+    let engine = crate::engine::of(vm, host);
+    let engine = engine.as_deref();
+    add("kind", c.profile.describe_on(host, engine));
     add("directory", paths::tilde(&vm.dir));
     add("cpus", create::cpus_line(c, create::host_cpus()));
     add("memory", format_mib(c.memory_mib));
@@ -3311,7 +3322,7 @@ fn describe_with(
     }
     add(
         "audio",
-        match crate::qemu::silent(c.profile, host) {
+        match crate::qemu::silent(c.profile, host, engine) {
             _ if !c.audio.enabled => "off".into(),
             Some(why) => format!("off: {why}"),
             None => {
@@ -3445,6 +3456,7 @@ fn inspect_only(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn show_fields(vm: &Vm, host: Host, inspecting: bool) {
+    let _ = crate::engine::installed(vm.config.profile, host);
     println!("{}", vm.name());
     let paused = runtime::running(vm).then(|| paused(vm)).flatten();
     let lines = if inspecting {
@@ -4655,6 +4667,14 @@ fn doctor_on(
         #[cfg(not(target_os = "macos"))]
         crate::host::Os::Mac => {}
         crate::host::Os::Linux | crate::host::Os::Other => {}
+    }
+    // What runs an arm64 VM in TCG's place, where the QEMU has such an accelerator; never a
+    // failure, as TCG runs it without.
+    let found = crate::engine::installed(Profile::VmappleArm64, host);
+    if let Some(name) = &found.name {
+        line(true, "accelerator", format!("{name}, for arm64 VMs"));
+    } else if let Some(note) = crate::engine::refused_note(&found) {
+        line(true, "accelerator", note);
     }
     // reims-ctl's own window, which ends without a word where the desktop lacks a library of its.
     #[cfg(target_os = "linux")]
