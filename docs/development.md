@@ -26,10 +26,11 @@ working on the code needs what "What you need", below, lists.
 - The guest's side: `guest/`, the kexts that drive the device and the Metal bundle that turns the
   guest's Metal calls into its command stream. `guest/prebuilt` holds the built set, which
   reims-ctl puts in each VM's OpenCore image.
-- QEMU: `vendor/qemu` tracks
-  [`steelbrain/qemu-reims-vgpu@steelbrain/reims-vgpu-v11.2.0`](https://github.com/steelbrain/qemu-reims-vgpu/tree/steelbrain/reims-vgpu-v11.2.0):
-  `reims-graphics-pci` in C on the C API, which finds the library through pkg-config and links it
-  statically.
+- QEMU: `vendor/qemu` pins a commit from
+  [`tamseno/qemu-reims-vgpu@main`](https://github.com/tamseno/qemu-reims-vgpu/tree/main).
+  Its upstream is [`steelbrain/qemu-reims-vgpu`](https://github.com/steelbrain/qemu-reims-vgpu).
+  The Windows incremental build applies `patches/qemu.patch` to that pinned tree.
+  The C device `reims-graphics-pci` finds the library through pkg-config and links it statically.
 - The option ROM: `firmware/`, the device's UEFI driver, in C, which the guest's firmware runs.
   `firmware/prebuilt` holds the built ROM, which reims-ctl gives the device. `firmware/ambrosia`
   is the device's driver module for Ambrosia, which gives an arm64 guest's firmware an early

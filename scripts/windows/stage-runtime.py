@@ -461,8 +461,9 @@ copyright notices and licensing terms are under licenses/.
 * reims-util is from https://github.com/steelbrain/reims-util at {a.meta['util_commit']}.
   Its terms are GPL-2.0-or-later or LGPL-3.0-or-later. Its OpenCore-derived
   tables also carry the OpenCorePkg BSD-3-Clause terms.
-* QEMU is from https://github.com/steelbrain/qemu-reims-vgpu at
+* QEMU is from https://github.com/tamseno/qemu-reims-vgpu at
   {a.meta['vendor_qemu_commit']} with the supplied patches/qemu.patch.
+  Upstream is https://github.com/steelbrain/qemu-reims-vgpu.
   See licenses/qemu for the GPL v2, LGPL and individual component terms,
   firmware attribution and notices. QEMU uses keycodemapdb at
   {a.meta['keycodemapdb_commit']}.
