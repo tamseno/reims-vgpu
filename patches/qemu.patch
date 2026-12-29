@@ -435,7 +435,7 @@ index 6f126c5d0b275473a6d2b85e346dc961222aa6fa..5cd6c7c158233066e9ca40202e60cf17
  void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf);
 
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index 09c9c7fd8a10e8d8f0dad26e46562c1885741aa9..c2a2747550a16f4afb83221689c178956d59f43f 100644
+index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c6ac91f0c 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
 @@ -323,6 +323,7 @@ struct ReimsGraphicsPCIState {
@@ -616,9 +616,9 @@ index 09c9c7fd8a10e8d8f0dad26e46562c1885741aa9..c2a2747550a16f4afb83221689c17895
      }
      g_clear_pointer(&s->input_owed, g_free);
      for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
-@@ -3633,13 +3726,20 @@ static const VMStateDescription vmstate_reims_graphics_pci = {
- static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3655,13 +3748,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
  {
+     ERRP_GUARD();
      ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
 +    bool window = reims_graphics_window_wanted();
 +    /*
@@ -640,7 +640,7 @@ index 09c9c7fd8a10e8d8f0dad26e46562c1885741aa9..c2a2747550a16f4afb83221689c17895
  #ifdef CONFIG_EVENTFD
          .route_doorbell = reims_graphics_route_doorbell_cb,
  #endif
-@@ -3652,7 +3752,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3674,7 +3774,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
      RvgWindowConfig window_configs[RVG_GRAPHICS_DISPLAYS_MAX];
      const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
@@ -648,7 +648,7 @@ index 09c9c7fd8a10e8d8f0dad26e46562c1885741aa9..c2a2747550a16f4afb83221689c17895
      /*
       * The guest's architecture is this QEMU's target: the device answers an
       * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
-@@ -3877,10 +3976,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3899,10 +3998,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
          goto fail;
      }
@@ -671,7 +671,7 @@ index 09c9c7fd8a10e8d8f0dad26e46562c1885741aa9..c2a2747550a16f4afb83221689c17895
 
      pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
                       PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
-@@ -3985,6 +4092,7 @@ static void reims_graphics_pci_finalize(Object *obj)
+@@ -4019,6 +4126,7 @@ static void reims_graphics_pci_finalize(Object *obj)
          QSIMPLEQ_REMOVE_HEAD(&s->events, next);
          reims_graphics_event_free(event);
      }
@@ -680,21 +680,35 @@ index 09c9c7fd8a10e8d8f0dad26e46562c1885741aa9..c2a2747550a16f4afb83221689c17895
      g_hash_table_destroy(s->routes);
      qemu_mutex_destroy(&s->read_lock);
 diff --git a/hw/display/reims-ram-prefault.h b/hw/display/reims-ram-prefault.h
-index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..f8d953b89233c85bc2f7f10d86b035cc6c1d599c 100644
+index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7832be209 100644
 --- a/hw/display/reims-ram-prefault.h
 +++ b/hw/display/reims-ram-prefault.h
-@@ -34,7 +34,9 @@
+@@ -12,11 +12,9 @@
+  * call, and only while no piece of the pool waits.
+  *
+  * What it takes stays within what the guest takes by itself:
+- * - no page outside the machine's RAM. All of that is taken, however much it
+- *   is: macOS gives out its RAM from the top down and takes fresh pages before
+- *   those it has freed, so a guest of 16 GiB had touched 15.3 of them 30 s
+- *   after its Dock was there, with 9.6 GiB free by its own count (measured,
+- *   macOS 26.7.2);
++ * - no page outside the machine's RAM. A large guest can use its whole
++ *   mapping. Under WHPX, bound the portion by the host's dynamic budget
++ *   and prefer the high end, where macOS begins handing out RAM;
+  * - nothing below 1 MiB, whose mapping the chipset changes as the firmware
+  *   starts;
+  * - nothing once the host has less than a quarter of its memory available,
+@@ -37,6 +35,9 @@
 
  /* The most a call takes, at an address of its multiple. */
  #define REIMS_RAM_PREFAULT_SLICE (2 * MiB)
--/* The most of a guest's RAM that is taken. */
-+/* The default cap when no dynamic host-memory budget was set, and the
-+ * immediate boot-priority phase cap before post-boot low-priority tail
-+ * prefaulting takes over for larger guests. */
- #define REIMS_RAM_PREFAULT_MAX (8 * GiB)
++/* The immediate phase before the lower-priority tail of a WHPX
++ * prefault. This is not a cap on RAM covered by the whole operation. */
++#define REIMS_RAM_PREFAULT_MAX (8 * GiB)
  /* Where the RAM taken starts. */
  #define REIMS_RAM_PREFAULT_FLOOR (1 * MiB)
-@@ -48,10 +50,12 @@ typedef struct ReimsRamPrefault {
+ /* A PC has two ranges of RAM; a machine with more has the first ones taken. */
+@@ -49,10 +50,12 @@ typedef struct ReimsRamPrefault {
      struct {
          uint64_t gpa;
          uint64_t size;
@@ -708,10 +722,11 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..f8d953b89233c85bc2f7f10d86b035cc
      uint64_t maps;     /* the maps so far */
      unsigned refusals; /* the calls that failed on RAM still mapped */
      bool ended;        /* nothing more is taken, whatever is mapped */
-@@ -64,6 +68,20 @@ typedef struct ReimsRamPrefaultSlice {
+@@ -65,7 +68,21 @@ typedef struct ReimsRamPrefaultSlice {
      uint64_t map;
  } ReimsRamPrefaultSlice;
 
+-/* The bytes of the ranges mapped, from the floor up. */
 +/*
 + * Dynamic RAM prefault budget: reserve one quarter of host physical memory,
 + * align down to a 2 MiB slice, and fail closed on inconsistent statistics.
@@ -726,10 +741,11 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..f8d953b89233c85bc2f7f10d86b035cc
 +    return QEMU_ALIGN_DOWN(available - total / 4, REIMS_RAM_PREFAULT_SLICE);
 +}
 +
- /* The bytes of the ranges mapped, within the bounds above. */
++/* The bytes of the ranges mapped, within the bounds above. */
  static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
  {
-@@ -76,6 +94,18 @@ static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
+     uint64_t bytes = 0;
+@@ -77,6 +94,18 @@ static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
      return bytes;
  }
 
@@ -748,26 +764,19 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..f8d953b89233c85bc2f7f10d86b035cc
  /*
   * The guest's address space has [@gpa, @gpa + @size) of the machine's RAM
   * from now on, with none of it taken.
-@@ -84,16 +114,28 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
-                                           uint64_t size)
- {
-     uint64_t end = gpa + size;
-+    uint64_t cap = ram->budgeted ? ram->budget : REIMS_RAM_PREFAULT_MAX;
-+    uint64_t mapped = reims_ram_prefault_mapped(ram);
-
-     gpa = MAX(gpa, REIMS_RAM_PREFAULT_FLOOR);
+@@ -90,8 +119,25 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
      if (ram->ended || gpa >= end || ram->count == REIMS_RAM_PREFAULT_RANGES) {
          return;
      }
--    size = MIN(end - gpa,
--               REIMS_RAM_PREFAULT_MAX - reims_ram_prefault_mapped(ram));
-+    if (mapped >= cap) {
-+        return;
++    size = end - gpa;
++    if (ram->budgeted) {
++        uint64_t mapped = reims_ram_prefault_mapped(ram);
++
++        if (mapped >= ram->budget) {
++            return;
++        }
++        size = MIN(size, ram->budget - mapped);
 +    }
-+    size = MIN(end - gpa, cap - mapped);
-     if (size == 0) {
-         return;
-     }
 +    /*
 +     * macOS begins near the top of high RAM. A budget smaller than
 +     * the mapping must still cover that end. Keep low RAM and hosts
@@ -777,9 +786,12 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..f8d953b89233c85bc2f7f10d86b035cc
 +        gpa = end - size;
 +    }
      ram->ranges[ram->count].gpa = gpa;
-     ram->ranges[ram->count].size = size;
+-    ram->ranges[ram->count].size = end - gpa;
++    ram->ranges[ram->count].size = size;
      ram->ranges[ram->count].done = 0;
-@@ -133,6 +175,25 @@ static inline bool reims_ram_prefault_next(const ReimsRamPrefault *ram,
+     ram->ranges[ram->count].map = ++ram->maps;
+     ram->count++;
+@@ -129,6 +175,25 @@ static inline bool reims_ram_prefault_next(const ReimsRamPrefault *ram,
          if (ram->ranges[i].done == ram->ranges[i].size) {
              continue;
          }
@@ -805,7 +817,7 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..f8d953b89233c85bc2f7f10d86b035cc
          gpa = ram->ranges[i].gpa + ram->ranges[i].done;
          slice->gpa = gpa;
          slice->size = MIN(ram->ranges[i].size - ram->ranges[i].done,
-@@ -200,4 +261,63 @@ static inline bool reims_ram_prefault_spares(uint64_t total,
+@@ -196,4 +261,63 @@ static inline bool reims_ram_prefault_spares(uint64_t total,
      return available >= total / 4 + REIMS_RAM_PREFAULT_SLICE;
  }
 
@@ -2701,7 +2713,7 @@ index 0000000000000000000000000000000000000000..a867ff1d253d7011949cfc1c0cb12418
 +    return g_test_run();
 +}
 diff --git a/tests/unit/test-reims-ram-prefault.c b/tests/unit/test-reims-ram-prefault.c
-index 9f07af581e5f7953b151486bf76243744a21660f..1e581f8144ecd087772cbc4449953ea4f527f7c5 100644
+index 68eaa206d102ffe70db85676ea463c641d3886a7..9a3b18c124b4ac99abb22ccfeb814c17c51123ff 100644
 --- a/tests/unit/test-reims-ram-prefault.c
 +++ b/tests/unit/test-reims-ram-prefault.c
 @@ -193,9 +193,173 @@ static void test_a_host_short_of_memory_is_left_alone(void)
