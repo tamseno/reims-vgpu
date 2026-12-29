@@ -4317,9 +4317,12 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
 /// 10-bit 4:2:0, `'x422'` and `'xf22'`
 /// for 10-bit 4:2:2 and `'x444'` and `'xf44'` for 10-bit 4:4:4. Told of Apple2, an arm64 guest's
 /// WindowServer draws a layer over such a 10-bit surface, a frame of a ProRes film among them,
-/// through 505, 506 or 507, and leaves it black where the texture is nil. The matrix is the
-/// surface's `kIOSurfaceYCbCrMatrix`: `ITU_R_601_4`, `ITU_R_709_2` and `ITU_R_2020` are rt's
-/// BT.601, BT.709 and BT.2020. A `YCBCR8_420_2P` texture with no matrix reads as BT.601
+/// through 505, 506 or 507, and leaves it black where the texture is nil. Of an 8-bit surface it
+/// makes 500, 502 or 503, so `'422v'` and `'422f'` are 502 (measured on an Apple M3 Max under
+/// macOS 27.0.1: the textures `CARenderer` asks for, also where the device says Apple2 is its
+/// highest family). The matrix is the surface's `kIOSurfaceYCbCrMatrix`: `ITU_R_601_4`,
+/// `ITU_R_709_2` and `ITU_R_2020` are rt's BT.601, BT.709 and BT.2020. A `YCBCR8_420_2P` texture
+/// with no matrix reads as BT.601
 /// (docs/graphics-kext/dgpu-oracle.md, Q13). Measured on an Apple M4 Pro under macOS 27.2.1,
 /// three runs over each of `'420v'` and `'420f'` with varying luma and chroma, every texel of
 /// 32 x 16 read as with `ITU_R_601_4`, bit for bit. A `YCBCR8_444_2P` texture does too
@@ -4329,10 +4332,9 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
 /// range (read from metal2vulkan's conformance suite at ce1d6ab05b: its Metal side gives a
 /// surface of BT.601 no matrix, as a surface with none reads as BT.601 on an Apple M3 Max under
 /// macOS 27.0.1, and its `'xf20'` cases, whose bound is above, sample such a surface).
-/// Textures of 506, 507, 526 and 527 do as well (measured on an Apple M3 Max: every texel of
-/// 192 x 64 random codes, by a read, bit for bit, 506 and 507 in both ranges, 526 and 527 in video
-/// range), and read a surface of `SMPTE_240M_1995` as one of BT.709; 502 and 522 are taken to
-/// do the same (not measured).
+/// Textures of 502, 506, 507, 522, 526 and 527 do as well, and read a surface of
+/// `SMPTE_240M_1995` as one of BT.709 (measured on an Apple M3 Max under macOS 27.0.1: every texel
+/// of 192 x 64 random codes, by a read, bit for bit, each in both ranges).
 /// `SMPTE_240M_1995` is rt's BT.709: Metal reads 500, 503 and 505 with it as with `ITU_R_709_2`,
 /// bit for bit, in both ranges (measured on an Apple M3 Max under macOS 27.0.1: every texel of
 /// 64 x 64 random codes, two patterns, by a read, a nearest sample and a linear one between
@@ -11393,6 +11395,154 @@ mod tests {
         drop(buf);
         drop(device.known_blocks().forget(block.id));
         drop(block);
+    }
+
+    /// On the GPU the test holds: a texture over a buffer whose offset and rows are multiples of 16
+    /// bytes, an Apple GPU's linear alignment, and of no larger power of two reads the buffer's
+    /// bytes and writes them, whatever pitch the device's own linear images take: a blit out of it, a
+    /// kernel's write and a render pass's clear, over a Shared buffer, and over a Private one read
+    /// back through a blit of the buffer. No byte between the rows, before the first or past the last
+    /// changes. An arm64 guest's bundle makes such textures (`RgfxBuffer.mm`,
+    /// `rgfxAtLinearAlignment:`).
+    #[test]
+    fn a_texture_at_16_byte_rows_reads_and_writes_its_buffer_on_vulkan() {
+        use crate::core::platform::resource::Library as _;
+        use crate::core::platform::types::{ClearColor, MtlOrigin, MtlSize};
+        use crate::core::platform::values::{AttachmentDesc, RenderPassDesc};
+
+        const TEXWRITE: &[u8] =
+            include_bytes!("../../../../tests/shaders/compute_texwrite.metallib");
+        /// 37 RGBA8 texels, 148 bytes, in rows of 176 from byte 48.
+        const WIDTH: usize = 37;
+        const HEIGHT: usize = 9;
+        const OFFSET: usize = 48;
+        const PITCH: usize = 176;
+        const LENGTH: usize = 4096;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let library = device.new_library(TEXWRITE);
+        let library = library.expect("a metallib").expect("a library");
+        let function = library.new_function("tex_write");
+        let function = function.expect("a function");
+        let write = device.new_compute_pipeline_state_for_function(Some(&function));
+        let write = write.expect("a compute state").expect("a compute state");
+        let shared = || {
+            let made = device.new_buffer_of_length(LENGTH.to_u64(), 0);
+            made.expect("a Shared buffer")
+        };
+        let size = MtlSize::new(WIDTH.to_u64(), HEIGHT.to_u64(), 1);
+        // The buffer's bytes with each texel's, 4 bytes, as `texel` gives them.
+        let bytes_with = |filled: &[u8], texel: &dyn Fn(u8, u8) -> [u8; 4]| {
+            let mut bytes = filled.to_vec();
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let at = OFFSET + y * PITCH + 4 * x;
+                    let (x, y) = (u8::try_from(x).unwrap(), u8::try_from(y).unwrap());
+                    bytes[at..at + 4].copy_from_slice(&texel(x, y));
+                }
+            }
+            bytes
+        };
+        for storage in [0_u64, 0x20] {
+            // What the CPU wrote, each byte its place's.
+            let filled: Vec<u8> = (0..LENGTH)
+                .map(|at| u8::try_from((at * 7 + at / 251) % 256).unwrap())
+                .collect();
+            let (source, back, out) = (shared(), shared(), shared());
+            // SAFETY: the Shared buffer's contents are mapped, LENGTH bytes long.
+            unsafe {
+                let to = source.contents().as_ptr::<u8>();
+                to.copy_from_nonoverlapping(filled.as_ptr(), LENGTH);
+            }
+            let buffer = device.new_buffer_of_length(LENGTH.to_u64(), storage);
+            let buffer = buffer.expect("the buffer");
+            let whole = |from: &RtObj<RtBuffer>, to: &RtObj<RtBuffer>| {
+                blit_and_wait(
+                    &queue,
+                    vec![BlitCmd::CopyBufferToBuffer {
+                        source_buffer: Some(from),
+                        source_offset: 0,
+                        destination_buffer: Some(to),
+                        destination_offset: 0,
+                        size: LENGTH.to_u64(),
+                    }],
+                );
+            };
+            let bytes_now = || {
+                whole(&buffer, &back);
+                read(back.contents(), LENGTH)
+            };
+            whole(&source, &buffer);
+            let descriptor = platform.texture_descriptor(&TextureDesc {
+                pixel_format: 70,
+                width: WIDTH.to_u64(),
+                height: HEIGHT.to_u64(),
+                usage: 0x7,
+                resource_options: Some(storage),
+                ..TextureDesc::default()
+            });
+            let texture = buffer.new_texture(&descriptor, OFFSET.to_u64(), PITCH.to_u64());
+            let texture = texture.expect("a texture over the buffer");
+
+            // Read: its texels are the buffer's bytes at the rows.
+            let row = 4 * WIDTH;
+            blit_and_wait(
+                &queue,
+                vec![BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(&texture),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(0, 0, 0),
+                    source_size: size,
+                    destination_buffer: Some(&out),
+                    destination_offset: 0,
+                    destination_bytes_per_row: row.to_u64(),
+                    destination_bytes_per_image: (row * HEIGHT).to_u64(),
+                    options: None,
+                }],
+            );
+            let rows: Vec<u8> = (0..HEIGHT)
+                .flat_map(|y| &filled[OFFSET + y * PITCH..][..row])
+                .copied()
+                .collect();
+            assert_eq!(read(out.contents(), rows.len()), rows, "read, {storage:#x}");
+
+            // A kernel's write.
+            compute_and_wait(
+                &queue,
+                vec![
+                    ComputeCmd::SetComputePipelineState {
+                        state: Some(&write),
+                    },
+                    ComputeCmd::SetTexture {
+                        texture: Some(&texture),
+                        index: 0,
+                    },
+                    ComputeCmd::DispatchThreads {
+                        threads_per_grid: size,
+                        threads_per_threadgroup: MtlSize::new(8, 1, 1),
+                    },
+                ],
+            );
+            let written = bytes_with(&filled, &|x, y| [x, y, 0x80, 0xff]);
+            assert_eq!(bytes_now(), written, "a kernel's write, {storage:#x}");
+
+            // A render pass's clear.
+            let pass = RenderPassDesc::of_color(AttachmentDesc {
+                load_action: 2,
+                clear: ClearColor {
+                    red: 1.0,
+                    alpha: 1.0,
+                    ..ClearColor::default()
+                },
+                ..AttachmentDesc::color(&texture)
+            });
+            render_and_wait_of(&queue, None, &pass, vec![]);
+            let cleared = bytes_with(&filled, &|_, _| [0xff, 0, 0, 0xff]);
+            assert_eq!(bytes_now(), cleared, "a pass's clear, {storage:#x}");
+        }
     }
 
     /// On the GPU the test holds: [`import_known_runs`] imports non-contiguous 4 KiB page runs in

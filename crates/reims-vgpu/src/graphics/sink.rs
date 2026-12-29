@@ -20,8 +20,17 @@
 //! whole image's place (the layout's region), filtering linearly, so it fills the region whatever
 //! its size: its own, a smaller mode, a larger one, and the guest's last mode while the window is
 //! resized and the guest not yet following. At its own size each drawable pixel samples one texel
-//! at its centre, so the drawable takes the texel's bytes. The scanout's draw samples a texture
-//! over the scanout's pixels in its import (below), made at its first draw and kept with the
+//! at its centre, so the drawable takes the texel's bytes. A frame drawn at
+//! under half its size in either axis takes functions of its own ([`Drawn::FrameAverage`]), as one
+//! filtered sample a pixel skips texels there, and with them lines and parts of letters: each
+//! drawable pixel takes the average of the frame over the pixel, of the values the filter reads,
+//! so its brightness is what it was. Up to 7 texels a pixel each way the average is whole, each
+//! texel by the part of the pixel it covers; past that 4 x 4 samples are spread over the pixel.
+//! From half its size up one sample skips none, and the average changes little that shows and costs
+//! more: on a Radeon RX 550 (RADV), a 10-bit 3840 x 2160 surface into 2560 x 1440 pixels took 0.62
+//! ms of the GPU's time with one sample a pixel and 1.56 ms averaged, and small text drawn by each
+//! looked alike (measured 2026-12-29). The scanout's draw samples a texture over the scanout's
+//! pixels in its import (below), made at its first draw and kept with the
 //! import; where the platform refuses it the draw is `None`, counted as the display's refused view
 //! is ("The display's view").
 //!
@@ -600,8 +609,13 @@ const IMPORT_OPTIONS: u64 = 0;
 enum Drawn {
     /// What the display shows, through no colour.
     Frame,
+    /// The same of a frame drawn at under half its size, averaged over each pixel (the module doc,
+    /// "Sizes").
+    FrameAverage,
     /// What it shows, through the display pipe's colour.
     Color,
+    /// The same of a frame drawn at under half its size.
+    ColorAverage,
     /// What it shows, through the colour's table.
     Table,
     /// The guest's cursor, over the frame.
@@ -615,6 +629,8 @@ impl Drawn {
     fn label(self) -> &'static str {
         match self {
             Drawn::Frame => "reims-vgpu.display-present",
+            Drawn::FrameAverage => "reims-vgpu.display-present-average",
+            Drawn::ColorAverage => "reims-vgpu.display-pipe-color-average",
             Drawn::Color | Drawn::Table => "reims-vgpu.display-pipe-color",
             Drawn::Cursor => "reims-vgpu.display-cursor",
             Drawn::Overlay => "reims-vgpu.display-overlay",
@@ -624,13 +640,22 @@ impl Drawn {
 
 /// The display's functions in the platform's shader library: the vertex function every pipeline
 /// of the display takes, and its fragment functions, a frame's (and the cursor's and the
-/// overlay's), the colour's and its table's.
+/// overlay's), the colour's and its table's, then the frame's and the colour's of a frame drawn at
+/// under half its size.
 const VERTEX: &str = "displayPresentVertex";
-const FRAGMENTS: [&str; 3] = [
+const FRAGMENTS: [&str; 5] = [
     "displayPresentFragment",
     "displayPipeColorFragment",
     "displayPipeLutFragment",
+    "displayPresentAverageFragment",
+    "displayPipeColorAverageFragment",
 ];
+
+/// Whether `frame` has more than two texels to a pixel of its place `at` across or down, and so is
+/// averaged over each of them (the module doc, "Sizes").
+fn under_half<P: Platform>(frame: &P::Texture, at: PixelRect) -> bool {
+    frame.width() > at.width.saturating_mul(2) || frame.height() > at.height.saturating_mul(2)
+}
 
 /// A pipeline of the display, by what it draws and the drawable's pixel format.
 type MadePipeline<P> = ((Drawn, u64), <P as Platform>::RenderPipeline);
@@ -641,7 +666,7 @@ struct Converter<P: Platform> {
     /// [`VERTEX`].
     vertex: P::Function,
     /// [`FRAGMENTS`].
-    fragments: [P::Function; 3],
+    fragments: [P::Function; 5],
     /// The pipelines made so far.
     pipelines: Mutex<Vec<MadePipeline<P>>>,
     /// The strip's positions, float4 × 4.
@@ -661,7 +686,7 @@ impl<P: Platform> Converter<P> {
             return Some(pipeline.clone_ref());
         }
         let label = Some(drawn.label());
-        let [frame, color, table] = &self.fragments;
+        let [frame, color, table, frame_average, color_average] = &self.fragments;
         let plain = |fragment| {
             device.new_render_pipeline_state(&RenderPipelineDesc {
                 label,
@@ -673,7 +698,9 @@ impl<P: Platform> Converter<P> {
         };
         let made = match drawn {
             Drawn::Frame => plain(frame),
+            Drawn::FrameAverage => plain(frame_average),
             Drawn::Color => plain(color),
+            Drawn::ColorAverage => plain(color_average),
             Drawn::Table => plain(table),
             Drawn::Cursor | Drawn::Overlay => {
                 device.new_render_pipeline_state_full(&FullRenderPipelineDesc {
@@ -1638,13 +1665,14 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         };
         let Some(color) = color else {
             let converter = self.converter()?;
+            let drawn = if under_half::<P>(surface, place.image()) {
+                Drawn::FrameAverage
+            } else {
+                Drawn::Frame
+            };
             let strip = Strip {
                 converter: &converter,
-                pipeline: &converter.pipeline(
-                    &self.device,
-                    Drawn::Frame,
-                    texture.pixel_format(),
-                )?,
+                pipeline: &converter.pipeline(&self.device, drawn, texture.pixel_format())?,
                 binds: vec![RenderCmd::SetFragmentTexture {
                     texture: Some(surface),
                     index: 0,
@@ -1912,6 +1940,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
     ) -> Option<()> {
         let converter = self.converter()?;
         let drawn = match table {
+            None if under_half::<P>(surface, place.image()) => Drawn::ColorAverage,
             None => Drawn::Color,
             Some(_) => Drawn::Table,
         };
@@ -2023,7 +2052,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             || {
                 let library = self.device.new_shader_library().ok().flatten()?;
                 let function = |name| library.new_function(name);
-                let [frame, color, table] = FRAGMENTS;
+                let [frame, color, table, frame_average, color_average] = FRAGMENTS;
                 let buffer = |floats: &[f32]| {
                     let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
                     self.buffer_of(&bytes)
@@ -2032,7 +2061,13 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                     positions: buffer(&STRIP_POSITIONS)?,
                     coordinates: buffer(&STRIP_COORDINATES)?,
                     vertex: function(VERTEX)?,
-                    fragments: [function(frame)?, function(color)?, function(table)?],
+                    fragments: [
+                        function(frame)?,
+                        function(color)?,
+                        function(table)?,
+                        function(frame_average)?,
+                        function(color_average)?,
+                    ],
                     pipelines: Mutex::default(),
                 })
             },
@@ -3346,10 +3381,12 @@ mod tests {
             .filter(|c| c.sel == NAMED)
             .map(|c| c.args[0].clone())
             .collect();
-        let [frame, color, table] = FRAGMENTS;
+        let functions = [VERTEX].into_iter().chain(FRAGMENTS);
         assert_eq!(
             named,
-            [VERTEX, frame, color, table].map(|f| Arg::Str(f.to_owned()))
+            functions
+                .map(|f| Arg::Str(f.to_owned()))
+                .collect::<Vec<_>>()
         );
         assert_eq!(count_since(&platform, mark, BLIT), 0);
         assert_eq!(count_since(&platform, mark, DRAW), 1);
@@ -4544,6 +4581,66 @@ mod tests {
         assert_eq!(viewports(&platform, mark), [viewport_over(WHOLE)]);
     }
 
+    /// Only a frame drawn at under half its size, across or down, takes the functions that average
+    /// it over each pixel, through a colour and through none: one of half its size, one between
+    /// that and its own, one of its place's size and one smaller take the functions they took, and
+    /// so does one the drawable's edges cut
+    #[test]
+    fn only_a_frame_under_half_its_size_is_averaged() {
+        let (platform, draw, presented, drawable) = rig();
+        draw.without_tables();
+        let log = platform.call_log();
+        let whole = ImagePlace::from(WHOLE);
+        let narrow = PixelRect { width: 48, ..WHOLE };
+        let low = PixelRect {
+            height: 16,
+            ..WHOLE
+        };
+        let cut = ImagePlace {
+            region: narrow,
+            cut: (16, 0),
+        };
+        let invert: Table = Arc::from(vec![[1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0]]);
+        let (plain, average) = (
+            [Drawn::Frame, Drawn::Color],
+            [Drawn::FrameAverage, Drawn::ColorAverage],
+        );
+        for (case, (width, height), place, drawn) in [
+            ("its size", (64, 32), whole, plain),
+            ("smaller", (32, 16), whole, plain),
+            ("cut", (64, 32), cut, plain),
+            ("wider", (64, 32), narrow.into(), plain),
+            ("half across and down", (128, 64), whole, plain),
+            ("under half across", (130, 64), whole, average),
+            ("under half down", (128, 66), whole, average),
+            ("a row past half down", (64, 33), low.into(), average),
+            ("across alone", (130, 16), whole, average),
+        ] {
+            *draw.shown.scanout.lock() = Some(Scanout {
+                width,
+                height,
+                stride: 1024,
+                ..SCANOUT
+            });
+            for (color, drawn) in [None, Some(Arc::clone(&invert))].into_iter().zip(drawn) {
+                set_color(&presented, 1, [None, None, None, color]);
+                draw.converter().unwrap().pipelines.lock().clear();
+                let mark = log.mark();
+                let _ = draw.encode(&drawable, place, None, None).expect("a draw");
+                let made: Vec<_> = (log.since(mark).iter())
+                    .filter(|c| c.sel == NEW_PIPELINE)
+                    .map(|c| format!("{:?}", c.args[0]))
+                    .collect();
+                assert_eq!(made.len(), 1, "{case}: {made:?}");
+                // The whole label: its closing quote is escaped in the log.
+                assert!(
+                    made[0].contains(&format!("{}\\", drawn.label())),
+                    "{case}, {drawn:?}: {made:?}"
+                );
+            }
+        }
+    }
+
     /// Where the platform refuses the texture over the scanout's pixels a draw would sample, the
     /// draw answers nothing, the refusal counted as the display's refused view: nothing is encoded;
     /// the next draw makes the texture and draws through it
@@ -5176,8 +5273,8 @@ mod tests {
     /// On the Vulkan platform a frame larger than its place, a HiDPI mode's backing at 4/3 of the
     /// window's size, fills it, sampled down over it: an 8 x 8 scanout of four colours, a 4 x 4
     /// block each, its rows 256 bytes apart from a room's start, and an 8 x 8 BGRA8 surface of
-    /// them, drawn over a 6 x 6 drawable. Filtered linearly, each drawable pixel's texels lie in
-    /// one block at that step, so each of its 3 x 3 quarters is its block's colour
+    /// them, drawn over a 6 x 6 drawable. At that step the texels a drawable pixel covers lie in
+    /// one block, so each of its 3 x 3 quarters is its block's colour
     #[test]
     fn on_vulkan_a_larger_frame_fills_its_place() {
         let platform = crate::rt_test_end::platform();
@@ -5495,6 +5592,330 @@ mod tests {
                 unlike, None,
                 "{source} in {drawable:?}: a pixel unlike the frame's"
             );
+        }
+    }
+
+    /// On the Vulkan platform a frame drawn at under half its size is averaged over each of the
+    /// drawable's pixels, each texel by the part of the pixel it covers, so that lines a texel
+    /// thin, as a letter's are, come out as dark as they are wide wherever they fall: frames of
+    /// such lines down, such lines across, a pattern of single texels and one of chance, a
+    /// channel each, at a little under half, 4/9, 0.4, a sixth and an eighth of their size, and
+    /// at under half across alone, shrunk less down and enlarged; the scanout and a surface in `BGRA8Unorm` and in
+    /// `BGRA8Unorm_sRGB` (its bytes undecoded), and through a colour matrix, which takes the
+    /// average. Each byte is within 2 of the average computed in 64-bit floats, as a GPU's filter
+    /// weighs two texels in steps of 1/256
+    #[test]
+    fn on_vulkan_a_frame_under_half_its_size_is_averaged_over_each_pixel() {
+        let platform = crate::rt_test_end::platform();
+        crate::entry::run(|| {
+            for (frame, place) in [
+                ((96, 96), (47, 47)),
+                ((90, 90), (40, 40)),
+                ((100, 100), (40, 40)),
+                ((96, 96), (16, 16)),
+                ((96, 96), (12, 12)),
+                ((100, 100), (45, 90)),
+                ((100, 60), (45, 75)),
+            ] {
+                a_larger_frame_is_averaged(&platform, frame, place, thin);
+            }
+        });
+    }
+
+    /// On the Vulkan platform a frame of more texels a pixel than are averaged whole, as a small
+    /// window of a large screen shows, is averaged over samples spread evenly over each pixel: a
+    /// frame of 144 x 144 in blocks of 12 x 12 over 12 x 12 pixels is each block's colour, and one
+    /// of 200 x 200 over 10 x 10 pixels, half of it black and half white, each half's
+    #[test]
+    fn on_vulkan_a_much_larger_frame_is_averaged_over_spread_samples() {
+        let platform = crate::rt_test_end::platform();
+        crate::entry::run(|| {
+            let blocks = |x: usize, y: usize| thin(x / 12, y / 12);
+            a_larger_frame_is_averaged(&platform, (144, 144), (12, 12), blocks);
+            let halves = |x: usize, _: usize| [if x < 100 { 0 } else { 255 }; 4];
+            a_larger_frame_is_averaged(&platform, (200, 200), (10, 10), halves);
+        });
+    }
+
+    /// On the Vulkan platform a frame neither jumps nor changes its brightness as its window is
+    /// dragged past half its size, where the average takes over from the one sample: frames of
+    /// 200 x 200, one of thin lines and patterns and one of a white square on black, drawn at 103
+    /// to 97 pixels a side, each keep the mean of each channel within 1.5 of 255 of the frame's, and
+    /// the square's centre stays within 0.05 of a pixel of the image's middle
+    #[test]
+    fn on_vulkan_a_frame_passes_half_its_size_with_no_jump() {
+        let platform = crate::rt_test_end::platform();
+        crate::entry::run(|| {
+            const SIDE: usize = 200;
+            let square = |x: usize, y: usize| {
+                let inside = (60..140).contains(&x) && (60..140).contains(&y);
+                [if inside { 255 } else { 0 }; 4]
+            };
+            let frames: [fn(usize, usize) -> [u8; 4]; 2] = [thin, square];
+            for (frame, of) in frames.into_iter().enumerate() {
+                let mut whole = [0.0; 4];
+                for p in 0..SIDE * SIDE {
+                    for (sum, byte) in whole.iter_mut().zip(of(p % SIDE, p / SIDE)) {
+                        *sum += f64::from(byte) / (SIDE * SIDE) as f64;
+                    }
+                }
+                for side in 97..=103 {
+                    let drawn = drawn_over(&platform, (SIDE, SIDE), (side, side), of);
+                    let mut mean = [0.0; 4];
+                    let (mut across, mut down) = (0.0, 0.0);
+                    for (p, pixel) in drawn.chunks(4).enumerate() {
+                        for (sum, &byte) in mean.iter_mut().zip(pixel) {
+                            *sum += f64::from(byte) / (side * side) as f64;
+                        }
+                        across += f64::from(pixel[0]) * ((p % side) as f64 + 0.5);
+                        down += f64::from(pixel[0]) * ((p / side) as f64 + 0.5);
+                    }
+                    let far = mean.iter().zip(whole).any(|(m, w)| (m - w).abs() > 1.5);
+                    assert!(
+                        !far,
+                        "frame {frame} at {side}: {mean:?}, the frame's {whole:?}"
+                    );
+                    if frame == 1 {
+                        let sum = mean[0] * (side * side) as f64;
+                        let middle = side as f64 / 2.0;
+                        let off = [across / sum - middle, down / sum - middle];
+                        assert!(
+                            off.iter().all(|o| o.abs() < 0.05),
+                            "at {side}: off by {off:?}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// The bytes a scanout of `of`'s pixels, `width` x `height`, leaves in a drawable of `place`'s
+    /// pixels, BGRA.
+    fn drawn_over<P: ApiPlatform>(
+        platform: &Arc<P>,
+        (width, height): (usize, usize),
+        place: (usize, usize),
+        of: impl Fn(usize, usize) -> [u8; 4],
+    ) -> Vec<u8> {
+        use reims_vgpu_graphics::wire::RGFX_ALLOCATIONS_OFFSET;
+
+        const STRIDE: usize = 1024;
+        let region = Arc::new(crate::platform::test_region(
+            &**platform,
+            reims_vgpu_graphics::REGION_SIZE as usize,
+        ));
+        for y in 0..height {
+            let row: Vec<u8> = (0..width).flat_map(|x| of(x, y)).collect();
+            // SAFETY: the row lies inside the region, mapped while it lives.
+            unsafe {
+                let at = RGFX_ALLOCATIONS_OFFSET as usize + y * STRIDE;
+                std::ptr::copy_nonoverlapping(row.as_ptr(), region.base().add(at), row.len());
+            }
+        }
+        let shown = Arc::new(Shown::default());
+        *shown.scanout.lock() = Some(Scanout {
+            width: width as u32,
+            height: height as u32,
+            stride: STRIDE as u32,
+            offset: RGFX_ALLOCATIONS_OFFSET,
+        });
+        let presented = Arc::new(Presented::<P>::default());
+        let draw = ScanoutDraw::new(Arc::clone(platform), &region, &shown, &presented).unwrap();
+        let descriptor = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: place.0 as u64,
+            height: place.1 as u64,
+            usage: 0x1 | 0x4,
+            resource_options: Some(0),
+            ..TextureDesc::default()
+        });
+        let target = (platform.metal_device(None).unwrap())
+            .new_texture(&descriptor)
+            .unwrap();
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: place.0 as u64,
+            height: place.1 as u64,
+        };
+        let (command_buffer, _hold) = drawn_shown(&draw, &target, rect).unwrap();
+        command_buffer.commit().unwrap();
+        command_buffer.wait_until_completed();
+        assert_eq!(command_buffer.status(), CommandBufferStatus::COMPLETED);
+        let mut bytes = vec![0; place.0 * place.1 * 4];
+        platform.read_pixels(&target, &mut bytes, place.0 * 4);
+        bytes
+    }
+
+    /// Pixel `(x, y)` of a frame of details a texel wide: in blue a black line every fourth
+    /// column, in green one every fifth row, in red black and white in turns, in alpha by chance.
+    fn thin(x: usize, y: usize) -> [u8; 4] {
+        let of = |black: bool| if black { 0 } else { 255 };
+        let chance = (x * 2_654_435 + y * 40_503 + x * y * 97) >> 5;
+        [
+            of(x % 4 == 1),
+            of(y % 5 == 2),
+            of((x + y) % 2 == 0),
+            of(chance % 3 == 0),
+        ]
+    }
+
+    /// The texels that pixel `at` of `pixels` covers along an axis of `texels`, each with its part
+    /// of the pixel; where the axis has no more texels than pixels, of one texel's width about the
+    /// pixel's centre, the edge's texels repeated, as the filter weighs them.
+    fn covered(at: usize, texels: usize, pixels: usize) -> Vec<(usize, f64)> {
+        let step = texels as f64 / pixels as f64;
+        let width = step.max(1.0);
+        let from = (at as f64 + 0.5) * step - width / 2.0;
+        let to = from + width;
+        (from.floor() as i64..to.ceil() as i64)
+            .map(|t| {
+                let part = (t as f64 + 1.0).min(to) - (t as f64).max(from);
+                (t.clamp(0, texels as i64 - 1) as usize, part / width)
+            })
+            .collect()
+    }
+
+    /// The body of [`on_vulkan_a_frame_under_half_its_size_is_averaged_over_each_pixel`] and of the test after
+    /// it, inside the library's entry: a frame of `of`'s pixels, `(width, height)`, drawn over a
+    /// drawable of `place`'s pixels.
+    fn a_larger_frame_is_averaged<P: ApiPlatform>(
+        platform: &Arc<P>,
+        (width, height): (usize, usize),
+        place: (usize, usize),
+        of: impl Fn(usize, usize) -> [u8; 4],
+    ) {
+        use reims_vgpu_graphics::wire::RGFX_ALLOCATIONS_OFFSET;
+
+        const STRIDE: usize = 1024;
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|p| of(p % width, p / width))
+            .collect();
+        let region = Arc::new(crate::platform::test_region(
+            &**platform,
+            reims_vgpu_graphics::REGION_SIZE as usize,
+        ));
+        for (row, bytes) in pixels.chunks(width * 4).enumerate() {
+            // SAFETY: the row lies inside the region, mapped while it lives.
+            unsafe {
+                let at = RGFX_ALLOCATIONS_OFFSET as usize + row * STRIDE;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), region.base().add(at), bytes.len());
+            }
+        }
+        let shown = Arc::new(Shown::default());
+        *shown.scanout.lock() = Some(Scanout {
+            width: width as u32,
+            height: height as u32,
+            stride: STRIDE as u32,
+            offset: RGFX_ALLOCATIONS_OFFSET,
+        });
+        let presented = Arc::new(Presented::<P>::default());
+        let draw = ScanoutDraw::new(Arc::clone(platform), &region, &shown, &presented).unwrap();
+        let new_texture = |format: u64, usage: u64, (width, height): (usize, usize)| {
+            let descriptor = platform.texture_descriptor(&TextureDesc {
+                pixel_format: format,
+                width: width as u64,
+                height: height as u64,
+                usage,
+                resource_options: Some(0),
+                ..TextureDesc::default()
+            });
+            (platform.metal_device(None).unwrap())
+                .new_texture(&descriptor)
+                .unwrap()
+        };
+        let surface = |format: u64| {
+            let surface = new_texture(format, 0x1, (width, height));
+            // SAFETY: the bytes live across the call, which copies them out.
+            let range = unsafe {
+                HostRange::new(
+                    HostPtr::from_ptr(pixels.as_ptr().cast_mut()),
+                    pixels.len() as u64,
+                )
+            };
+            let whole = MtlRegion {
+                origin: MtlOrigin::new(0, 0, 0),
+                size: MtlSize::new(width as u64, height as u64, 1),
+            };
+            surface
+                .replace_region(whole, 0, 0, range, (width * 4) as u64, pixels.len() as u64)
+                .go_on();
+            surface
+        };
+        // Red and blue change places, at half their range from a quarter on.
+        let matrix: Table = Arc::from(vec![
+            [0.0, 0.0, 0.5, 0.25],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0, 0.25],
+        ]);
+        let average = |x: usize, y: usize| -> [f64; 4] {
+            let mut sum = [0.0; 4];
+            let across = covered(x, width, place.0);
+            for (row, down) in covered(y, height, place.1) {
+                for &(column, part) in &across {
+                    let texel = &pixels[(row * width + column) * 4..][..4];
+                    for (sum, &byte) in sum.iter_mut().zip(texel) {
+                        *sum += f64::from(byte) * part * down;
+                    }
+                }
+            }
+            sum
+        };
+        let mut changes = 0;
+        for (source, format, coloured) in [
+            ("the scanout", None, false),
+            ("a BGRA8Unorm surface", Some(80), false),
+            ("a BGRA8Unorm_sRGB surface", Some(81), false),
+            ("a BGRA8Unorm surface through a matrix", Some(80), true),
+        ] {
+            *presented.texture.lock() = format.map(|format| ShownTexture {
+                texture: surface(format),
+                view: Arc::default(),
+                hold: Arc::new(DisplayHold {
+                    span: None,
+                    answers: Mutex::default(),
+                    queued: false,
+                    stamps: Default::default(),
+                    handed: Default::default(),
+                }),
+            });
+            changes += 1;
+            let mut stages = [const { None }; 4];
+            stages[RGFX_COLOR_MATRIX as usize] = coloured.then(|| Arc::clone(&matrix));
+            *presented.color.lock() = (changes, Arc::new(DisplayColor { stages }));
+            let target = new_texture(80, 0x1 | 0x4, place);
+            let rect = PixelRect {
+                x: 0,
+                y: 0,
+                width: place.0 as u64,
+                height: place.1 as u64,
+            };
+            let (command_buffer, hold) = drawn_shown(&draw, &target, rect).expect(source);
+            command_buffer.commit().unwrap();
+            command_buffer.wait_until_completed();
+            assert_eq!(
+                command_buffer.status(),
+                CommandBufferStatus::COMPLETED,
+                "{source}"
+            );
+            drop(hold);
+            let mut bytes = vec![0; place.0 * place.1 * 4];
+            platform.read_pixels(&target, &mut bytes, place.0 * 4);
+            for (p, drawn) in bytes.chunks(4).enumerate() {
+                let (x, y) = (p % place.0, p / place.0);
+                let [b, g, r, a] = average(x, y);
+                let want = if coloured {
+                    [r * 0.5 + 63.75, g, b * 0.5 + 63.75, 255.0]
+                } else {
+                    [b, g, r, a]
+                };
+                let far = (drawn.iter().zip(want)).any(|(&d, w)| (f64::from(d) - w).abs() > 2.0);
+                assert!(
+                    !far,
+                    "{source}, {width} x {height} into {place:?}: pixel ({x}, {y}) is {drawn:?}, \
+                     the average {want:?}"
+                );
+            }
         }
     }
 }

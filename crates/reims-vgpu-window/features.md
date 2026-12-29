@@ -291,6 +291,14 @@ Unset or unparsable values give the defaults below.
   `manual` (on a 3840 × 2160 window above 1x, choose 2560 × 1440 in the
   guest's Displays settings: the window keeps its size, the image fills it,
   and a click lands under the pointer)
+- A guest's frame in a window of under half its size, across or down, is
+  averaged over each of the window's pixels, so that no line of the frame,
+  and no part of a letter, is left out. A window made that small shows the
+  guest's last mode so until the guest follows.
+  `test: reims-vgpu::graphics::sink::only_a_frame_under_half_its_size_is_averaged`,
+  `test: reims-vgpu::graphics::sink::on_vulkan_a_frame_under_half_its_size_is_averaged_over_each_pixel`,
+  `test: reims-vgpu::graphics::sink::on_vulkan_a_frame_passes_half_its_size_with_no_jump`,
+  `test: reims-vgpu::graphics::sink::on_vulkan_a_much_larger_frame_is_averaged_over_spread_samples`
 - On a screen from 1.1x to under 2x that guest is offered, after that mode
   and at the same rates, one more: as many pixels as make its HiDPI size the
   host's own desktop, 2/S of the window's width on a screen of scale S,
