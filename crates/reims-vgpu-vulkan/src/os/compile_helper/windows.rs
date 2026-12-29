@@ -104,11 +104,15 @@ pub(super) fn unresident(ranges: &[(u64, u64)]) -> u64 {
         while done < pages {
             let count = (pages - done).min(PAGES_ASKED);
             asked.clear();
-            asked.extend((0..count).map(|n| PSAPI_WORKING_SET_EX_INFORMATION {
-                VirtualAddress: std::ptr::without_provenance_mut(
-                    start.saturating_add((done + n).saturating_mul(page)).to_usize(),
-                ),
-                VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK { Flags: 0 },
+            asked.extend((0..count).map(|n| {
+                PSAPI_WORKING_SET_EX_INFORMATION {
+                    VirtualAddress: std::ptr::without_provenance_mut(
+                        start
+                            .saturating_add((done + n).saturating_mul(page))
+                            .to_usize(),
+                    ),
+                    VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK { Flags: 0 },
+                }
             }));
             let size = u32::try_from(size_of_val(asked.as_slice())).unwrap_or(0);
             // SAFETY: the pseudo-handle of this process, and a live buffer of `size` bytes, whose
@@ -169,7 +173,8 @@ fn unresident_sampled(aligned: &[(u64, u64)], total_pages: u64, page: u64) -> u6
     let size = u32::try_from(size_of_val(asked.as_slice())).unwrap_or(0);
     // SAFETY: the pseudo-handle of this process, and a live buffer of `size` bytes, whose
     // attributes the call writes; it reads no memory at the addresses.
-    let read = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), size) };
+    let read =
+        unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), size) };
     if read == 0 {
         return 0;
     }
@@ -179,9 +184,8 @@ fn unresident_sampled(aligned: &[(u64, u64)], total_pages: u64, page: u64) -> u6
         .count()
         .to_u64();
     let sampled = asked.len().to_u64();
-    let unresident_pages = u128::from(not)
-        .saturating_mul(u128::from(total_pages))
-        / u128::from(sampled);
+    let unresident_pages =
+        u128::from(not).saturating_mul(u128::from(total_pages)) / u128::from(sampled);
     u64::try_from(unresident_pages)
         .unwrap_or(total_pages)
         .saturating_mul(page)

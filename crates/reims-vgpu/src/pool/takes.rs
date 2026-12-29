@@ -174,8 +174,8 @@ fn opt_out_throttling() {
         ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: 0,
     };
-    let size = u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>())
-        .unwrap_or(u32::MAX);
+    let size =
+        u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>()).unwrap_or(u32::MAX);
     // SAFETY: current thread pseudo-handle and live `UNTHROTTLED` struct of exact byte size.
     let _ = unsafe {
         SetThreadInformation(
@@ -1689,8 +1689,8 @@ fn insert(set: &mut Ranges, range: Range<u64>) {
 
 #[cfg(test)]
 mod inline_take_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -1698,7 +1698,7 @@ mod inline_take_tests {
 
     use super::*;
     use crate::pool::tests::Hand;
-    use crate::pool::{BlockSource, HostBlocks, Pool, PoolConfig, PoolHost, BLOCK_LEN, HEADROOM};
+    use crate::pool::{BLOCK_LEN, BlockSource, HEADROOM, HostBlocks, Pool, PoolConfig, PoolHost};
 
     #[test]
     fn prezeroed_take_answers_inline_and_preserves_context_fifo_order() {
@@ -1737,7 +1737,12 @@ mod inline_take_tests {
         let pieces = {
             let mut list = added.0.lock();
             while list.len() < kept {
-                assert!(!added.1.wait_for(&mut list, Duration::from_secs(5)).timed_out());
+                assert!(
+                    !added
+                        .1
+                        .wait_for(&mut list, Duration::from_secs(5))
+                        .timed_out()
+                );
             }
             list.clone()
         };
@@ -1750,9 +1755,11 @@ mod inline_take_tests {
         for _ in 0..2500 {
             let has_zero = {
                 let st = pool.shared.state.lock();
-                st.pieces
-                    .values()
-                    .any(|p| p.zeros.iter().any(|(&s, &e)| e.saturating_sub(s) >= TAKE_ALIGN))
+                st.pieces.values().any(|p| {
+                    p.zeros
+                        .iter()
+                        .any(|(&s, &e)| e.saturating_sub(s) >= TAKE_ALIGN)
+                })
             };
             if has_zero {
                 ready = true;
@@ -1771,17 +1778,19 @@ mod inline_take_tests {
         let ran_cb = Arc::clone(&ran_inline);
         let same_cb = Arc::clone(&same_thread);
         let res_cb = Arc::clone(&result_slot);
-        assert!(ledger
-            .take(
-                7,
-                TAKE_ALIGN,
-                Box::new(move |taken| {
-                    same_cb.store(thread::current().id() == caller, Ordering::SeqCst);
-                    *res_cb.lock() = taken;
-                    ran_cb.store(true, Ordering::SeqCst);
-                }),
-            )
-            .is_ok());
+        assert!(
+            ledger
+                .take(
+                    7,
+                    TAKE_ALIGN,
+                    Box::new(move |taken| {
+                        same_cb.store(thread::current().id() == caller, Ordering::SeqCst);
+                        *res_cb.lock() = taken;
+                        ran_cb.store(true, Ordering::SeqCst);
+                    }),
+                )
+                .is_ok()
+        );
         assert!(
             ran_inline.load(Ordering::SeqCst),
             "pre-zeroed take must answer synchronously before take() returns"
@@ -1798,32 +1807,36 @@ mod inline_take_tests {
         let order = Arc::new((Mutex::new(Vec::<u32>::new()), Condvar::new()));
         let o1 = Arc::clone(&order);
         let long = 2 * BLOCK_LEN;
-        assert!(ledger
-            .take(
-                7,
-                long,
-                Box::new(move |taken| {
-                    assert!(taken.is_some());
-                    o1.0.lock().push(1);
-                    o1.1.notify_all();
-                }),
-            )
-            .is_ok());
+        assert!(
+            ledger
+                .take(
+                    7,
+                    long,
+                    Box::new(move |taken| {
+                        assert!(taken.is_some());
+                        o1.0.lock().push(1);
+                        o1.1.notify_all();
+                    }),
+                )
+                .is_ok()
+        );
         let second_inline = Arc::new(AtomicBool::new(false));
         let s2 = Arc::clone(&second_inline);
         let o2 = Arc::clone(&order);
-        assert!(ledger
-            .take(
-                7,
-                TAKE_ALIGN,
-                Box::new(move |taken| {
-                    assert!(taken.is_some());
-                    s2.store(true, Ordering::SeqCst);
-                    o2.0.lock().push(2);
-                    o2.1.notify_all();
-                }),
-            )
-            .is_ok());
+        assert!(
+            ledger
+                .take(
+                    7,
+                    TAKE_ALIGN,
+                    Box::new(move |taken| {
+                        assert!(taken.is_some());
+                        s2.store(true, Ordering::SeqCst);
+                        o2.0.lock().push(2);
+                        o2.1.notify_all();
+                    }),
+                )
+                .is_ok()
+        );
         assert!(
             !second_inline.load(Ordering::SeqCst),
             "take behind an in-flight take of the same context must preserve strict FIFO order"
@@ -1836,13 +1849,23 @@ mod inline_take_tests {
                 if let Some(&(at, _)) = list[kept..].iter().find(|&&(_, len)| len >= long) {
                     break at;
                 }
-                assert!(!added.1.wait_for(&mut list, Duration::from_secs(5)).timed_out());
+                assert!(
+                    !added
+                        .1
+                        .wait_for(&mut list, Duration::from_secs(5))
+                        .timed_out()
+                );
             }
         };
         assert!(pool.added(long_at).is_ok());
         let mut seq = order.0.lock();
         while seq.len() < 2 {
-            assert!(!order.1.wait_for(&mut seq, Duration::from_secs(5)).timed_out());
+            assert!(
+                !order
+                    .1
+                    .wait_for(&mut seq, Duration::from_secs(5))
+                    .timed_out()
+            );
         }
         assert_eq!(*seq, vec![1, 2], "context FIFO order violated");
     }

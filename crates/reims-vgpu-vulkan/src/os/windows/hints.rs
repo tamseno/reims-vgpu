@@ -13,12 +13,12 @@ use std::sync::OnceLock;
 
 use crate::first_time;
 
-use windows_sys::core::BOOL;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, SetThreadInformation,
     THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
     THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
 };
+use windows_sys::core::BOOL;
 
 use crate::core::num::ToU64 as _;
 
@@ -129,7 +129,8 @@ pub(crate) fn opt_out_process_throttling() {
     let Some(set_process_info) = call else {
         return;
     };
-    let size = u32::try_from(std::mem::size_of::<ProcessPowerThrottlingState>()).unwrap_or(u32::MAX);
+    let size =
+        u32::try_from(std::mem::size_of::<ProcessPowerThrottlingState>()).unwrap_or(u32::MAX);
     // SAFETY: pseudo-handle for the current process.
     let process = unsafe { GetCurrentProcess() };
     let full = ProcessPowerThrottlingState {

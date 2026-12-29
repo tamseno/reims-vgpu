@@ -14,9 +14,9 @@ use std::ffi::c_void;
 use std::num::NonZeroU64;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(test, feature = "testkit"))]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
@@ -68,9 +68,7 @@ fn dwm_timing_fn() -> Option<DwmGetCompositionTimingInfoFn> {
             return None;
         }
         // SAFETY: valid module handle and null-terminated ASCII symbol name.
-        let sym = unsafe {
-            GetProcAddress(module, c"DwmGetCompositionTimingInfo".as_ptr().cast())
-        };
+        let sym = unsafe { GetProcAddress(module, c"DwmGetCompositionTimingInfo".as_ptr().cast()) };
         if sym.is_null() {
             return None;
         }
@@ -343,8 +341,8 @@ impl Wake {
             ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
             StateMask: 0,
         };
-        let size = u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>())
-            .unwrap_or(u32::MAX);
+        let size =
+            u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>()).unwrap_or(u32::MAX);
         // SAFETY: current thread pseudo-handle and live `UNTHROTTLED` struct of exact byte size.
         let thread = unsafe { GetCurrentThread() };
         // SAFETY: as above.
@@ -504,7 +502,10 @@ mod tests {
         let target = start.saturating_add(2_000_000);
         Wake::sleep_until_ns(target);
         let ended = crate::clock::now_ns();
-        assert!(ended >= target, "woke early: ended={ended} < target={target}");
+        assert!(
+            ended >= target,
+            "woke early: ended={ended} < target={target}"
+        );
         assert!(
             ended.saturating_sub(target) < 5_000_000,
             "overshoot too large: {} us",
@@ -524,8 +525,8 @@ mod tests {
                     ControlMask: 0,
                     StateMask: 0,
                 };
-                let size = u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>())
-                    .unwrap();
+                let size =
+                    u32::try_from(std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>()).unwrap();
                 // SAFETY: current thread handle and live output struct.
                 let ok = unsafe {
                     GetThreadInformation(

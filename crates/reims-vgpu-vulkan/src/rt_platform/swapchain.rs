@@ -3840,8 +3840,11 @@ mod tests {
             eprintln!("skipped: the device or the surface has no FIFO_LATEST_READY");
             return;
         }
-        (swapchain.mode, swapchain.present_wait, swapchain.mailbox_pace) =
-            (FIFO_LATEST_READY, None, None);
+        (
+            swapchain.mode,
+            swapchain.present_wait,
+            swapchain.mailbox_pace,
+        ) = (FIFO_LATEST_READY, None, None);
         for n in 0..8 {
             let frame = take(&mut swapchain, (128, 96));
             let made = clear_and_commit(&device, &swapchain, frame);

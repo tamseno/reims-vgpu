@@ -469,7 +469,14 @@ fn connect_windows(
     reading.set_read_timeout(Some(WINDOWS_READ_POLL))?;
     let closed = Arc::new(AtomicBool::new(false));
     let reader_closed = Arc::clone(&closed);
-    Ok((Link { socket: stream, closed }, reading, reader_closed))
+    Ok((
+        Link {
+            socket: stream,
+            closed,
+        },
+        reading,
+        reader_closed,
+    ))
 }
 
 /// Links `device`, whose lock `inner` is, to the arbiter where it shares the host's adapter and
@@ -1341,7 +1348,10 @@ mod windows_tests {
         );
         let mut buf = [0u8; 32];
         assert!(device.read(&mut buf) > 0, "model answered locally");
-        assert!(device.next_look().is_some(), "offline look should be scheduled");
+        assert!(
+            device.next_look().is_some(),
+            "offline look should be scheduled"
+        );
 
         // Trigger background look_for_arbiter connect while measuring device lock latency on a
         // foreground caller (`pending()`).
@@ -1391,12 +1401,14 @@ mod windows_tests {
                 got.extend_from_slice(&tmp[..n]);
             }
             assert_eq!(&got[..3], &[0x01, 0xFE, 0xFF], "HELLO first");
-            assert_eq!(&got[11..15], &[0x01, 0x09, 0x10, 0x00], "READ_BD_ADDR check");
+            assert_eq!(
+                &got[11..15],
+                &[0x01, 0x09, 0x10, 0x00],
+                "READ_BD_ADDR check"
+            );
             // Reply matching BD_ADDR so the device promotes to Standing::Guests and forwards Reset.
             stream
-                .write_all(&[
-                    0x04, 0x0E, 0x0A, 0x01, 0x09, 0x10, 0x00, 2, 0, 0, 0, 0, 1,
-                ])
+                .write_all(&[0x04, 0x0E, 0x0A, 0x01, 0x09, 0x10, 0x00, 2, 0, 0, 0, 0, 1])
                 .unwrap();
             let _ = stream.flush();
             while got.len() < 19 {
@@ -1404,7 +1416,11 @@ mod windows_tests {
                 assert!(n > 0);
                 got.extend_from_slice(&tmp[..n]);
             }
-            assert_eq!(&got[15..19], &[0x01, 0x03, 0x0C, 0x00], "HCI Reset forwarded");
+            assert_eq!(
+                &got[15..19],
+                &[0x01, 0x03, 0x0C, 0x00],
+                "HCI Reset forwarded"
+            );
             // Reply Command Complete for HCI Reset.
             stream
                 .write_all(&[0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00])

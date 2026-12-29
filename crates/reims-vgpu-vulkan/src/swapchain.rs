@@ -1129,7 +1129,8 @@ mod tests {
             FIFO_LATEST_READY.as_raw()
         );
         assert_eq!(
-            choose_present_mode_with(&fifo_plus_lr, false, true, Some("fifo_latest_ready")).as_raw(),
+            choose_present_mode_with(&fifo_plus_lr, false, true, Some("fifo_latest_ready"))
+                .as_raw(),
             M::FIFO.as_raw()
         );
     }
@@ -1144,7 +1145,9 @@ mod tests {
         assert!(fifo_latest_ready_enabled_from(Some("1")));
         assert!(fifo_latest_ready_enabled_from(Some("true")));
         assert!(fifo_latest_ready_enabled_from(Some("on")));
-        for off in ["0", " 0 ", "false", "FALSE", "False", "off", "OFF", "no", "NO"] {
+        for off in [
+            "0", " 0 ", "false", "FALSE", "False", "off", "OFF", "no", "NO",
+        ] {
             assert!(
                 !fifo_latest_ready_enabled_from(Some(off)),
                 "expected {off:?} to disable FIFO_LATEST_READY"

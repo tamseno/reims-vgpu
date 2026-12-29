@@ -1383,14 +1383,19 @@ mod tests {
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let under = HiddenWindow::new((64, 48));
         // SAFETY: `under` outlives `window`.
-        let mut window =
-            unsafe { DirectWindow::new_with_mode(&device, under.handle(), DirectMode::DcompComposed) }
-                .expect("DcompComposed creation");
+        let mut window = unsafe {
+            DirectWindow::new_with_mode(&device, under.handle(), DirectMode::DcompComposed)
+        }
+        .expect("DcompComposed creation");
         window.set_refresh(6_250_000); // 160 Hz
         let mut slots = Vec::new();
         for frame in 0..18 {
             take(&mut window, (64, 48));
-            assert_eq!(window.early, frame > 0, "frame {frame} should pipeline ahead at 160 Hz");
+            assert_eq!(
+                window.early,
+                frame > 0,
+                "frame {frame} should pipeline ahead at 160 Hz"
+            );
             slots.push(window.at);
             let texture = window.texture().expect("frame texture");
             let drawn = asks::cleared(&window.device, texture, |cb| window.encode_ready(cb))
@@ -1411,8 +1416,8 @@ mod tests {
         take(&mut window, (80, 40));
         assert!(!window.early);
         let texture = window.texture().expect("resized texture");
-        let drawn = asks::cleared(&window.device, texture, |cb| window.encode_ready(cb))
-            .expect("a clear");
+        let drawn =
+            asks::cleared(&window.device, texture, |cb| window.encode_ready(cb)).expect("a clear");
         assert_eq!(window.present(&drawn), Present::Taken);
         let seen = pixels(&window);
         assert_eq!(seen.len(), 80 * 40);
