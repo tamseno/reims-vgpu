@@ -1039,6 +1039,36 @@ impl EncoderKind {
     }
 }
 
+/// Guest encoders commonly name a few buffers and no roles. Keep those
+/// guest ids in the list itself. A zero terminates a short list. On the
+/// first role or fifth distinct id use the full representation, retaining
+/// the original order and the last name used to count overflow.
+#[derive(Clone, Debug)]
+enum KeptNames {
+    Guest([u64; 4]),
+    List { names: Vec<Name>, last: Name },
+}
+
+impl Default for KeptNames {
+    fn default() -> Self {
+        Self::Guest([0; 4])
+    }
+}
+
+impl KeptNames {
+    fn names(&self) -> impl Iterator<Item = Name> + '_ {
+        let (ids, other): (&[u64], &[Name]) = match self {
+            Self::Guest(ids) => (ids, &[]),
+            Self::List { names, .. } => (&[], names),
+        };
+        ids.iter()
+            .copied()
+            .take_while(|&id| id != 0)
+            .map(Name::of_id)
+            .chain(other.iter().copied())
+    }
+}
+
 /// The objects an encoder names in one of its lists ([`EncoderNames`]), by their names
 /// ([`Name`]): each once, by its guest id, or by its role where it has no guest id, in the order
 /// first named, the first [`IDS_KEPT`]; past them, the names of others counted, one named over and
@@ -1047,20 +1077,19 @@ impl EncoderKind {
 #[derive(Clone, Debug, Default)]
 pub struct Ids {
     /// The objects named, each once, in the order first named: the first [`IDS_KEPT`].
-    kept: Vec<Name>,
+    kept: KeptNames,
     /// How many names of objects past those kept.
     past: u64,
     /// How many names of objects with neither a guest id nor a role.
     unnamed: u64,
-    /// The name noted last, by which an encoder that binds one buffer at each draw is told it
-    /// names nothing new without the look through those kept. No part of what the list says.
-    last: Name,
 }
 
 impl PartialEq for Ids {
     /// Whether both say the same.
     fn eq(&self, other: &Ids) -> bool {
-        (&self.kept, self.past, self.unnamed) == (&other.kept, other.past, other.unnamed)
+        self.past == other.past
+            && self.unnamed == other.unnamed
+            && self.kept.names().eq(other.kept.names())
     }
 }
 
@@ -1078,37 +1107,59 @@ impl Ids {
         self.note(named.name());
     }
 
-    /// Notes a name of the object `name` names: where it is not the last noted, a look through the
-    /// at most [`IDS_KEPT`] names kept, for its guest id where it has one, else for its role.
+    /// Keeps a name by its guest id, or by its role if it has no id.
     pub fn note(&mut self, name: Name) {
         if !name.names() {
             self.unnamed += 1;
             return;
         }
-        if name == self.last {
-            return;
+        if let KeptNames::Guest(ids) = &mut self.kept {
+            if name.role.is_none() {
+                for slot in ids {
+                    if *slot == name.id {
+                        return;
+                    }
+                    if *slot == 0 {
+                        *slot = name.id;
+                        return;
+                    }
+                }
+            }
+            // Only a full list can count overflow, so the last name
+            // before this transition never changes an overflow count.
+            let mut names = Vec::with_capacity(8);
+            names.extend(self.kept.names());
+            self.kept = KeptNames::List {
+                names,
+                last: Name::default(),
+            };
         }
-        self.last = name;
-        let seen = match name.id {
-            0 => self.kept.contains(&name),
-            id => self.kept.iter().any(|kept| kept.id == id),
-        };
-        if !seen {
-            match self.kept.len() < IDS_KEPT {
-                true => self.kept.push(name),
-                false => self.past += 1,
+        if let KeptNames::List { names, last } = &mut self.kept {
+            if name == *last {
+                return;
+            }
+            *last = name;
+            let seen = match name.id {
+                0 => names.contains(&name),
+                id => names.iter().any(|kept| kept.id == id),
+            };
+            if !seen {
+                match names.len() < IDS_KEPT {
+                    true => names.push(name),
+                    false => self.past += 1,
+                }
             }
         }
     }
 
     /// Whether it holds no name.
     fn is_empty(&self) -> bool {
-        self.kept.is_empty() && self.past == 0 && self.unnamed == 0
+        self.kept.names().next().is_none() && self.past == 0 && self.unnamed == 0
     }
 
     /// Notes `other`'s names and counts in this list.
     fn join(&mut self, other: &Ids) {
-        for &name in &other.kept {
+        for name in other.kept.names() {
             self.note(name);
         }
         self.past += other.past;
@@ -1120,7 +1171,11 @@ impl Ids {
         if self.is_empty() {
             return "none".to_owned();
         }
-        let mut parts = self.kept.iter().map(Name::text).collect::<Vec<_>>();
+        let mut parts = self
+            .kept
+            .names()
+            .map(|name| name.text())
+            .collect::<Vec<_>>();
         if self.past > 0 {
             parts.push(format!(
                 "{} more names past the first {IDS_KEPT} objects",
@@ -2997,6 +3052,41 @@ mod tests {
             ids.add(id);
         }
         ids
+    }
+
+    #[test]
+    fn short_guest_lists_keep_the_same_names_through_roles_and_overflow() {
+        let mut inline = ids(&[1, 2, 1, 3, 4, 4, 2]);
+        assert!(matches!(inline.kept, KeptNames::Guest([1, 2, 3, 4])));
+        let mut list = inline.clone();
+        // A role added later to a known id leaves the original name intact.
+        list.note(Name {
+            id: 3,
+            role: Some(Role::Presented),
+        });
+        assert_eq!(list, inline);
+        assert_eq!(list.text(), inline.text());
+        inline.add(5);
+        assert!(matches!(inline.kept, KeptNames::List { .. }));
+        list.add(5);
+        assert_eq!(inline, list);
+        list.note(Name::of_role(Role::ColorTable));
+        list.note(Name::of_role(Role::ColorRamp));
+        list.note(Name::of_role(Role::ColorTable));
+        for id in 6..=30 {
+            list.add(id);
+        }
+        assert_eq!(list.kept.names().count(), IDS_KEPT);
+        list.add(31);
+        list.add(0);
+        list.add(31);
+        list.add(1);
+        list.add(31);
+        assert_eq!((list.past, list.unnamed), (2, 1));
+        let mut joined = ids(&[1, 2]);
+        joined.join(&list);
+        assert_eq!(joined, list);
+        assert_eq!(joined.text(), list.text());
     }
 
     /// An encoder's names join its command buffer's list as it ends, once, or as it goes unended,

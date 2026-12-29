@@ -198,6 +198,23 @@ impl<'a> Attached<'a> {
     }
 }
 
+/// The attachment metadata an open render encoder keeps. A pass of one
+/// attachment stores it with its encoder. A pass of several still keeps
+/// the entire list in attachment order, including depth and stencil.
+pub(super) enum Targets {
+    One(Target),
+    List(Vec<Target>),
+}
+
+impl Targets {
+    pub(super) fn as_slice(&self) -> &[Target] {
+        match self {
+            Self::One(target) => std::slice::from_ref(target),
+            Self::List(list) => list,
+        }
+    }
+}
+
 impl RenderPassDesc<'_, RtPlatform> {
     /// The pass's attachments: the colours in index order, then depth, then stencil.
     fn attached(&self) -> impl Iterator<Item = Attached<'_>> {
@@ -310,6 +327,25 @@ impl RenderPassDesc<'_, RtPlatform> {
     /// and the first line of rt's refusals of a draw into the pass of a state of other formats
     /// (`super::render`).
     pub fn targets(&self) -> Vec<Target> {
+        self.target_iter().collect()
+    }
+
+    pub(super) fn encoder_targets(&self) -> Targets {
+        let mut targets = self.target_iter();
+        let Some(first) = targets.next() else {
+            return Targets::List(Vec::new());
+        };
+        let Some(second) = targets.next() else {
+            return Targets::One(first);
+        };
+        let mut list = Vec::with_capacity(4);
+        list.push(first);
+        list.push(second);
+        list.extend(targets);
+        Targets::List(list)
+    }
+
+    fn target_iter(&self) -> impl Iterator<Item = Target> {
         let one = |a: Attached<'_>| {
             let d = a.texture.rt().descriptor();
             Target {
@@ -325,18 +361,22 @@ impl RenderPassDesc<'_, RtPlatform> {
                 made: std::sync::Arc::clone(a.texture.made()),
             }
         };
-        self.attached().map(one).collect()
+        self.attached().map(one)
     }
 
     /// The tiled textures the pass's attachments render and resolve into (`super::tiled`).
     pub fn tiled(&self) -> Vec<std::sync::Arc<Tiled>> {
+        self.tiled_refs().cloned().collect()
+    }
+
+    /// Each texture remains borrowed from this descriptor until the take
+    /// has kept the stale ones. Preserve attachment-then-resolve order.
+    pub(super) fn tiled_refs(&self) -> impl Iterator<Item = &std::sync::Arc<Tiled>> {
         let textures = self.attached().flat_map(|a| {
             let resolve = a.resolve.map(|resolve| resolve.0);
             std::iter::once(a.texture).chain(resolve)
         });
-        textures
-            .filter_map(|texture| texture.tiled().cloned())
-            .collect()
+        textures.filter_map(|texture| texture.tiled())
     }
 
     /// Notes in `used` the copies the pass's attachments, their resolves and its visibility
@@ -874,10 +914,20 @@ mod tests {
         assert_eq!(d.default_raster_sample_count, 0);
         assert!(d.visibility_result_buffer.is_none());
 
+        assert!(Pass::default().encoder_targets().as_slice().is_empty());
+
         // Each colour attachment, at Metal's defaults and as given, the others Metal's.
         for i in 0..rt::MAX_COLOR_ATTACHMENTS {
             let mut pass = Pass::default();
             pass.colors[i] = Some(AttachmentDesc::color(&target));
+            let targets = pass.encoder_targets();
+            assert!(matches!(targets, Targets::One(_)));
+            assert_eq!(targets.as_slice()[0].point, Point::Color(i));
+            assert!(std::sync::Arc::ptr_eq(
+                &targets.as_slice()[0].made,
+                target.made()
+            ));
+            assert!(pass.tiled_refs().next().is_none());
             let d = pass.rt_pass().expect("rt's descriptor");
             let c = &d.color_attachments[i];
             is(&c.texture, &target);
@@ -961,6 +1011,16 @@ mod tests {
             ..Pass::default()
         };
         let d = pass.rt_pass().expect("rt's descriptor");
+        let targets = pass.encoder_targets();
+        assert!(matches!(targets, Targets::List(_)));
+        let targets = targets.as_slice();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            (targets[0].point, targets[1].point),
+            (Point::Depth, Point::Stencil)
+        );
+        assert!(targets[0].resolves);
+        assert_eq!(targets[1].level, 1);
         let z = &d.depth_attachment;
         is(&z.texture, &target);
         is(&z.resolve_texture, &into);

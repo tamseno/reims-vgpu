@@ -189,6 +189,7 @@ use super::blit::{Stop, report};
 use super::command::{Kept, OpenMark};
 use super::compute::{declared, resource, resource_usage, size, slots, small};
 use super::copied::Used;
+use super::descriptor::Targets;
 use super::diag::{Point, Target, Use};
 use super::fault::{EncoderKind, EncoderNames, Naming};
 use super::render_pipeline::{Formats, Raster, RtRenderPipeline, StageMasks};
@@ -208,7 +209,7 @@ pub struct RtRenderEncoder {
     open: ReentrantMutex<RefCell<Open>>,
     /// Its pass's targets, for the first line of rt's refusals of a draw of a state of other
     /// formats ([`FormatsDetail`]).
-    targets: Vec<Target>,
+    targets: Targets,
     /// Its pass's `defaultRasterSampleCount`, the samples of a pass with no attachment, for that
     /// line.
     default_samples: u32,
@@ -318,7 +319,25 @@ impl RtRenderEncoder {
         operands: bool,
         default_samples: u32,
     ) -> RtRenderEncoder {
-        let names = pass_names(&targets, operands);
+        Self::with_targets(
+            encoder,
+            mark,
+            kept,
+            Targets::List(targets),
+            operands,
+            default_samples,
+        )
+    }
+
+    pub(super) fn with_targets(
+        encoder: rt::RenderCommandEncoder,
+        mark: OpenMark,
+        kept: Kept,
+        targets: Targets,
+        operands: bool,
+        default_samples: u32,
+    ) -> RtRenderEncoder {
+        let names = pass_names(targets.as_slice(), operands);
         RtRenderEncoder {
             open: ReentrantMutex::new(RefCell::new(Open {
                 rt: Some(encoder),
@@ -344,7 +363,7 @@ impl RtRenderEncoder {
         if !of.mark.is_of(open) {
             return Some(PassWhole::CommandBuffer);
         }
-        let resolves = self.targets.iter().any(|t| t.resolves);
+        let resolves = self.targets.as_slice().iter().any(|t| t.resolves);
         #[cfg(any(test, feature = "testkit"))]
         let resolves = resolves && !crate::core::testkit::CUT_RESOLVES.get();
         if resolves {
@@ -366,7 +385,7 @@ impl RtRenderEncoder {
 
     /// What a cut of its pass has the GPU move.
     pub(super) fn moved(&self) -> PassMoved {
-        super::descriptor::moved(&self.targets)
+        super::descriptor::moved(self.targets.as_slice())
     }
 
     /// Ends the pass so far in the command buffer that holds it, and goes on with it in the one
@@ -392,12 +411,15 @@ impl RtRenderEncoder {
         if let Some(state) = &of.pipeline {
             kept.keep(state.id(), || Box::new(state.clone_ref()));
         }
-        for target in &self.targets {
+        for target in self.targets.as_slice() {
             kept.uses().add_made(&target.made, Use::Rendered);
         }
         let operands = (of.naming.names()).is_some_and(|names| names.operands.is_some());
         // The earlier one's names join its list, and its mark ends, as they go.
-        of.naming = Naming::new(kept.encoded(), pass_names(&self.targets, operands));
+        of.naming = Naming::new(
+            kept.encoded(),
+            pass_names(self.targets.as_slice(), operands),
+        );
         of.mark = mark;
         of.kept = kept;
         true
@@ -408,7 +430,7 @@ impl RtRenderEncoder {
     fn formats(&self, pipeline: Option<&RtObj<RtRenderPipeline>>) -> FormatsDetail {
         FormatsDetail {
             state: pipeline.map(|state| state.formats()),
-            pass: (self.targets.iter())
+            pass: (self.targets.as_slice().iter())
                 .map(|t| (t.point, t.format, t.samples))
                 .collect(),
             default_samples: self.default_samples,
