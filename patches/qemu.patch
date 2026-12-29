@@ -680,7 +680,7 @@ index 09c9c7fd8a10e8d8f0dad26e46562c1885741aa9..c2a2747550a16f4afb83221689c17895
      g_hash_table_destroy(s->routes);
      qemu_mutex_destroy(&s->read_lock);
 diff --git a/hw/display/reims-ram-prefault.h b/hw/display/reims-ram-prefault.h
-index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..2230f11fe23937d7a4d64c859b2a1fd7c4950569 100644
+index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..f8d953b89233c85bc2f7f10d86b035cc6c1d599c 100644
 --- a/hw/display/reims-ram-prefault.h
 +++ b/hw/display/reims-ram-prefault.h
 @@ -34,7 +34,9 @@
@@ -694,7 +694,12 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..2230f11fe23937d7a4d64c859b2a1fd7
  #define REIMS_RAM_PREFAULT_MAX (8 * GiB)
  /* Where the RAM taken starts. */
  #define REIMS_RAM_PREFAULT_FLOOR (1 * MiB)
-@@ -52,6 +54,8 @@ typedef struct ReimsRamPrefault {
+@@ -48,10 +50,12 @@ typedef struct ReimsRamPrefault {
+     struct {
+         uint64_t gpa;
+         uint64_t size;
+-        uint64_t done; /* bytes from gpa that are taken, or left for good */
++        uint64_t done; /* bytes taken in visit order, or left for good */
          uint64_t map;  /* which map it came with, from 1 */
      } ranges[REIMS_RAM_PREFAULT_RANGES];
      unsigned count;
@@ -743,7 +748,7 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..2230f11fe23937d7a4d64c859b2a1fd7
  /*
   * The guest's address space has [@gpa, @gpa + @size) of the machine's RAM
   * from now on, with none of it taken.
-@@ -84,13 +114,17 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
+@@ -84,16 +114,28 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
                                            uint64_t size)
  {
      uint64_t end = gpa + size;
@@ -763,7 +768,44 @@ index 75353c0fc98fe2daf6703d66be02ff0cb6873a6f..2230f11fe23937d7a4d64c859b2a1fd7
      if (size == 0) {
          return;
      }
-@@ -200,4 +234,63 @@ static inline bool reims_ram_prefault_spares(uint64_t total,
++    /*
++     * macOS begins near the top of high RAM. A budget smaller than
++     * the mapping must still cover that end. Keep low RAM and hosts
++     * without a WHPX budget in their original order.
++     */
++    if (ram->budgeted && gpa >= 4 * GiB) {
++        gpa = end - size;
++    }
+     ram->ranges[ram->count].gpa = gpa;
+     ram->ranges[ram->count].size = size;
+     ram->ranges[ram->count].done = 0;
+@@ -133,6 +175,25 @@ static inline bool reims_ram_prefault_next(const ReimsRamPrefault *ram,
+         if (ram->ranges[i].done == ram->ranges[i].size) {
+             continue;
+         }
++        if (ram->budgeted && ram->ranges[i].gpa >= 4 * GiB) {
++            /*
++             * Visit aligned slices high to low, but always advance
++             * inside a slice. A partial claim at the worker cap or a
++             * short populate leaves the suffix for the next caller.
++             */
++            uint64_t start = ram->ranges[i].gpa;
++            uint64_t end = start + ram->ranges[i].size;
++            uint64_t cursor = end - ram->ranges[i].done;
++            uint64_t base = QEMU_ALIGN_DOWN(cursor - 1,
++                                            REIMS_RAM_PREFAULT_SLICE);
++            uint64_t first = MAX(start, base);
++            uint64_t last = base + MIN(end - base, REIMS_RAM_PREFAULT_SLICE);
++
++            slice->gpa = first + (last - cursor);
++            slice->size = cursor - first;
++            slice->map = ram->ranges[i].map;
++            return true;
++        }
+         gpa = ram->ranges[i].gpa + ram->ranges[i].done;
+         slice->gpa = gpa;
+         slice->size = MIN(ram->ranges[i].size - ram->ranges[i].done,
+@@ -200,4 +261,63 @@ static inline bool reims_ram_prefault_spares(uint64_t total,
      return available >= total / 4 + REIMS_RAM_PREFAULT_SLICE;
  }
 
@@ -2659,10 +2701,10 @@ index 0000000000000000000000000000000000000000..a867ff1d253d7011949cfc1c0cb12418
 +    return g_test_run();
 +}
 diff --git a/tests/unit/test-reims-ram-prefault.c b/tests/unit/test-reims-ram-prefault.c
-index 9f07af581e5f7953b151486bf76243744a21660f..3dd95529849b0e2ee21016d483302df9ee7ca7f3 100644
+index 9f07af581e5f7953b151486bf76243744a21660f..1e581f8144ecd087772cbc4449953ea4f527f7c5 100644
 --- a/tests/unit/test-reims-ram-prefault.c
 +++ b/tests/unit/test-reims-ram-prefault.c
-@@ -193,9 +193,104 @@ static void test_a_host_short_of_memory_is_left_alone(void)
+@@ -193,9 +193,173 @@ static void test_a_host_short_of_memory_is_left_alone(void)
      g_assert_false(reims_ram_prefault_spares(0, 0));
  }
 
@@ -2699,7 +2741,74 @@ index 9f07af581e5f7953b151486bf76243744a21660f..3dd95529849b0e2ee21016d483302df9
 +    g_assert_cmpuint(front.issued, ==, 12 * GiB);
 +    g_assert_cmpuint(reims_ram_prefault_done(&ram), ==, 12 * GiB);
 +    /* Next byte belongs to the original paced, serial tail. */
-+    assert_next(&ram, 15 * GiB + MiB, MiB);
++    assert_next(&ram, 13 * GiB - MiB, MiB);
++    g_assert_true(reims_ram_prefault_next(&ram, &slice));
++    reims_ram_prefault_took(&ram, &slice);
++    assert_next(&ram, 13 * GiB - 4 * MiB, 2 * MiB);
++}
++
++static void test_high_first(void)
++{
++    ReimsRamPrefault ram = { .budgeted = true, .budget = 9 * GiB };
++    ReimsRamPrefaultSlice slice;
++    unsigned count;
++
++    reims_ram_prefault_map(&ram, 4 * GiB, 24 * GiB);
++    assert_next(&ram, 28 * GiB - 2 * MiB, 2 * MiB);
++    g_assert_true(reims_ram_prefault_next(&ram, &slice));
++    reims_ram_prefault_unmap(&ram, 4 * GiB, 24 * GiB);
++    reims_ram_prefault_map(&ram, 4 * GiB, 24 * GiB);
++    reims_ram_prefault_took(&ram, &slice);
++    g_assert_false(reims_ram_prefault_refused(&ram, &slice));
++    assert_next(&ram, 28 * GiB - 2 * MiB, 2 * MiB);
++    g_assert_cmpuint(take_all(&ram, &count), ==, 9 * GiB);
++    g_assert_cmpuint(count, ==, 4608);
++    assert_none(&ram);
++}
++
++static void test_high_partial(void)
++{
++    /* Unaligned ends, tight budgets, partial replies and the final page. */
++    static const unsigned widths[] = { 1, 17, 511, 512, 513, 1025, 2287 };
++    unsigned i, j, k;
++
++    for (i = 0; i < G_N_ELEMENTS(widths); i++) {
++        for (j = 0; j < G_N_ELEMENTS(widths); j++) {
++            for (k = 0; k < 4; k++) {
++                ReimsRamPrefault ram = {
++                    .budgeted = true, .budget = widths[j] * 4096ULL,
++                };
++                ReimsRamPrefaultSlice s;
++                uint64_t base = 4 * GiB + k * 237 * 4096ULL;
++                unsigned pages = widths[i];
++                unsigned n = MIN(widths[i], widths[j]);
++                bool seen[2287] = { false };
++                unsigned count = 0, p;
++
++                reims_ram_prefault_map(&ram, base, pages * 4096ULL);
++                while (reims_ram_prefault_next(&ram, &s)) {
++                    g_assert_cmpuint(s.size, >, 0);
++                    g_assert_cmpuint((s.gpa | s.size) % 4096, ==, 0);
++                    g_assert_cmpuint(s.gpa, >=, base);
++                    g_assert_cmpuint(s.gpa + s.size, <=, base + pages * 4096);
++                    g_assert_cmpuint(s.gpa / REIMS_RAM_PREFAULT_SLICE, ==,
++                                     (s.gpa + s.size - 1) /
++                                     REIMS_RAM_PREFAULT_SLICE);
++                    s.size = MIN(s.size, (1 + (count % 61)) * 4096ULL);
++                    p = (s.gpa - base) / 4096;
++                    for (unsigned r = 0; r < s.size / 4096; r++, p++) {
++                        g_assert_cmpuint(p, >=, pages - n);
++                        g_assert_cmpuint(p, <, pages);
++                        g_assert_false(seen[p]);
++                        seen[p] = true;
++                        count++;
++                    }
++                    reims_ram_prefault_took(&ram, &s);
++                }
++                g_assert_cmpuint(count, ==, n);
++            }
++        }
++    }
 +}
 +
 +static void test_front_reserve(void)
@@ -2760,6 +2869,8 @@ index 9f07af581e5f7953b151486bf76243744a21660f..3dd95529849b0e2ee21016d483302df9
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/reims-ram-prefault/high-first", test_high_first);
++    g_test_add_func("/reims-ram-prefault/high-partial", test_high_partial);
 +    g_test_add_func("/reims-ram-prefault/front-workers", test_front_workers);
 +    g_test_add_func("/reims-ram-prefault/front-cap", test_front_cap);
 +    g_test_add_func("/reims-ram-prefault/front-reserve", test_front_reserve);
