@@ -1702,6 +1702,69 @@ fn a_queue_s_buffers_share_the_sinks_its_first_was_begun_with() {
     assert!(gone, "the queue's sinks outlived its destroy");
 }
 
+/// A discrete GPU takes an inline command buffer past the guest's 32 KiB piece threshold
+/// in one ring message. Its last op asks for submission. Even if the host divides the walk,
+/// the guest sees one submission, one scheduled record and one completion.
+#[test]
+fn a_discrete_gpu_takes_a_large_inline_command_buffer_without_pieces() {
+    use reims_vgpu_graphics::ops::{
+        RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_END, RGFX_OP_SUBMITTED,
+    };
+
+    const RING_DATA: u32 = 0x1_0000;
+    const SUBMIT: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    const COMPLETE: u64 = SUBMIT + 0x2_0000;
+    const ENCODERS: usize = 2049;
+    let raised = Arc::new(AtomicU32::new(0));
+    let platform = Arc::new(FakePlatform::new());
+    platform.device().set_unified_memory(false);
+    let (device, platform) = headless_over(&raised, platform);
+    let pieces = RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES;
+    let offered = device.mmio_read(RGFX_REG_FEATURES_EXT.into());
+    assert_eq!(offered & pieces, 0);
+    device.mmio_write(RGFX_REG_DRIVER_FEATURES_EXT.into(), pieces);
+    let taken = device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into());
+    assert_eq!(taken & pieces, 0);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+
+    let mut guest = Guest::new(&device);
+    let rings = (SUBMIT, COMPLETE);
+    assert_eq!(
+        create_queue(&device, &mut guest, 1, 1, rings, RING_DATA, 0),
+        RGFX_STATUS_OK
+    );
+    handle_made(&device, SUBMIT);
+    let mut ring = QueueRing::new(&device, SUBMIT, COMPLETE, u64::from(RING_DATA));
+    let empty: &[u8] = &[];
+    let pass = [
+        (RGFX_OP_ENCODER_BEGIN_BLIT, empty),
+        (RGFX_OP_ENCODER_END, empty),
+    ];
+    let mut ops = pass.repeat(ENCODERS);
+    ops.push((RGFX_OP_SUBMITTED, empty));
+    let message = command_buffer_of(obj(1, 1), 100, &ops);
+    assert!(message.len() > RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + 32 * 1024);
+    assert!(message.len() < RING_DATA as usize);
+    ring.arm();
+    ring.publish(message);
+    device.mmio_write_taking(RGFX_REG_DOORBELL.into(), SUBMIT as u32);
+
+    // Wait for the interrupt before draining its event, as the guest does.
+    assert!(eventually(|| raised.load(Ordering::SeqCst) > 0));
+    let submitted = RgfxCbSubmitted::read_from_bytes(&ring.event().unwrap()).unwrap();
+    assert_eq!(submitted.header.r#type, RGFX_EVT_CB_SUBMITTED);
+    assert_eq!(submitted.cb_obj_id, 100);
+    assert!(complete_until_event(&platform, &mut ring));
+    let done = RgfxCbComplete::read_from_bytes(&ring.event().unwrap()).unwrap();
+    assert_eq!(done.header.r#type, RGFX_EVT_CB_COMPLETE);
+    assert_eq!((done.cb_obj_id, done.status), (100, RGFX_CB_OK));
+    assert!(!ring.has_event());
+    assert_eq!(ring.scheduled, [(done.header.seqno, 100)]);
+    assert_eq!(raised.load(Ordering::SeqCst), 1);
+    assert_eq!(platform.call_log().count(BLIT_ENCODER), ENCODERS);
+    assert_eq!(device.control.early.counts(), (0, 0));
+}
+
 /// A command buffer too large for its queue's ring, whose whole message lies in a block of its
 /// process's (`COMMAND_BUFFER_IN_REGION`), is copied out of the block once, by the queue's service
 /// thread, and walked and committed from that copy on its lane: no thread makes a second copy of

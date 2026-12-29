@@ -9162,7 +9162,9 @@ fn cb_pieces_enabled(unified_memory: bool) -> bool {
         Some(v) if v == "0" => Some(false),
         _ => None,
     });
-    forced.unwrap_or(unified_memory || cfg!(test))
+    // Test devices select their own memory model and exercise its default independently
+    // of the process that launched the suite.
+    forced.filter(|_| !cfg!(test)).unwrap_or(unified_memory)
 }
 
 impl Screen for WindowScreen {
