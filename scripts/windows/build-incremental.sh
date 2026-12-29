@@ -443,7 +443,7 @@ if [[ "$FULL_STAGE" -eq 1 ]]; then
   echo "=== [5/5] Full staging (--full-stage): ninja install + CLANG64 DLL sync ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
     rm -rf "$STAGE"
-    DESTDIR="$(cygpath -w "$STAGE")" ninja -C "$BUILD" install >/dev/null
+    DESTDIR="$(cygpath -w "$STAGE")" ninja -C "$BUILD" -j "$NINJA_JOBS" install >/dev/null
     STAGED_BIN="$(find "$STAGE" -path "*/bin/qemu-system-x86_64.exe" -print -quit)"
     STAGED_ROOT="${STAGED_BIN%/bin/*}"
     cp "$DIST_HELPER" "$STAGED_ROOT/bin/"
@@ -476,13 +476,27 @@ elif [[ "$DEPLOY" -eq 1 ]]; then
     echo "ERROR: --deploy requires --portable <DIR> or REIMS_PORTABLE_DIR=<DIR>" >&2
     exit 2
   fi
-  PORTABLE_WIN="$(cygpath -w "$PORTABLE")"
-  QEMU_WIN="$PORTABLE_WIN\\qemu\\bin\\qemu-system-x86_64.exe"
   echo "=== [5/5] Incremental hot-swap deploy into $PORTABLE ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    if ! REIMS_CHECK_QEMU="$QEMU_WIN" powershell.exe -NoProfile -Command \
-      "if (Get-Process -Name qemu-system-x86_64 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -eq \$env:REIMS_CHECK_QEMU }) { exit 1 }"; then
-      echo "ERROR: Live QEMU from $PORTABLE is still running! Stop your VM before --deploy." >&2
+    # Other portable installations can run at the same time. Ask only about
+    # this exact image, passing its path as data even if it contains spaces.
+    reims_image_is_idle() {
+      local native
+      native="$(cygpath -aw "$1")" || return 1
+      REIMS_DEPLOY_IMAGE="$native" powershell.exe -NoProfile -NonInteractive -Command '
+        $ErrorActionPreference = "Stop"
+        $image = $env:REIMS_DEPLOY_IMAGE.Replace("\", "\\")
+        $q = [char]34
+        if (Get-CimInstance -ClassName Win32_Process -Filter "ExecutablePath = $q$image$q") { exit 1 }
+      '
+    }
+    if ! reims_image_is_idle "$PORTABLE/qemu/bin/qemu-system-x86_64.exe"; then
+      echo "ERROR: Cannot verify that QEMU in $PORTABLE is idle. Stop the VM before --deploy." >&2
+      exit 1
+    fi
+    if [[ -x "$BT_OUT" ]] && ! cmp -s "$BT_OUT" "$PORTABLE/bin/reims-win-bt-bridge.exe" &&
+       ! reims_image_is_idle "$PORTABLE/bin/reims-win-bt-bridge.exe"; then
+      echo "ERROR: Cannot verify that the Bluetooth bridge in $PORTABLE is idle." >&2
       exit 1
     fi
     mkdir -p "$PORTABLE/bin" "$PORTABLE/qemu/bin"
@@ -503,17 +517,7 @@ elif [[ "$DEPLOY" -eq 1 ]]; then
       cmp -s "$CTL_PIN" "$PORTABLE/bin/reims-ctl.qemu-pin"
     fi
     if [[ -x "$BT_OUT" ]]; then
-      if ! cmp -s "$BT_OUT" "$PORTABLE/bin/reims-win-bt-bridge.exe" 2>/dev/null; then
-        if powershell.exe -NoProfile -Command \
-          "if (Get-Process -Name reims-win-bt-bridge -ErrorAction SilentlyContinue) { exit 1 }"; then
-          copy_if_diff "$BT_OUT" "$PORTABLE/bin/reims-win-bt-bridge.exe"
-        else
-          echo "ERROR: reims-win-bt-bridge.exe is still running! Stop it (reims-win-bt-bridge.exe --stop) before --deploy." >&2
-          exit 1
-        fi
-      else
-        echo "  unchanged: reims-win-bt-bridge.exe"
-      fi
+      copy_if_diff "$BT_OUT" "$PORTABLE/bin/reims-win-bt-bridge.exe"
     fi
 
     echo "=== Verifying deployed QEMU standalone (empty PATH) ==="
