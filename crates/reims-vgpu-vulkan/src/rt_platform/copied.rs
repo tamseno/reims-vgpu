@@ -253,7 +253,7 @@
 //! [`READ_ONLY_KIB_CODE`]); and the escaped copies the commits declared to rt
 //! ([`DECLARATIONS_CODE`]), with the commits that declared one ([`DECLARING_COMMITS_CODE`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::iter::Peekable;
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -263,6 +263,7 @@ use std::sync::{Arc, Weak};
 use metal2vulkan_runtime as rt;
 
 use crate::answer::Counter;
+use crate::core::collections::KeyBuild;
 use crate::core::num::{ToU64 as _, ToUsize as _};
 use crate::core::platform::blit::ResourceRef;
 use crate::core::platform::device::NoCopyDeallocator;
@@ -797,6 +798,124 @@ impl TiledOver {
 /// block, and the buffer's bytes from there.
 type Span = (u64, Range<u64>);
 
+/// The first few copies of a command buffer, or tiles over the same copy,
+/// cost no index. At this many, build the index once. Entries stay in first
+/// use order, including across a change of capacity.
+const INDEX_AT: usize = 32;
+
+trait Identity {
+    fn identity(&self) -> usize;
+}
+
+impl Identity for CopyUse {
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.copied).addr()
+    }
+}
+
+impl<T> Identity for (Arc<T>, Option<Span>) {
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+}
+
+/// Append-only until taken. Each entry owns the strong reference whose
+/// address is its key, so a key cannot be reused while indexed. Never walk
+/// the map to process the uses. It carries no references and no ordering.
+#[derive(Clone)]
+struct Ordered<T> {
+    entries: Vec<T>,
+    index: HashMap<usize, usize, KeyBuild>,
+}
+
+impl<T> Default for Ordered<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::default(),
+        }
+    }
+}
+
+impl<T: Identity> Ordered<T> {
+    fn find(&self, key: usize) -> Option<usize> {
+        if self.entries.len() < INDEX_AT {
+            self.entries
+                .iter()
+                .position(|value| value.identity() == key)
+        } else {
+            self.index.get(&key).copied()
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        let i = self.entries.len();
+        if i >= INDEX_AT {
+            self.index.insert(value.identity(), i);
+        }
+        self.entries.push(value);
+        if i + 1 == INDEX_AT {
+            self.index.reserve(2 * INDEX_AT);
+            self.index.extend(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| (value.identity(), i)),
+            );
+        }
+    }
+}
+
+/// Keep a single tile and its first span inline. Pay for a list only
+/// when a second distinct tiled texture uses the same copy.
+/// Views share the original identity. Always keep the first span.
+#[derive(Clone, Default)]
+enum TileReads<T> {
+    #[default]
+    Empty,
+    One(T),
+    Several(Box<Ordered<T>>),
+}
+
+impl<T> TileReads<(Arc<T>, Option<Span>)> {
+    fn note(&mut self, tile: &Arc<T>, span: impl FnOnce() -> Option<Span>) {
+        let key = Arc::as_ptr(tile).addr();
+        match self {
+            Self::Empty => *self = Self::One((Arc::clone(tile), span())),
+            Self::One(first) => {
+                if first.identity() == key {
+                    return;
+                }
+                let next = (Arc::clone(tile), span());
+                let mut all = Box::<Ordered<_>>::default();
+                let Self::One(held) = std::mem::take(self) else {
+                    return;
+                };
+                all.push(held);
+                all.push(next);
+                *self = Self::Several(all);
+            }
+            Self::Several(all) => {
+                if all.find(key).is_none() {
+                    all.push((Arc::clone(tile), span()));
+                }
+            }
+        }
+    }
+
+    fn visit(self, mut one: impl FnMut(Arc<T>, Option<Span>)) {
+        match self {
+            Self::Empty => {}
+            Self::One((tile, span)) => one(tile, span),
+            Self::Several(all) => {
+                for (tile, span) in all.entries {
+                    one(tile, span);
+                }
+            }
+        }
+    }
+}
+
 /// A copy a command buffer uses, and the bytes of it its uses can read and can write ([`Used`]),
 /// as ranges of the copy's bytes from its first, which is its block's.
 #[derive(Clone)]
@@ -819,7 +938,7 @@ pub(super) struct CopyUse {
     named: Vec<Arc<Pending>>,
     /// The tiled textures over it that its uses only read, each once, and the bytes each takes
     /// ([`texture_span`]), which join `reads` at the commit where it owes a take ([`Used::take`]).
-    tiled: Vec<(Arc<TiledOver>, Option<Span>)>,
+    tiled: TileReads<(Arc<TiledOver>, Option<Span>)>,
 }
 
 impl CopyUse {
@@ -829,7 +948,7 @@ impl CopyUse {
         self.reads.is_empty()
             && self.writes.is_empty()
             && self.named.is_empty()
-            && self.tiled.is_empty()
+            && matches!(self.tiled, TileReads::Empty)
     }
 
     /// The bytes of the copy that `bytes` from `offset` are, clamped to its length.
@@ -845,11 +964,12 @@ impl CopyUse {
 
     /// Joins the bytes of each tiled texture that owes a take to those it reads, and counts the
     /// others ([`TILED_KEPT_CODE`]).
-    fn take_tiled(&mut self) {
-        for (texture, span) in std::mem::take(&mut self.tiled) {
+    fn take_tiled(&mut self) -> u64 {
+        let mut kept = 0;
+        std::mem::take(&mut self.tiled).visit(|texture, span| {
             if !texture.owes() {
-                crate::answer::count_measure(TILED_KEPT_CODE);
-                continue;
+                kept += 1;
+                return;
             }
             match span {
                 Some((offset, bytes)) => {
@@ -860,7 +980,8 @@ impl CopyUse {
                 }
                 None => self.reads = Ranges::All,
             }
-        }
+        });
+        kept
     }
 
     /// Whether this command buffer's GPU work can still write the copy after [`refine_writes`].
@@ -952,12 +1073,12 @@ impl Ranges {
 /// for the command buffers that use it"), noted by its encoders as they set or declare an object
 /// over one, and taken at its commit.
 #[derive(Clone, Default)]
-pub struct Used(Arc<Mutex<Vec<CopyUse>>>);
+pub struct Used(Arc<Mutex<Ordered<CopyUse>>>);
 
 impl Used {
     /// Whether the command buffer uses no copy.
     pub(super) fn is_empty(&self) -> bool {
-        self.0.lock().is_empty()
+        self.0.lock().entries.is_empty()
     }
 
     /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
@@ -978,8 +1099,8 @@ impl Used {
     /// reaches no byte, names no buffer with a device copy and reads no tiled texture is not kept.
     fn note(&self, copied: &Arc<Copied>, note: impl FnOnce(&mut CopyUse)) {
         let mut used = self.0.lock();
-        match used.iter_mut().find(|u| Arc::ptr_eq(&u.copied, copied)) {
-            Some(u) => note(u),
+        match used.find(Arc::as_ptr(copied).addr()) {
+            Some(i) => note(&mut used.entries[i]),
             None => {
                 let mut use_ = CopyUse {
                     copied: Arc::clone(copied),
@@ -987,7 +1108,7 @@ impl Used {
                     writes: Ranges::EMPTY,
                     writes_live: true,
                     named: Vec::new(),
-                    tiled: Vec::new(),
+                    tiled: TileReads::Empty,
                 };
                 note(&mut use_);
                 if !use_.is_empty() {
@@ -1116,9 +1237,17 @@ impl Used {
         }
         if let Some(tiled) = texture.tiled_over().filter(|_| !writes) {
             self.note(copied, |u| {
-                if !u.tiled.iter().any(|(noted, _)| Arc::ptr_eq(noted, tiled)) {
-                    u.tiled.push((Arc::clone(tiled), Self::span_of(texture)));
-                }
+                u.tiled.note(tiled, || {
+                    // Use the same live buffer that was checked for pending
+                    // writes. Keep the conservative fallback if it was gone.
+                    let Some(buffer) = &over else {
+                        return Self::span_of(texture);
+                    };
+                    let span = texture
+                        .over()
+                        .map(|(_, bytes)| (buffer.rt().offset(), buffer.byte_length(), bytes));
+                    texture_span(span, texture.is_two_plane())
+                });
             });
             return;
         }
@@ -1201,11 +1330,16 @@ impl Used {
     /// The copies used, taken as the command buffer commits: none is used since. One whose uses
     /// all read tiled textures that owe no take is not among them.
     pub(super) fn take(&self) -> Vec<CopyUse> {
-        let mut used = std::mem::take(&mut *self.0.lock());
+        let recorded = std::mem::take(&mut *self.0.lock());
+        // Drop the index and do all owes checks outside the recording lock.
+        let mut used = recorded.entries;
+        drop(recorded.index);
+        let mut kept = 0;
         used.retain_mut(|u| {
-            u.take_tiled();
+            kept += u.take_tiled();
             !u.is_empty()
         });
+        crate::answer::count_measure_by(TILED_KEPT_CODE, kept);
         used
     }
 }
@@ -2337,6 +2471,69 @@ mod tests {
         let copy = NonNull::new(memory.as_mut_ptr().cast::<u8>()).expect("the memory");
         // SAFETY: the caller's for `home`; the memory is the copy's alone, never freed, 8-aligned.
         unsafe { Copied::new(home, len, kind, (copy, cap, None)) }
+    }
+
+    #[test]
+    fn tiled_reads_keep_first_spans_and_visit_each_tile_in_input_order() {
+        let tiles: Vec<_> = (0..4 * INDEX_AT).map(Arc::new).collect();
+        let mut reads = TileReads::default();
+        for (i, tile) in tiles.iter().enumerate() {
+            let span = (i != 2).then_some((i.to_u64(), 0..8));
+            reads.note(tile, || span);
+            reads.note(tile, || panic!("repeat took another span"));
+            if i == 0 {
+                assert!(matches!(reads, TileReads::One(_)));
+            }
+        }
+        for tile in tiles.iter().rev() {
+            reads.note(tile, || panic!("existing tile after spill"));
+        }
+        let mut n = 0;
+        reads.visit(|tile, span| {
+            assert!(Arc::ptr_eq(&tiles[n], &tile));
+            assert_eq!(span, (n != 2).then_some((n.to_u64(), 0..8)));
+            n += 1;
+        });
+        assert_eq!(n, tiles.len());
+        assert!(tiles.iter().all(|tile| Arc::strong_count(tile) == 1));
+    }
+
+    #[test]
+    fn copied_uses_index_only_nonempty_entries_and_take_forgets_every_key() {
+        let n = INDEX_AT * 4;
+        let mut pages = chunks(n);
+        let mut copies = Vec::new();
+        for words in pages.as_chunks_mut::<WORDS>().0 {
+            let home = NonNull::from(&mut words[0]).cast::<u8>();
+            // SAFETY: disjoint, aligned chunks, held beyond all uses and copies.
+            let made = unsafe { copy_of(home, CHUNK, Kind::Merges) }.expect("copy");
+            copies.push(Arc::new(made));
+        }
+        let used = Used::default();
+        let other = used.clone();
+        for (i, copy) in copies.iter().enumerate() {
+            used.note(copy, |_| {});
+            assert_eq!(used.0.lock().entries.len(), i);
+            used.add(Some(copy), false);
+            let table = used.0.lock();
+            assert_eq!(table.index.is_empty(), i + 1 < INDEX_AT);
+        }
+        for (i, copy) in copies.iter().enumerate().rev() {
+            other.add(Some(copy), i % 2 == 0);
+        }
+        let taken = used.take();
+        assert_eq!(taken.len(), n);
+        for (i, entry) in taken.iter().enumerate() {
+            assert!(Arc::ptr_eq(&entry.copied, &copies[i]));
+            assert_eq!(entry.reads, Ranges::All);
+            assert_eq!(entry.is_written(), i % 2 == 0);
+        }
+        assert!(other.is_empty());
+        other.add(Some(&copies[n - 1]), false);
+        let second = used.take();
+        assert_eq!(second.len(), 1);
+        assert!(Arc::ptr_eq(&second[0].copied, &copies[n - 1]));
+        assert!(!second[0].is_written());
     }
 
     /// 96 rows of 15 RGBA8 texels at a pitch of 64 take two chunks. The table
