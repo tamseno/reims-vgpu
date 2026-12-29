@@ -21175,7 +21175,7 @@ void test_no_copy_buffer_over_remapped_memory_takes_its_own_block()
 		// the overwrite below leaves it alive, and no new object can take its id: with a fake
 		// that holds nothing it has the mapping's alone, in every run, and the overwrite frees
 		// it.
-		std::vector<uint64_t> oldIdentity;
+		RgfxPagesIdentity oldIdentity;
 		CHECK(rgfxPagesIdentity(p, 0x4000, &oldIdentity));
 		CHECK(objectReferences(p) >= 2);
 		CHECK(pages.holding() == 1);
@@ -21185,8 +21185,8 @@ void test_no_copy_buffer_over_remapped_memory_takes_its_own_block()
 		                  VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) == KERN_SUCCESS);
 		CHECK(again == app);
 		std::memset(p, 0x22, 0x10000);
-		std::vector<uint64_t> newIdentity;
-		CHECK(rgfxPagesIdentity(p, 0x4000, &newIdentity) && newIdentity[0] != oldIdentity[0]);
+		RgfxPagesIdentity newIdentity;
+		CHECK(rgfxPagesIdentity(p, 0x4000, &newIdentity) && newIdentity.first[0] != oldIdentity.first[0]);
 		RgfxBuffer *fresh = noCopy(p, 0x4000);
 		CHECK(fresh != nil && [fresh contents] == p && pages.asked == 2);
 		auto two = expectMessage<RgfxBufferOverPages>(f.control, RGFX_CMD_BUFFER_OVER_PAGES);
