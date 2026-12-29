@@ -52,11 +52,26 @@ def snapshot(binary):
     return dict(length=binary.stat().st_size, digest=list(digest), answers=answers)
 
 
+def encode(data):
+    return json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode()
+
+
+def fast_binding(data):
+    # No path or host-dependent capability text is taken from the sidecar.
+    # The zero-length sentinel cannot be the snapshot of a real executable.
+    table = encode(dict(length=0, digest=[0] * 32, answers=data["answers"]))
+    pin = (data["length"].to_bytes(8, "little") + bytes(data["digest"]) +
+           hashlib.sha256(table).digest())
+    return table, pin
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--strip", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--strip", type=Path)
+    mode.add_argument("--fast-pin", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if binary.name != "qemu-system-x86_64.exe":
@@ -70,13 +85,21 @@ def main():
         data = snapshot(binary)
         if not data["answers"]:
             print("Property snapshot unavailable, using live QEMU queries")
-        body = json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode()
+        if args.fast_pin:
+            body, binding = fast_binding(data)
+        else:
+            body = encode(data)
         if len(body) > 1024 * 1024:
             raise RuntimeError("oversized QEMU help")
         if not args.output.is_file() or args.output.read_bytes() != body:
             output = Path(temp) / "snapshot.json"
             output.write_bytes(body)
             output.replace(args.output)
+        if args.fast_pin:
+            args.fast_pin.parent.mkdir(parents=True, exist_ok=True)
+            pin = Path(temp) / "binding"
+            pin.write_bytes(binding)
+            pin.replace(args.fast_pin)
     print("Pinned", len(data["answers"]), "QEMU queries", bytes(data["digest"]).hex())
 
 

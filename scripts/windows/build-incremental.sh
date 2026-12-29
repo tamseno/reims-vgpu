@@ -247,7 +247,13 @@ fi
 if needs_rebuild "$DIST_LIB" "${DIST_WATCH[@]}" || [[ ! -x "$DIST_HELPER" ]]; then
   echo "=== [2/5] Building reims-vgpu static library ($BUILD_MODE, CARGO_INCREMENTAL=1 cargo xtask dist) ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET" nice -n 10 cargo xtask dist)
+    # Optimise the symbol-list walks in the dependency-free host xtask only.
+    # The helper and the static library still use their original release profile.
+    DIST_CONFIG=()
+    if [[ "$FAST_MODE" -eq 1 ]]; then
+      DIST_CONFIG=(--config 'profile.dev.package.xtask.opt-level=2')
+    fi
+    (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET" nice -n 10 cargo "${DIST_CONFIG[@]}" xtask dist)
     test -f "$DIST/lib/pkgconfig/reims-vgpu.pc"
     test -x "$DIST_HELPER"
   else
@@ -292,7 +298,7 @@ NEED_CONFIG=0
 if [[ ! -f "$BUILD/build.ninja" ]] ||
    [[ "$(cat "$BUILD/configured-with" 2>/dev/null || true)" != "$CONFIGURED" ]] ||
    ! cmp -s "$PC/reims-vgpu.pc" "$BUILD/reims-vgpu.pc.configured" ||
-   ! ninja -C "$BUILD" -n qemu-system-x86_64.exe >/dev/null 2>&1; then
+   ! NINJA_DRY="$(ninja -C "$BUILD" -n qemu-system-x86_64.exe 2>&1)"; then
   NEED_CONFIG=1
 fi
 
@@ -308,7 +314,9 @@ if [[ "$NEED_CONFIG" -eq 1 ]]; then
   fi
 fi
 
-NINJA_DRY="$(ninja -C "$BUILD" -n qemu-system-x86_64.exe 2>&1 || true)"
+if [[ "$NEED_CONFIG" -eq 1 ]]; then
+  NINJA_DRY="$(ninja -C "$BUILD" -n qemu-system-x86_64.exe 2>&1 || true)"
+fi
 if [[ "$NINJA_DRY" == *"no work to do"* ]] && [[ "$NEED_CONFIG" -eq 0 ]]; then
   echo "=== [3/5] SKIP ninja qemu-system-x86_64.exe (no work to do) ==="
 else
@@ -328,9 +336,22 @@ echo "    [3/5 elapsed: $((SECONDS - T3))s]"
 # =============================================================================
 CTL_OUT="$TARGET/ctl-target/release/reims-ctl.exe"
 T4=$SECONDS
+HELP_JSON="$TARGET/ctl-help.json"
+PIN_ARGS=()
+PIN_REQUIRED=0
+if [[ "$FAST_MODE" -eq 1 ]]; then
+  # The table stays embedded. Bind it to the current QEMU with a fixed-size
+  # stamp beside the launcher, never by trusting help text from that directory.
+  HELP_JSON="$TARGET/ctl-help-fast.json"
+  CTL_PIN="$TARGET/ctl-target/release/reims-ctl.qemu-pin"
+  PIN_ARGS=(--fast-pin "$CTL_PIN")
+  if [[ ! -f "$CTL_PIN" || ! -f "$HELP_JSON" ]]; then
+    PIN_REQUIRED=1
+  fi
+fi
 # Pin only the static, successful device-property queries. A different
 # executable (including a local rebuild) always falls back to live probing.
-if [[ "$BUILD/qemu-system-x86_64.exe" -nt "$CTL_OUT" ]] ||
+if [[ "$PIN_REQUIRED" -eq 1 || "$BUILD/qemu-system-x86_64.exe" -nt "$CTL_OUT" ]] ||
    [[ "$SCRIPT_DIR/qemu-properties.py" -nt "$CTL_OUT" ]] ||
    needs_rebuild "$CTL_OUT" \
     "$ROOT/crates/reims-ctl" \
@@ -339,8 +360,8 @@ if [[ "$BUILD/qemu-system-x86_64.exe" -nt "$CTL_OUT" ]] ||
     "$ROOT/firmware/prebuilt"; then
   echo "=== [4/5] Building reims-ctl.exe ($BUILD_MODE, --locked) ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    python3 -B "$SCRIPT_DIR/qemu-properties.py" "$BUILD/qemu-system-x86_64.exe" "$TARGET/ctl-help.json"
-    (cd "$ROOT" && REIMS_CTL_BUILT_QEMU_HELP="$(cygpath -m "$TARGET/ctl-help.json")" CARGO_TARGET_DIR="$TARGET/ctl-target" \
+    python3 -B "$SCRIPT_DIR/qemu-properties.py" "$BUILD/qemu-system-x86_64.exe" "$HELP_JSON" "${PIN_ARGS[@]}"
+    (cd "$ROOT" && REIMS_CTL_BUILT_QEMU_HELP="$(cygpath -m "$HELP_JSON")" CARGO_TARGET_DIR="$TARGET/ctl-target" \
       nice -n 10 cargo build --release --locked --manifest-path crates/reims-ctl/Cargo.toml)
     test -x "$CTL_OUT"
   else
@@ -419,6 +440,10 @@ elif [[ "$DEPLOY" -eq 1 ]]; then
     copy_if_diff "$BUILD/qemu-system-x86_64.exe" "$PORTABLE/qemu/bin/qemu-system-x86_64.exe"
     copy_if_diff "$DIST_HELPER"                  "$PORTABLE/qemu/bin/reims-vgpu-compile.exe"
     copy_if_diff "$CTL_OUT"                      "$PORTABLE/bin/reims-ctl.exe"
+    if [[ "$FAST_MODE" -eq 1 ]]; then
+      copy_if_diff "$CTL_PIN" "$PORTABLE/bin/reims-ctl.qemu-pin"
+      cmp -s "$CTL_PIN" "$PORTABLE/bin/reims-ctl.qemu-pin"
+    fi
     if [[ -x "$BT_OUT" ]]; then
       if ! cmp -s "$BT_OUT" "$PORTABLE/bin/reims-win-bt-bridge.exe" 2>/dev/null; then
         if powershell.exe -NoProfile -Command \
