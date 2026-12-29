@@ -4601,6 +4601,7 @@ mod tests {
     fn buffers_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let of = |length, options| device.new_buffer_of_length(length, options);
         let of = |length, options| of(length, options);
 
@@ -5091,6 +5092,7 @@ mod tests {
         ];
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let queue = device.new_command_queue().expect("a command queue");
         let clock = platform.clock();
         let waited = |commands: &RtObj<RtCommandBuffer>| {
@@ -5470,6 +5472,7 @@ mod tests {
     fn a_buffer_s_card_memory_is_a_block_for_buffers_alone_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let refuses = |block, offset, len| {
             let heap = rt::HeapRange { block, offset, len };
             match device.rt().new_heap_buffer(heap, 0, 64) {
@@ -5722,6 +5725,7 @@ mod tests {
 
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let queue = device.new_command_queue().expect("a command queue");
         let of = |length| {
             let made = device.new_buffer_of_length(length, 0);
@@ -8610,6 +8614,7 @@ mod tests {
 
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let queue = device.new_command_queue().expect("a command queue");
         let page = device.facts().page_size;
         let layout = Layout::from_size_align((3 * page).to_usize(), page.to_usize());
@@ -8678,6 +8683,7 @@ mod tests {
 
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let page = device.facts().page_size;
         let access = [PagesAccess::ReadOnly, PagesAccess::Writable];
         for order in [access, [access[1], access[0]]] {

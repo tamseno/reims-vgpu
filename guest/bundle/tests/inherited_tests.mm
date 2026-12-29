@@ -20,7 +20,8 @@
 // Intel UHD 630), and the arm64 device's set of its own; the refusals Metal answers at a URL before it reads it
 // (checkUrlRefusals); the device's `name` from the host's GPU name, on either guest
 // (checkName), the other name MPS's code gets (checkMpsName) and the other class name the OpenGL
-// renderer's gets (checkGLClassName); its default sample positions (checkSamplePositions); and that each call Metal's device ends the process at for its argument
+// renderer's gets (checkGLClassName); what an arm64 guest's WindowServer is told before it records
+// a screen (checkRecordingFormats); its default sample positions (checkSamplePositions); and that each call Metal's device ends the process at for its argument
 // ends it, in a process of its own (`inherited_tests --dies CASE BUNDLE`), with SIGABRT and
 // Metal's words on stderr.
 #import <Foundation/Foundation.h>
@@ -516,6 +517,43 @@ void checkGLClassName(const char *bundle)
 	}
 }
 
+#if defined(__arm64__)
+// Whether the device tells SkyLight's code, which draws screen recordings, that it draws into the
+// two-plane Y'CbCr formats, and tells no other code so (supportsYCBCRFormats12,
+// src/RgfxMetalDevice.mm): told no, WindowServer ends at the first frame of a recording in one.
+void checkRecordingFormats(Class device, const char *bundle)
+{
+	using RecordsFor = bool (*)(const void *caller);
+	void *image = dlopen(bundle, RTLD_NOW | RTLD_NOLOAD);
+	const auto recordsFor =
+	    image ? reinterpret_cast<RecordsFor>(dlsym(image, "_Z21rgfxRecordsInYCbCrForPKv")) : nullptr;
+	if (recordsFor == nullptr) {
+		fail(@"the bundle exports no rgfxRecordsInYCbCrFor");
+		return;
+	}
+	const struct {
+		const char *image, *symbol;
+		bool told;
+	} callers[] = {
+	    {"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", "SLSMainConnectionID", true},
+	    {"/System/Library/Frameworks/QuartzCore.framework/QuartzCore", "CACurrentMediaTime", false},
+	    {"/System/Library/Frameworks/CoreVideo.framework/CoreVideo", "CVMetalTextureCacheCreate", false},
+	    {"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", "CGPathCreateMutable", false},
+	};
+	for (const auto &c : callers) {
+		void *of = dlopen(c.image, RTLD_NOW);
+		const void *code = of != nullptr ? dlsym(of, c.symbol) : nullptr;
+		if (code == nullptr)
+			fail([NSString stringWithFormat:@"%s has no %s", c.image, c.symbol]);
+		else if (recordsFor(code) != c.told)
+			fail([NSString stringWithFormat:@"supportsYCBCRFormats12 for %s's code answers %d", c.image, !c.told]);
+	}
+	id d = ((id(*)(id, SEL))objc_msgSend)((id)device, sel_registerName("alloc"));
+	if (((BOOL(*)(id, SEL))objc_msgSend)(d, sel_registerName("supportsYCBCRFormats12")))
+		fail(@"supportsYCBCRFormats12 answers a program YES");
+}
+#endif
+
 // The device's refusals at a URL that Metal answers before it reads the URL: newArchiveWithURL:error:
 // a device without Metal 4's, and newBinaryLibraryWithOptions:url:error: of no option, "At least one
 // option must be set.", each at every URL, nil among them (measured: macOS 26.7.1, the AMD Radeon
@@ -623,6 +661,65 @@ void checkDies(const Death &d, const char *bundle)
 		                                status, d.words, err.c_str()]);
 }
 
+#if defined(__arm64__)
+// The two XR10 formats a layer has and their _sRGB twins, in Metal's own table of formats as it
+// answers `device`: whether every one of them is a format there.
+bool tableHasXR10(id device)
+{
+	struct Entry {
+		uint64_t word[32]; // Metal's is shorter; the second word is the format's capabilities
+	};
+	const auto entry = reinterpret_cast<Entry (*)(id, NSUInteger)>(
+	    dlsym(RTLD_DEFAULT, "MTLPixelFormatGetInfoForDevice"));
+	if (entry == nullptr) {
+		fail(@"Metal exports no MTLPixelFormatGetInfoForDevice");
+		return false;
+	}
+	for (NSUInteger format = 552; format <= 555; format++) {
+		Entry e = entry(device, format);
+		if (e.word[1] == 0)
+			return false;
+	}
+	return true;
+}
+
+// WindowServer's questions of the Apple families (rgfxAsksOfLayers, src/RgfxMetalDevice.mm), in
+// this process or in one of WindowServer's name: Metal's table of formats has the XR10 formats in
+// WindowServer alone, and a question that is not the table's is answered as anywhere, by the
+// host's families (none here, as no caps are loaded). So a macOS whose table asks from code of
+// another name fails here, where a guest would leave such a layer's window empty.
+void checkLayerQuestions(Class device, bool windowServer)
+{
+	id d = ((id(*)(id, SEL))objc_msgSend)((id)device, sel_registerName("alloc"));
+	const char *who = windowServer ? "WindowServer" : "an app";
+	if (tableHasXR10(d) != windowServer)
+		fail([NSString stringWithFormat:@"Metal's table of formats %s the XR10 formats in %s",
+		                                windowServer ? "lacks" : "has", who]);
+	const auto supports =
+	    reinterpret_cast<BOOL (*)(id, SEL, NSInteger)>(objc_msgSend);
+	for (NSInteger family = 1001; family <= 1010; family++)
+		if (supports(d, sel_registerName("supportsFamily:"), family))
+			fail([NSString stringWithFormat:@"%s's own question of family %ld is answered yes", who,
+			                                (long)family]);
+}
+
+// checkLayerQuestions in a process of WindowServer's name: this binary run again, as the device
+// reads the name once.
+void checkWindowServerQuestions(const char *bundle)
+{
+	char self[4096];
+	uint32_t size = sizeof self;
+	char *args[] = {self, const_cast<char *>("--window-server"), const_cast<char *>(bundle), nullptr};
+	pid_t pid = 0;
+	int status = 0;
+	fflush(stdout);
+	if (_NSGetExecutablePath(self, &size) != 0 ||
+	    posix_spawn(&pid, self, nullptr, nullptr, args, environ) != 0 ||
+	    waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		fail(@"--window-server failed");
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -636,6 +733,17 @@ int main(int argc, char **argv)
 					d.call(device);
 			return 0; // it went on: the check fails
 		}
+#if defined(__arm64__)
+		if (argc == 3 && strcmp(argv[1], "--window-server") == 0) {
+			setprogname("WindowServer");
+			Class device = dlopen(argv[2], RTLD_NOW) != nullptr ? objc_getClass("RgfxMetalDevice") : Nil;
+			if (device == Nil)
+				fail(@"--window-server cannot load the bundle");
+			else
+				checkLayerQuestions(device, true);
+			return g_failures == 0 ? 0 : 1;
+		}
+#endif
 		if (argc != 2) {
 			fprintf(stderr, "usage: inherited_tests BUNDLE\n");
 			return 2;
@@ -657,7 +765,14 @@ int main(int argc, char **argv)
 		checkName(device, argv[1]);
 		checkMpsName(argv[1]);
 		checkGLClassName(argv[1]);
+#if defined(__arm64__)
+		checkRecordingFormats(device, argv[1]);
+#endif
 		checkSamplePositions(device, argv[1]);
+#if defined(__arm64__)
+		checkLayerQuestions(device, false);
+		checkWindowServerQuestions(argv[1]);
+#endif
 		for (const Death &d : kDeaths)
 			checkDies(d, argv[1]);
 		NSDictionary<NSString *, NSValue *> *ours = ownMethods(device);

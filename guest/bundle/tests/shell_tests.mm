@@ -5801,6 +5801,27 @@ void test_sampler_routing()
 		CHECK(bias == desc.lodBias && whole.ext.reduction_mode == (uint32_t)desc.reductionMode);
 	else
 		CHECK(bias == 0.0f && whole.ext.reduction_mode == 0);
+
+	// Metal's undeclared cubic filter (rgfxFilterOf).
+	desc.minFilter = desc.magFilter = static_cast<MTLSamplerMinMagFilter>(2);
+	const RgfxSamplerParams cubic = RgfxSamplerParamsOf(desc);
+#if defined(__arm64__)
+	const uint32_t filter = MTLSamplerMinMagFilterLinear;
+#else
+	const uint32_t filter = 2;
+#endif
+	CHECK(cubic.min_filter == filter && cubic.mag_filter == filter);
+}
+
+// The format MPS is told of a texture (rgfxFormatForMps): RGBA16Float for each XR10 format a layer
+// can have, the _sRGB twins too, as MPS ends the process at any of them, and every other its own.
+void test_format_for_mps()
+{
+	for (NSUInteger format = 0; format < 800; format++) {
+		const bool xr10 = format >= 552 && format <= 555;
+		const auto told = rgfxFormatForMps(static_cast<MTLPixelFormat>(format));
+		CHECK(told == (xr10 ? MTLPixelFormatRGBA16Float : static_cast<MTLPixelFormat>(format)));
+	}
 }
 
 // A depth/stencil wrapper's create routes an RGFX_CMD_DEPTH_STENCIL_CREATE,
@@ -30003,6 +30024,7 @@ int main(int argc, char **argv)
 		test_view_keeps_its_texture();
 		test_texture_resource_ids();
 		test_sampler_routing();
+		test_format_for_mps();
 		test_depth_stencil_routing();
 		test_heap_routing_and_suballoc();
 		test_resource_guards();
