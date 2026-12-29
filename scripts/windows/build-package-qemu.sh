@@ -39,6 +39,8 @@ RUSTFLAGS=-Zthreads=4 nice -n 10 ninja -j "$REIMS_NINJA_JOBS" qemu-system-x86_64
 # stage-runtime.py ships this QEMU stripped. Bind the launcher to the
 # stripped image, keeping the regular deployment ready for hot builds.
 cd "$root"
+source "$root/scripts/windows/release-paths.sh"
+reims_release_paths "$root"
 python3 -B scripts/windows/qemu-properties.py "$build/qemu-system-x86_64.exe" \
   "$root/target/ctl-help-package.json" --strip /clang64/bin/llvm-strip.exe
 export REIMS_CTL_BUILT_QEMU_HELP="$(cygpath -m "$root/target/ctl-help-package.json")"

@@ -107,6 +107,8 @@ if [[ "$FAST_MODE" -eq 1 ]]; then
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
 else
   BUILD_MODE="release-lto"
+  source "$SCRIPT_DIR/release-paths.sh"
+  reims_release_paths "$ROOT"
   if [[ "$NO_DEBUG" -eq 1 ]]; then
     # Opt-in: 1-time dep rebuild, then ~5x smaller libreims_vgpu.a / qemu.exe & faster objcopy/lld.
     export CARGO_PROFILE_RELEASE_DEBUG=0
@@ -151,6 +153,9 @@ T_START=$SECONDS
 needs_rebuild() {
   local ref="$1"
   shift
+  if [[ "$FAST_MODE" -eq 0 && "$SCRIPT_DIR/release-paths.sh" -nt "$ref" ]]; then
+    return 0
+  fi
   if [[ "$FORCE" -eq 1 ]] || [[ "$MODE_CHANGED" -eq 1 ]] || [[ ! -f "$ref" ]]; then
     return 0
   fi
