@@ -846,7 +846,7 @@ impl Answer for PresentAnswer {
     }
 
     fn early_answer_allowed(&self) -> bool {
-        !strict_grid_answer() && !self.display_vblank_enabled()
+        !strict_grid_answer() && self.display_vblank_disabled()
     }
 }
 

@@ -3928,6 +3928,12 @@ impl CompleteAnswer {
             .is_some_and(|v| v.load(Ordering::Acquire))
     }
 
+    /// Only a guest present with a live display can opt out of waiting for its refresh.
+    /// A surface shown again on restore has no display flag at all.
+    pub fn display_vblank_disabled(&self) -> bool {
+        self.display_vblank.is_some() && !self.display_vblank_enabled()
+    }
+
     /// Posts the `COMPLETE` with `status` onto the control completion ring, waiting for nothing,
     /// on whichever thread gives it: the platform's that run a command buffer's handlers, where a
     /// drain's or a display hold's answer is given as the buffer completes, hold up every queue's
