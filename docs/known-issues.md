@@ -328,6 +328,14 @@ blocks of 0.085 s. That driver tells macOS a delay of about 2 ms, whatever the h
 macOS the real one needs a driver of ours in the guest, which we don't have yet. We don't know of a
 workaround.
 
+## No sound in an Apple silicon VM on an M3 with Linux
+
+On an M3 Mac that runs Linux, no app in an Apple silicon VM can play sound, on any sound device
+([issue 426](https://github.com/steelbrain/reims-vgpu/issues/426)). `reims-ctl start` says so. The
+processor counts time at 1 GHz there, and macOS's sound works only at the 24 MHz of a Mac. The rest
+of macOS keeps the right time. Any other computer whose counter runs at 1 GHz should have the same
+problem. An M1 with Linux counts at 24 MHz and has sound. We don't know of a workaround.
+
 ## A USB audio interface may not play in a VM on a Windows host
 
 On a Windows host, a USB audio interface, sound card or headset that you give a VM with
@@ -450,6 +458,11 @@ makes some attacks on macOS harder. An x86-64 CPU has nothing like it. There an 
 the same macOS, on Rootstock and emulated, but its CPU signs nothing and every check passes, because
 working out each signature makes a VM slower. On an Apple silicon Mac, in macOS or Linux, a VM uses the
 Mac's own pointer authentication.
+
+## An iOS simulator's first start can take several minutes on Rootstock
+
+In an Apple silicon (arm64) VM that [Rootstock](https://github.com/steelbrain/rootstock) runs, the
+first start of an iOS simulator can take several minutes.
 
 ## Safari pages can hang in an emulated Apple silicon VM
 
