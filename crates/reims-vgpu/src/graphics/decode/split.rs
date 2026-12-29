@@ -339,6 +339,14 @@
 //! `cbpar` are summed and can overlap. Each `cbdeal` gives a chunk's start
 //! and duration relative to the hand-over.
 //!
+//! Results vary with the device and load. Upstream measured short streams
+//! of 40 to 68 KiB and 64 passes on an integrated Intel GPU. Using up to
+//! four threads only behind work the GPU finished sooner than two threads
+//! could walk it gave 24 and 27% more frames at 256x256 with half the
+//! processors busy. With those processors idle, the interval between
+//! frames grew by 5 to 10%. At 1920x1200 the GPU never waited for the
+//! walk and there was no change. Other hosts retain the two-thread walk.
+//!
 //! **The chunks after the first.** The first chunk is short, for the GPU to start soon. Each part
 //! costs its submission, though, and between two parts the GPU waits for the next one's: a
 //! composite of 140 to 200 KiB of ops, WindowServer's over a 5K display in Mission Control, went

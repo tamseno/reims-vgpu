@@ -2760,7 +2760,7 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     if let Some(n) = firewall_note(&vm.config.network.forwards, windows) {
         println!("{name}: {n}");
     }
-    let engine = crate::engine::installed(vm.config.profile, host).name;
+    let engine = crate::engine::installed_for(&vm, host).name;
     if vm.config.audio.enabled
         && let Some(lacks) = crate::qemu::lacks_sound(vm.config.profile, host, engine.as_deref())
     {
@@ -3462,7 +3462,7 @@ fn inspect_only(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn show_fields(vm: &Vm, host: Host, inspecting: bool) {
-    let _ = crate::engine::installed(vm.config.profile, host);
+    let _ = crate::engine::installed_for(vm, host);
     println!("{}", vm.name());
     let paused = runtime::running(vm).then(|| paused(vm)).flatten();
     let lines = if inspecting {
@@ -4684,7 +4684,7 @@ fn doctor_on(
     let found = crate::engine::installed(Profile::VmappleArm64, host);
     if let Some(name) = &found.name {
         line(true, "accelerator", format!("{name}, for arm64 VMs"));
-    } else if let Some(note) = crate::engine::refused_note(&found) {
+    } else if let Some(note) = crate::engine::refused_note(&found, "arm64 VMs run") {
         line(true, "accelerator", note);
     }
     // reims-ctl's own window, which ends without a word where the desktop lacks a library of its.

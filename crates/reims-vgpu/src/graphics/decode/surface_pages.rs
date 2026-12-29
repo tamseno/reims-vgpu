@@ -7836,6 +7836,39 @@ pub(super) mod tests {
         drop(closed);
     }
 
+    /// Releasing one alias leaves the other live. Neither an outstanding
+    /// release nor an external reference to the view survives as a registered
+    /// block when the device resets.
+    #[test]
+    fn a_pending_release_does_not_keep_a_known_block_after_reset() {
+        let mut r = rig(16);
+        let page = r.page;
+        let log: Arc<Mutex<KnownLog>> = Arc::default();
+        r.dec.set_view_imports(logged_imports(&log, 0x1000_0000));
+        let alias = BLOCK + 0x4000;
+        for (block, prime) in [(BLOCK, true), (BLOCK, false), (alias, false)] {
+            assert_eq!(
+                r.pages_flagged(block, 0, &[(1, 1)], page, RGFX_SURFACE_PAGES_PRIVATE),
+                RGFX_STATUS_OK
+            );
+            assert_ne!(r.dec.pages_address(&r.device, block), 0);
+            if prime {
+                drop(r.dec.views_of_surfaces().released(BLOCK));
+            }
+        }
+        let mut views = r.dec.views_of_surfaces();
+        let view = Arc::clone(&views.private[&alias].view.as_ref().expect("known alias").0);
+        assert_eq!(view.known_blocks.load(Ordering::Relaxed), 2);
+        let release = views.released(BLOCK);
+        assert!(release.is_some());
+        assert!(views.held_known(&view));
+        assert_eq!(view.known_blocks.load(Ordering::Relaxed), 1);
+        views.reset();
+        assert!(!views.held_known(&view));
+        drop(views);
+        drop(release);
+    }
+
     /// With no view no block holds keeping its import ([`KEPT_IMPORTS`] set to 0 here), a
     /// released pages block's view that nothing else holds stays in the cache with its mapping
     /// alone: its release drops its import, forgotten for good, and the age's look after it finds

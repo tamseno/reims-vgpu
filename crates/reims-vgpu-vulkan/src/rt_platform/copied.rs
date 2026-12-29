@@ -2536,6 +2536,36 @@ mod tests {
         assert!(!second[0].is_written());
     }
 
+    /// An absent span stays absent on a second reference. A distinct
+    /// texture with equal contents still has its own place in the list.
+    #[test]
+    fn tiled_reads_keep_the_first_span_and_visit_distinct_tiles_in_order() {
+        let first = Arc::new(0);
+        let second = Arc::new(0);
+        let mut reads = TileReads::default();
+        reads.note(&first, || None);
+        reads.note(&first, || panic!("repeat took another span"));
+        assert!(matches!(reads, TileReads::One(_)));
+        reads.note(&second, || Some((8, 0..4)));
+        reads.note(&first, || panic!("repeat after spill"));
+        reads.note(&second, || panic!("repeat of second tile"));
+        let mut entries = Vec::new();
+        std::mem::take(&mut reads).visit(|tile, span| entries.push((tile, span)));
+        assert_eq!(entries.len(), 2);
+        assert!(Arc::ptr_eq(&entries[0].0, &first));
+        assert_eq!(entries[0].1, None);
+        assert!(Arc::ptr_eq(&entries[1].0, &second));
+        assert_eq!(entries[1].1, Some((8, 0..4)));
+        drop(entries);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&second), 1);
+        std::mem::take(&mut reads).visit(|_, _| panic!("empty reads contained a tile"));
+        reads.note(&first, || Some((4, 4..8)));
+        let mut single = Vec::new();
+        reads.visit(|tile, span| single.push((tile, span)));
+        assert_eq!(single, [(first, Some((4, 4..8)))]);
+    }
+
     /// 96 rows of 15 RGBA8 texels at a pitch of 64 take two chunks. The table
     /// would overflow counting the rows by their bytes, syncing all 64 chunks.
     #[test]

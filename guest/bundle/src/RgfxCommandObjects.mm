@@ -325,7 +325,8 @@ void rgfxNoteCompile(RgfxEncoder *enc, __unsafe_unretained id state)
 enum RgfxNaming { kRgfxNamed, kRgfxReads, kRgfxWrites, kRgfxBinds };
 
 /// Records on `enc` the use of the copy of app memory our `obj` reaches (rgfxNoteShadowUse), as
-/// the naming `how` uses it: a bound texture writes it where its usage has ShaderWrite.
+/// the naming `how` uses it: a bound texture writes it where its usage has ShaderWrite. Whether
+/// `obj` reaches one.
 bool rgfxNoteShadowAs(RgfxEncoder *enc, __unsafe_unretained id obj, RgfxNaming how)
 {
 	if (std::shared_ptr<RgfxMemoryShadow> shadow = rgfxShadowOf(obj)) {
@@ -443,23 +444,26 @@ __attribute__((always_inline)) inline void rgfxNoteIndices(RgfxEncoder *enc,
 		RgfxNoteDrawn(*enc, (RgfxBuffer *)buffer, enc->streamBytes() + RGFX_OP_BODY_OFFSET + field);
 }
 
-// Temporary wire records for one ranged setter. Every field of each record is written by
-// that setter, and setBindings copies the records before returning. Keep short ranges local
-// (at most 32 * sizeof(RgfxBufferStrideBinding) bytes) without clearing unused slots.
+/// The records of one encoding call's list, which the encoder copies before the call returns: a
+/// short list lies on the stack, a longer one in a vector. Each record starts as zeros, as the
+/// host reads all of it: a field the call leaves alone, padding among them, is 0 there and never
+/// what the stack held.
 template <typename Binding>
 class RgfxBindingScratch {
 public:
 	Binding *forCount(NSUInteger count)
 	{
-		if (count <= kLocal)
+		if (count <= kLocal) {
+			std::fill_n(m_local, count, Binding{});
 			return m_local;
+		}
 		m_large.resize(count);
 		return m_large.data();
 	}
 
 private:
-	// Preserve 32 slots for ordinary binds and cap wide wire types
-	// (a viewport uses 48 bytes) at the same stack footprint.
+	// Of the records wider than a buffer's with its stride (a viewport is 48 bytes) half as many, so
+	// that no list takes more than 768 bytes of the app's stack.
 	static constexpr NSUInteger kLocal =
 	    sizeof(Binding) > sizeof(RgfxBufferStrideBinding) ? 16 : 32;
 	Binding m_local[kLocal];
@@ -5958,7 +5962,6 @@ RGFX_STAGE_BINDINGS(Tile, TILE, nullptr)
 	RgfxBindingScratch<RgfxResourceBinding> scratch;
 	auto *r = scratch.forCount(count);
 	for (NSUInteger i = 0; i < count; i++) {
-		r[i] = {};
 		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
 		r[i].kind = rgfxResourceKind(resources[i]);
 		if (auto kind = rgfxResidency(_enc, resources[i], usage);
@@ -6001,7 +6004,6 @@ RGFX_STAGE_BINDINGS(Tile, TILE, nullptr)
 	RgfxBindingScratch<RgfxResourceBinding> scratch;
 	auto *r = scratch.forCount(count);
 	for (NSUInteger i = 0; i < count; i++) {
-		r[i] = {};
 		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
 		r[i].kind = rgfxResourceKind(resources[i]);
 		if (auto kind = rgfxResidency(_enc, resources[i], usage);
@@ -6144,7 +6146,6 @@ RGFX_STAGE_BINDINGS(Tile, TILE, nullptr)
 		RgfxBindingScratch<RgfxResourceBinding> scratch;
 		auto *r = scratch.forCount(count);
 		for (NSUInteger i = 0; i < count; i++) {
-			r[i] = {};
 			r[i].obj_id = rgfxNamed(_enc, resources[i]);
 			r[i].kind = rgfxResourceKind(resources[i]);
 		}
@@ -6933,7 +6934,6 @@ RGFX_ANSWERS(MTLDispatchType, dispatchType, _dispatchType)
 	RgfxBindingScratch<RgfxComputeResourceRef> scratch;
 	auto *r = scratch.forCount(count);
 	for (NSUInteger i = 0; i < count; i++) {
-		r[i] = {};
 		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
 		r[i].kind = rgfxResourceKind(resources[i]);
 		if (auto kind = rgfxResidency(_enc, resources[i], usage);
@@ -6970,7 +6970,6 @@ RGFX_ANSWERS(MTLDispatchType, dispatchType, _dispatchType)
 	RgfxBindingScratch<RgfxComputeResourceRef> scratch;
 	auto *r = scratch.forCount(count);
 	for (NSUInteger i = 0; i < count; i++) {
-		r[i] = {};
 		r[i].obj_id = rgfxNamed(_enc, resources[i]);
 		r[i].kind = rgfxResourceKind(resources[i]);
 	}

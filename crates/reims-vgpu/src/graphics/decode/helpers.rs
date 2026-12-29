@@ -226,8 +226,10 @@ struct SlotsState<T> {
     ended: bool,
 }
 
-/// The lane's entry must outlive all work it handed out through [`crate::entry::run_within`].
-/// The refusal scope around a commit may unwind across the lane's walk.
+/// The lane's own walk of a buffer whose other chunks it handed over: as it drops, the helper
+/// starts no chunk more and its walk has ended, or never starts. The helper's walk is part of the
+/// entry of the lane's job ([`crate::entry::run_within`]), so it ends before that does, also where
+/// a commit the platform refuses unwinds through the lane's walk.
 pub(crate) struct WalkGuard<'a, T>(pub(crate) &'a Hand, pub(crate) &'a Slots<T>);
 
 impl<T> Drop for WalkGuard<'_, T> {
@@ -440,6 +442,8 @@ mod tests {
 
     use super::*;
 
+    /// A helper whose job unwinds ends its hand, for a wait of it to go on, and leaves its place
+    /// to another.
     #[test]
     fn an_unwinding_helper_finishes_its_hand_and_releases_its_place() {
         let helpers = Helpers::new(None);
@@ -546,6 +550,8 @@ mod tests {
         );
     }
 
+    /// A lane that unwinds out of its walk asks the helper to start no chunk more, and its unwind
+    /// waits for the one the helper is at.
     #[test]
     fn an_unwinding_lane_stops_and_joins_a_claimed_walk() {
         let helpers = Helpers::new(None);
@@ -570,6 +576,7 @@ mod tests {
         assert!(observed.state.lock().items[0].is_some());
     }
 
+    /// A lane that unwinds out of its walk before a helper started its chunks takes them back.
     #[test]
     fn an_unwinding_lane_cancels_an_unclaimed_walk() {
         let helpers = Helpers::new(None);

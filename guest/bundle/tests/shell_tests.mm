@@ -20257,6 +20257,12 @@ void test_no_copy_buffers_in_place()
 		auto told =
 		    expectMessage<RgfxBufferDidModifyRange>(f.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
 		CHECK(told.obj_id == twoCopies.rgfxObjId && told.length == 0x10);
+		// Its memory given back by the program: its didModifyRange: and the commit below sync in
+		// the pages of the make.
+		CHECK(vm_protect(mach_task_self(), reinterpret_cast<vm_address_t>(roManaged), 0x4000,
+		                 false, VM_PROT_NONE) == KERN_SUCCESS);
+		[twoCopies didModifyRange:NSMakeRange(0, 0x10)];
+		(void)expectMessage<RgfxBufferDidModifyRange>(f.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
 		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
 		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
 		[blit synchronizeResource:managed];
@@ -27075,6 +27081,20 @@ void test_iosurface_writes_by_function()
 			CHECK(named(cb) == want);
 		}
 
+		// Vertex has already recorded this resource. Fragment must still
+		// classify and record it on a later multi-stage use, including
+		// repeated entries, before the fragment function writes it.
+		cb = [queue commandBuffer];
+		re = [cb renderCommandEncoderWithDescriptor:rp];
+		[re setRenderPipelineState:fragmentArgs];
+		[re useResource:t usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+		id<MTLResource> bothStages[2] = {t, t};
+		[re useResources:bothStages count:2 usage:MTLResourceUsageRead
+		          stages:MTLRenderStageVertex | MTLRenderStageFragment];
+		[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[re endEncoding];
+		CHECK(named(cb) == 1);
+
 		// An indirect command buffer's functions, which the encoder does not know, reach a
 		// texture through an argument buffer alone. One used to read whose usage has ShaderWrite
 		// is named at an execute, one whose usage has not is not, and neither is one only bound,
@@ -29724,6 +29744,17 @@ int main(int argc, char **argv)
 			test_texture_cpu_copies();
 		}
 		std::printf("shell_tests --tile-roundtrips: OK (%d checks)\n", g_checks.load());
+		return 0;
+	}
+	// Page identity, address and lifetime checks that use no shader fixtures.
+	if (argc == 2 && std::strcmp(argv[1], "--page-joins") == 0) {
+		@autoreleasepool {
+			test_no_copy_buffers_over_the_same_bytes_share_a_block();
+			test_no_copy_buffers_lie_at_the_host_s_address();
+			test_no_copy_buffers_ask_the_host_s_address_where_their_block_is_answered_first();
+			test_no_copy_buffer_over_remapped_memory_takes_its_own_block();
+		}
+		std::printf("shell_tests --page-joins: OK (%d checks)\n", g_checks.load());
 		return 0;
 	}
 	// Exercise encoder lifetime and render attachments without shader fixtures.

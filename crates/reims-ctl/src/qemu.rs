@@ -109,9 +109,9 @@
 //! has its own xHCI controller with a keyboard and a tablet, given on Linux the seven ports of an
 //! x86-64 VM's below by `-global` (the machine makes the controller itself), and its `uuid` is the
 //! VM's ECID, which the tickets of its macOS are bound to. It runs on HVF on a Mac, with the GIC in the kernel, on
-//! KVM on arm64 Linux, and on TCG, a thread for each vCPU, on x86-64 ([`Profile::accel_arg`]),
-//! where its CPU has no pointer authentication to protect it ([`Profile::emulated_cpu`]),
-//! unless the QEMU has an accelerator of its own for such a VM ([`crate::engine`]). On
+//! KVM on arm64 Linux, and on TCG, a thread for each vCPU, on x86-64, where its
+//! CPU has no pointer authentication to protect it, unless the QEMU has an accelerator of its own
+//! for such a VM ([`crate::engine`]). On
 //! Linux its RAM is a shared memfd allocated whole as QEMU starts, and on Windows a
 //! pagefile-backed section committed whole then, both as the x86-64 machine's.
 //! On a Linux host it takes the host's USB devices as an x86-64 VM does, on that controller's
@@ -203,9 +203,11 @@ pub struct Ctx {
     /// ([`crate::create::cpu_layout`]).
     pub host_cores: Option<crate::create::HostCores>,
     pub qemu: PathBuf,
-    /// The accelerator of that QEMU's own that runs an arm64 VM on an x86-64 host, where it has one
-    /// ([`crate::engine::found`]).
+    /// The accelerator of that QEMU's own that runs this arm64 VM on an x86-64 host, where it has one
+    /// ([`crate::engine::for_vm`]).
     pub engine: Option<String>,
+    /// Where that accelerator keeps what it translates ([`crate::engine::store`]).
+    pub engine_store: Option<PathBuf>,
     /// Whether an arm64 VM's tablet holds moves of the pointer ([`TABLET_HOLD_US`]): where its CPU
     /// is emulated ([`crate::engine::emulated`]) and QEMU's tablet can.
     pub tablet_holds: bool,
@@ -972,15 +974,9 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     }
     let mem = format!("{}M", c.memory_mib);
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
-    // An accelerator of QEMU's own has the processor it runs the guest on, so the VM names none.
-    if let Some(engine) = &ctx.engine {
-        push(&["-accel", engine]);
-    } else {
-        push(&["-accel", c.profile.accel_arg(ctx.host)]);
-        if let Some(cpu) = c.profile.emulated_cpu(ctx.host) {
-            push(&["-cpu", cpu]);
-        }
-    }
+    let engine = ctx.engine.as_deref();
+    let cpu = crate::engine::args(c.profile, ctx.host, engine, ctx.engine_store.as_deref());
+    push(&cpu.iter().map(String::as_str).collect::<Vec<_>>());
     let mut machine = format!("vmapple,uuid=0x{:016x}", v.ecid);
     let ram = ram(c, &mem, ctx);
     if let Some((named, _)) = &ram {
@@ -1967,6 +1963,7 @@ pub(crate) mod tests {
             host_cores: None,
             qemu: "/q/bin/qemu".into(),
             engine: None,
+            engine_store: None,
             tablet_holds: false,
             audio_backend: "pipewire".into(),
             sound: crate::os::SoundDevices {

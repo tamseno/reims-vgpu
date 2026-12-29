@@ -435,10 +435,10 @@ index 6f126c5d0b275473a6d2b85e346dc961222aa6fa..5cd6c7c158233066e9ca40202e60cf17
  void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf);
 
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c6ac91f0c 100644
+index 07ee964f1747134dc18b87b59555ebf4502b5b6e..e0ca08a7de7153680066060cc02cac88d51b1c60 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
-@@ -323,6 +323,7 @@ struct ReimsGraphicsPCIState {
+@@ -325,6 +325,7 @@ struct ReimsGraphicsPCIState {
      /* The window's input, queued on its thread and run under the BQL. */
      QemuMutex event_lock;
      QSIMPLEQ_HEAD(, ReimsGraphicsEvent) events; /* event_lock protected */
@@ -446,7 +446,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
      QEMUBH *event_bh;
 
      /*
-@@ -801,11 +802,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
+@@ -817,11 +818,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
      if (scroll->momentum < ARRAY_SIZE(momenta)) {
          momentum = momenta[scroll->momentum];
      }
@@ -471,7 +471,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
      qemu_input_event_sync();
  }
 
-@@ -930,6 +939,9 @@ static void reims_graphics_event_bh(void *opaque)
+@@ -946,6 +955,9 @@ static void reims_graphics_event_bh(void *opaque)
              event = QSIMPLEQ_FIRST(&s->events);
              if (event) {
                  QSIMPLEQ_REMOVE_HEAD(&s->events, next);
@@ -481,7 +481,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
              }
          }
          if (event == NULL) {
-@@ -1015,6 +1027,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
+@@ -1031,6 +1043,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
  {
      WITH_QEMU_LOCK_GUARD(&s->event_lock) {
          QSIMPLEQ_INSERT_TAIL(&s->events, event, next);
@@ -489,7 +489,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
      }
      qemu_bh_schedule(s->event_bh);
  }
-@@ -1035,26 +1048,91 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
+@@ -1051,26 +1064,91 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
                                               uint32_t buttons)
  {
      ReimsGraphicsHead *head = ctx;
@@ -587,7 +587,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
  }
 
  /* usage is a USB HID keyboard usage (page 0x07). */
-@@ -1136,6 +1214,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
+@@ -1152,6 +1230,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
      if (display >= s->displays) {
          return;
      }
@@ -608,7 +608,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
      reims_graphics_event_push(
          s, reims_graphics_event_new(REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
                                      display));
-@@ -2836,6 +2928,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
+@@ -2861,6 +2953,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
              QSIMPLEQ_REMOVE_HEAD(&s->events, next);
              reims_graphics_event_free(event);
          }
@@ -616,7 +616,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
      }
      g_clear_pointer(&s->input_owed, g_free);
      for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
-@@ -3655,13 +3748,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3680,13 +3773,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
  {
      ERRP_GUARD();
      ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
@@ -640,7 +640,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
  #ifdef CONFIG_EVENTFD
          .route_doorbell = reims_graphics_route_doorbell_cb,
  #endif
-@@ -3674,7 +3774,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3699,7 +3799,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
      RvgWindowConfig window_configs[RVG_GRAPHICS_DISPLAYS_MAX];
      const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
@@ -648,7 +648,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
      /*
       * The guest's architecture is this QEMU's target: the device answers an
       * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
-@@ -3899,10 +3998,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3926,10 +4025,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
          goto fail;
      }
@@ -671,7 +671,7 @@ index c69f202b372f22a37e807e235bf0fbdec67272f6..5bc2b59aecd74942522c2651a3ae363c
 
      pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
                       PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
-@@ -4019,6 +4126,7 @@ static void reims_graphics_pci_finalize(Object *obj)
+@@ -4046,6 +4153,7 @@ static void reims_graphics_pci_finalize(Object *obj)
          QSIMPLEQ_REMOVE_HEAD(&s->events, next);
          reims_graphics_event_free(event);
      }
@@ -2317,10 +2317,10 @@ index 826f36eb5a2bc99f69a9736d0df1c904acc14efd..91e681fbe01f071ec332963ab64801c6
  }
 
 diff --git a/tests/unit/meson.build b/tests/unit/meson.build
-index f884c99daa193fbe7097a64beea5695ddfae7d1f..ebd393b7af872685274078c02e1a5ed2e184b385 100644
+index 429579bc52a977716dc0079c300681862bb0ca1c..86c48cd662859c31b3b2b9f8dcbcc6060d288bdb 100644
 --- a/tests/unit/meson.build
 +++ b/tests/unit/meson.build
-@@ -51,6 +51,9 @@ tests = {
+@@ -58,6 +58,9 @@ tests = {
    # all code tested by test-reims-ram-prefault is inside
    # hw/display/reims-ram-prefault.h
    'test-reims-ram-prefault': [],

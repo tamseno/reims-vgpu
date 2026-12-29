@@ -3297,8 +3297,11 @@ Unigine Heaven's present intervals were no worse at 16. What ran slower at
 16, and which counts are extrapolated, is in `default_layout`'s comment.
 
 The arm64 VM's count was measured on one laptop CPU of the 13th generation,
-of 6 performance and 8 efficiency cores, with its Iris Xe: an emulated arm64
-macOS 27.3, one or two starts at each count. A late frame is a gap over 25 ms:
+of 6 performance and 8 efficiency cores, with its Iris Xe: an arm64 macOS 27.3,
+one or two starts at each count. The VM's CPUs were emulated by
+[Rootstock](https://github.com/steelbrain/rootstock), an ARM translator in
+beta, under QEMU. reims-ctl's own emulated arm64 VMs run on QEMU's TCG, where
+the count was not measured. A late frame is a gap over 25 ms:
 
 | | 6 vCPUs | 10 vCPUs | 14 vCPUs |
 |---|---|---|---|
@@ -3312,9 +3315,8 @@ macOS 27.3, one or two starts at each count. A late frame is a gap over 25 ms:
 
 In the drags the performance cores ran at 3.40 GHz with 6 vCPUs and at 3.13
 with 10. So 10 did work spread over all its vCPUs in 0.66 to 0.77 of the time,
-and 6 kept the windows smoother. Under QEMU's TCG itself it was not measured,
-and the count is extrapolated there, as every other shape's is. The 6 below
-which it does not go is a choice, not measured.
+and 6 kept the windows smoother. For TCG the count is extrapolated, as every
+other shape's is. The 6 below which it does not go is a choice, not measured.
 
 ### x86-64 macOS guests: About This Mac
 
@@ -4200,7 +4202,7 @@ speed is not measured by us.
 An x86-64 CPU has no pointer authentication, and macOS's arm64e code signs or
 checks a pointer in almost every function. Under TCG each of those was a call
 into QEMU and a hash. So reims-ctl gives an emulated VM `-cpu
-max,pauth-null=on` (`Profile::emulated_cpu`), a property of vendor/qemu's
+max,pauth-null=on` (`engine::args`), a property of vendor/qemu's
 arm64 CPUs under TCG: a signed pointer is the pointer itself, and a check
 leaves it as it is. The guest reads the same ID registers, `XPAC` still
 clears a code's bits, and `PACGA` still computes its code, which macOS's
@@ -4279,6 +4281,17 @@ macOS 26.6.2, 1000 moves a second sent over QMP: without the hold the guest had
 935 to 999 a second, and at least 99.87 % of a 120 Hz display's refreshes would
 have shown a new place. With it the guest had 230 to 231, with as many
 refreshes: nothing gained, and each place is up to 4 ms older.
+
+**A guest that stands still** for a moment finds what the person did meanwhile
+in the tablet's queue of 512 reports. Moves join there, and a press and a
+release never do. A full queue gives up moves before it drops a click.
+`usb-hcd-xhci-test` counts it with 1000 moves, 8 clicks and 20 steps of the
+wheel a second, for a guest that then reads once a millisecond:
+
+| stood still | clicks and steps with 16 reports, before | with 512 | read after |
+|---|---|---|---|
+| 1 s | 2 of 8, 5 of 20 | all | 61 ms |
+| 4 s | 2 of 32, 5 of 80 | all | 229 ms |
 
 ### arm64 guests: waiting for a lock
 
