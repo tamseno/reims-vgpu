@@ -74,6 +74,14 @@ impl Server {
         let handler: Arc<Handler> = Arc::new(move |p: &str, s: &Seen| handler(p, s).into());
         let log = seen.clone();
         std::thread::spawn(move || {
+            // reims-ctl's tests build this module with testkit, without cfg(test).
+            #[cfg_attr(
+                not(test),
+                expect(
+                    clippy::disallowed_methods,
+                    reason = "only the detached test listener waits here, until its test process ends"
+                )
+            )]
             for s in l.incoming() {
                 let Ok(s) = s else { continue };
                 let (handler, log) = (handler.clone(), log.clone());
