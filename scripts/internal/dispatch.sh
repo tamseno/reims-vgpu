@@ -3,10 +3,13 @@
 #
 #   scripts/internal/dispatch.sh DISPATCH-ARGS... -- COMMAND...
 #
-# Some machines of a cluster take no job of ours: they do another person's work. git's configuration
-# of the checkout names them, one value each, and the word `none` where there is none:
+# Some machines of a cluster take no job of ours: they do another person's work. git's configuration of
+# the checkout that this script lies in names them, one value each, and the word `none` where there is none:
 #
 #   git config --add land.never NAME
+#
+# So it is for each land.* below: a call from another repository, which sends that one's jobs, goes by the
+# same settings, whatever a copy of them says there.
 #
 # Potluck gives a job that asks for `linux`, or for a GPU alone, to any machine that has it. So a job
 # is sent only with `--on node=NAME`, or into a workspace of a named machine; `macos` and `windows` do
@@ -45,8 +48,10 @@
 #   git config --add land.onejob NAME
 #
 # A job for it that reserves 1 GiB or more, or names no --ram, is refused with 64 while another such job
-# of this repository runs or waits there. Not refused: a call that joins the job of its own --key, and a
-# job in the workspace of the one there, behind which it waits. Another project's jobs do not count.
+# of ours runs or waits there. Ours are this checkout's own, and what this script sent from any repository:
+# it gives each job the label sent-by, whose value stands for this checkout. Another project's do not count.
+# Not refused: a call that joins the job of its own --key, and a job in the workspace of the one there,
+# behind which it waits.
 # Two calls at once look and send one after the other: the second is refused as if the first's job were there.
 #
 # A machine that runs hot under several builds takes a number of our jobs without a card at a time, and those
@@ -65,11 +70,25 @@
 #   git config --add land.cpus "NAME N"
 #
 # A job with a card has the first N, and one without the N after them.
+#
+# A machine whose owner runs VMs there, which our jobs are not to slow or heat, is one value each, the machine
+# and the Celsius that its CPU's package may have:
+#
+#   git config --add land.yield "NAME DEGREES"
+#
+# The command of a job of ours there is run by yield-job.sh beside this, whose text goes along: it runs
+# nothing while such a VM runs, and ends the job once one starts or the CPU stays hotter, with 75, not run.
 set -uo pipefail
 
 refuse() { echo "dispatch: refused: $*" >&2; exit 64; }
 
-never=$(git config --get-all land.never) || refuse "git's configuration names no land.never (or none): the machines that take no job of ours"
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || refuse "the directory of this script cannot be read"
+# own ARGS: git in the checkout that this script lies in. A hook of git's that calls it has GIT_DIR set to the
+# caller's. settings NAME: that checkout's values of NAME.
+own() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$here" "$@"; }
+settings() { own config --get-all "$1"; }
+
+never=$(settings land.never) || refuse "git's configuration of $here names no land.never (or none): the machines that take no job of ours"
 nodes=() gpus=() system='' exclusive='' drivers='' ram='' key='' workspace=''
 options=()
 while [ $# -gt 0 ]; do
@@ -132,7 +151,7 @@ done
 there() {
   potluck status --json | python3 -I -c '
 import json, re, sys
-node, one, most, source, ram, key, workspace, card = sys.argv[1:]
+node, one, most, source, label, ram, key, workspace, card = sys.argv[1:]
 said = json.load(sys.stdin)
 asked = re.fullmatch(r"([0-9.]+) *(?:(g)|(m))?(?:i?b)?", ram.lower())
 if asked and float(asked[1]) / (1024 if asked[3] else 1) < 1:
@@ -146,11 +165,13 @@ for state, does in ("running", "runs"), ("queued", "waits"):
         at = job.get("node") or spec["on"].get("node") or (spec.get("workspace") or "").rpartition("-w")[0]
         if not (at.lower() == node.lower() or not at and systems & set(spec["on"])):
             continue
-        if spec["repo"].get("source") != source or spec["request"]["ram_mib"] < 1024:
+        if spec["repo"].get("source") != source and spec["labels"].get("sent-by") != label:
+            continue
+        if spec["request"]["ram_mib"] < 1024:
             continue
         if key and spec.get("key") == key or workspace and workspace in (spec.get("workspace"), job.get("workspace")):
             continue
-        labels = " ".join(f"{k}={v}" for k, v in spec["labels"].items())
+        labels = " ".join(f"{k}={v}" for k, v in spec["labels"].items() if k != "sent-by")
         ours.append(job["id"] + f" ({labels}) {does}")
         if not (spec["request"].get("gpus") or spec["request"].get("exclusive")):
             cardless.append(ours[-1])
@@ -158,14 +179,17 @@ if one and ours:
     print(f"one job of ours at a time (land.onejob), and {ours[0]} there")
 elif most and not card and len(cardless) >= int(most):
     print(f"{most} of our jobs without a card at a time (land.atmost), and", ", ".join(cardless), "there")
-' "$1" "$2" "$3" "$common" "$ram" "$key" "$workspace" "${gpus[*]-}$exclusive"
+' "$1" "$2" "$3" "$common" "$sent_by" "$ram" "$key" "$workspace" "${gpus[*]-}$exclusive"
 }
 
 # The machines that take one job of ours at a time, or a number of those without a card.
-common=$(git rev-parse --path-format=absolute --git-common-dir)
+common=$(own rev-parse --path-format=absolute --git-common-dir)
+sent_by=$(own hash-object --stdin <<< "$common" | cut -c1-12)
+[ -n "$common" ] && [ -n "$sent_by" ] || refuse "$here is in no checkout"
+options+=(--label "sent-by=$sent_by")
 for node in "${nodes[@]}"; do
-  one=$(git config --get-all land.onejob | grep -ixF -- "$node")
-  most=$(git config --get-all land.atmost | while read -r name number; do
+  one=$(settings land.onejob | grep -ixF -- "$node")
+  most=$(settings land.atmost | while read -r name number; do
     [ "$(tr '[:upper:]' '[:lower:]' <<< "$name")" != "$(tr '[:upper:]' '[:lower:]' <<< "$node")" ] || echo "${number:-none}"
   done | tail -1)
   [[ $most =~ ^(0|[1-9][0-9]*)?$ ]] || refuse "land.atmost gives $node no number of jobs: $most"
@@ -202,7 +226,7 @@ sys.exit(1)'; then
   esac
 done
 
-number=$(git config --get-all land.cpus | while read -r name number; do
+number=$(settings land.cpus | while read -r name number; do
   [ "$(tr '[:upper:]' '[:lower:]' <<< "$name")" != "$(tr '[:upper:]' '[:lower:]' <<< "${nodes[0]}")" ] || echo "${number:-none}"
 done | tail -1)
 [[ $number =~ ^([1-9][0-9]*)?$ ]] || refuse "land.cpus gives ${nodes[0]} no number of CPUs: $number"
@@ -214,8 +238,20 @@ if [ -n "$number" ]; then
   set -- -- taskset -c "$first-$((first + number - 1))" "$@"
 fi
 
+degrees=$(settings land.yield | while read -r name number; do
+  [ "$(tr '[:upper:]' '[:lower:]' <<< "$name")" != "$(tr '[:upper:]' '[:lower:]' <<< "${nodes[0]}")" ] || echo "${number:-none}"
+done | tail -1)
+[[ $degrees =~ ^([1-9][0-9]*)?$ ]] || refuse "land.yield gives ${nodes[0]} no number of degrees: $degrees"
+if [ -n "$degrees" ]; then
+  [ "${1:-}" = -- ] && [ $# -gt 1 ] ||
+    refuse "a job of ${nodes[0]} ends once its owner runs a VM there: give its command after --"
+  shift
+  yields=$(< "$here/yield-job.sh") || refuse "yield-job.sh cannot be read"
+  set -- -- bash -c "$yields" yield-job.sh "$degrees" "$@"
+fi
+
 # The vendors of the cards that no job may touch there.
-barred=$(git config --get-all land.never-gpu | while read -r name vendor; do
+barred=$(settings land.never-gpu | while read -r name vendor; do
   for node in "${nodes[@]}"; do
     [ "$(tr '[:upper:]' '[:lower:]' <<< "$name")" = "$(tr '[:upper:]' '[:lower:]' <<< "$node")" ] &&
       tr '[:upper:]' '[:lower:]' <<< "$vendor"
@@ -268,7 +304,7 @@ sys.exit(systems != {"windows"})' "${nodes[0]}"; then
   [ "${1:-}" = -- ] && [ $# -gt 1 ] ||
     refuse "a job with a card of ${nodes[0]} is watched for a hang of it: give the job's command after --"
   shift
-  watch=$(< "$(dirname "${BASH_SOURCE[0]}")/windows-gpu-job.sh") || refuse "windows-gpu-job.sh cannot be read"
+  watch=$(< "$here/windows-gpu-job.sh") || refuse "windows-gpu-job.sh cannot be read"
   set -- -- bash -c "$watch" windows-gpu-job.sh "$@"
 fi
 [ -n "$barred" ] || exec potluck dispatch "${options[@]}" "$@"
@@ -296,5 +332,5 @@ fi
 [ "${1:-}" = -- ] && [ $# -gt 1 ] ||
   refuse "${nodes[0]} has a card that no job of ours may touch (land.never-gpu): give the job's command after --"
 shift
-cover=$(< "$(dirname "${BASH_SOURCE[0]}")/without-card.sh") || refuse "without-card.sh cannot be read"
+cover=$(< "$here/without-card.sh") || refuse "without-card.sh cannot be read"
 exec potluck dispatch "${options[@]}" -- bash -c "$cover" without-card.sh "$(paste -sd ' ' - <<< "$barred")" "$@"

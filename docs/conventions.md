@@ -288,11 +288,12 @@ where core may use `unsafe` and which lints it denies.
     Every log has the worst of them with no ask: once a minute, and as the
     host is about to end, a line for each display with frames shown 50 ms or
     more later than the guest's pace, `reims-vgpu: display 0 showed 3412
-    frames in the last minute, late by one refresh: guest 38, other 3; by
-    two: guest 5, other 0; by more: guest 9, other 2; 11 of them 50 ms or
-    more late, 3 of them left out here, by the seconds before this line:
-    41.207: 186.7 ms, guest's GPU work +170.0, 1 waits for one, the longest
-    169.3 ms; ...`: the late frames by how many refreshes past the guest's
+    frames in the last minute, the guest's display at 60.00 Hz, the screen
+    at 60.00 Hz, late by one refresh: guest 38, other 3; by two: guest 5,
+    other 0; by more: guest 9, other 2; 11 of them 50 ms or more late, 3 of
+    them left out here, by the seconds before this line: 41.207: 186.7 ms,
+    guest's GPU work +170.0, 1 waits for one, the longest 169.3 ms; ...`:
+    the late frames by how many refreshes past the guest's
     pace, to the nearest, those of the stage **guest** and those of all the
     others; then the eight worst, each in the words above, and how many more
     there were. A minute with none so late has the line as far as its counts
@@ -303,7 +304,22 @@ where core may use `unsafe` and which lints it denies.
     stood. On Linux with an Intel CPU such a line also has how long the CPU
     was throttled for heat, where it was: `..., with the CPU throttled for
     heat for 12300 ms, late by ...`. It is the kernel's count, which takes
-    in a spell of throttling as the spell ends.
+    in a spell of throttling as the spell ends. On Linux it also has how long
+    the guest's CPUs waited for one of the host's in that minute, all of them
+    together: `..., the guest's CPUs waited 5300 ms in all for one of the
+    host's, late by ...`. Where other programs keep the host's CPUs busy, or
+    the guest has more CPUs than the host can give it, that is high. Where the
+    kernel tells the CPUs' clock, it also has `the host's CPUs under them at 46%
+    of their top clock at the guest's late frames and at 62% at those in time`:
+    clearly lower at the late ones is a clock held down, and alike is a guest
+    whose work takes longer than a refresh. A CPU can have its top clock on one
+    core alone, so 62% may be all it gives.
+
+    The rate a display refreshes at has a line of its own at info as the
+    guest first sets it, and at each change of it or of its screen's, ten
+    seconds apart at least (`crates/reims-vgpu-graphics/src/rate_log.rs`):
+    `display 0 refreshes at 60.00 Hz, which the VM's settings set (its
+    screen's is 120.00 Hz)`, or `which the guest chose`.
 
     The same look writes the compute pipelines the guest's dispatches waited
     5 ms or more for, the eight worst and how many more

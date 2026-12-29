@@ -393,7 +393,11 @@ Data out and has the first boot make it, by EACS:
   Ambrosia without the policy, or run no EACS without the request. So `finish_eacs` puts the VM
   back as the restore left it, as after a failed first boot (below), and counts the boot in
   `eacs-tries`; so it does after one that made the keys and deleted the request but left no Data
-  volume of the group. What goes is only what that boot wrote: its unfinished Data volume, its
+  volume of the group, and after one that left such a volume but that something other than the
+  guest's own reset ended, as its caller tells it: EACS makes the volume and deletes the request
+  before its template migration fills the volume, which was not done two and a half minutes later
+  on 27.3.1 under TCG **[measured]**, and nothing `finish_eacs` reads on the disk tells that a boot
+  was cut off meanwhile. reims-ctl goes by the reset's line in QEMU's log. What goes is only what that boot wrote: its unfinished Data volume, its
   NVRAM and ean storage writes and its logs, as the guest had not reached Setup Assistant.
 - `mobile_obliterator` clears `/<G>/` in Preboot item by item, the request's `var` among them,
   and stops at the first item it can't delete. A 27.2.1 (26B131) first boot under TCG on an
@@ -467,9 +471,9 @@ Data out and has the first boot make it, by EACS:
 
   Why the argument helps, and a file more, is not known. It is not a slower check alone: from the
   last NVRAM write before the check to the first after it, the boot that failed with a file took
-  127 ms, and the 28 that passed with one 85 to 138 ms **[measured]**. reims-ctl does not use the
-  file, as nothing bounds its size, it would hold the guest's console, and it saves one failed boot
-  of about 16 s in some first starts.
+  127 ms, and the 28 that passed with one 85 to 138 ms **[measured]**. reims-ctl uses the file, the
+  VM's serial log, which keeps a kernel panic's words as well, and removes it once such a boot ended
+  well.
 - From QEMU's start to the reset, the first boot took 95 s on 14.6.1, 105 s on 15.6.1 and 96 s
   on 26.6.2 and 27.2.1, on the M3 Max under HVF with Ambrosia 0.1.3; each VM then went through
   Setup Assistant, its first account and two restarts, and with FileVault turned on, restarted

@@ -35,17 +35,30 @@ const QEMUS: [&str; 9] = [
     "hvf", "kvm", "mshv", "nitro", "nvmm", "qtest", "tcg", "whpx", "xen",
 ];
 
-/// The hosts where an accelerator of the QEMU's own may run an arm64 VM in TCG's place. None has run
-/// a guest on Windows yet, so there QEMU isn't asked, whatever it lists: a row here lets a host in.
-const OWN_ON: [(Os, Arch); 1] = [(Os::Linux, Arch::X86_64)];
+/// The hosts where an accelerator of the QEMU's own may run an arm64 VM in TCG's place: a row here
+/// lets a host in, and without its row QEMU isn't asked there, whatever it lists. A Windows that is
+/// too old is the accelerator's own to refuse: it looks for each call that it makes, and its words are
+/// shown.
+const OWN_ON: [(Os, Arch); 2] = [(Os::Linux, Arch::X86_64), (Os::Windows, Arch::X86_64)];
+
+/// Those of them where a VM's translated code is kept for its next starts ([`store`]). Without its row
+/// a host's starts each translate macOS anew.
+const KEEPS_ON: [(Os, Arch); 2] = [(Os::Linux, Arch::X86_64), (Os::Windows, Arch::X86_64)];
 
 /// What QEMU keeps of the code TCG translates for a VM, at most (its default `tb-size`).
 const TRANSLATED_MIB: u64 = 1024;
 
 /// The most memory an accelerator of the QEMU's own takes beside the guest's: Rootstock's, which has
 /// taken half of it by the time the desktop shows and goes on as macOS runs new code (read from
-/// Rootstock's own figures).
+/// Rootstock's own figures). On Windows it takes as much as Windows has as it starts, up to this.
 const OWN_MIB: u64 = 4096;
+
+/// The least it starts with on Windows, beside the guest's (QEMU's
+/// `accel/rootstock/rootstock-windows.c`, `LOW_LEAST`).
+pub const OWN_LEAST_MIB: u64 = 1024;
+
+/// What Rootstock says on Windows as it ends a start for want of [`OWN_LEAST_MIB`].
+pub const NO_MEMORY: &str = "of memory for the monitor beside the guest's";
 
 /// What a QEMU has for arm64 VMs beside its emulation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -134,12 +147,13 @@ pub fn args(
 /// is gone, and a start without it is only slower.
 pub const STORE: &str = "translated-code";
 
-/// [`STORE`] of `vm`, where the accelerator `engine` of `qemu` takes such a file: without the option it
-/// would keep one elsewhere, which nobody deletes with the VM.
-pub fn store(vm: &Vm, engine: &str, qemu: &Path) -> Option<PathBuf> {
+/// [`STORE`] of `vm`, on a `host` of [`KEEPS_ON`] where the accelerator `engine` of `qemu` takes such a
+/// file. On Linux it would keep one elsewhere without the option, which nobody deletes with the VM.
+pub fn store(vm: &Vm, host: Host, engine: &str, qemu: &Path) -> Option<PathBuf> {
     let accel = format!("{engine}-accel");
-    (crate::install::object_has_property(qemu, &accel, "store") == Some(true))
-        .then(|| vm.dir.join(STORE))
+    (KEEPS_ON.contains(&(host.os, host.arch))
+        && crate::install::object_has_property(qemu, &accel, "store") == Some(true))
+    .then(|| vm.dir.join(STORE))
 }
 
 /// The memory that what runs a VM of `profile` on `host` takes beside the guest's, at most, in MiB,
@@ -150,6 +164,20 @@ pub fn beside_ram_mib(profile: Profile, host: Host, engine: Option<&str>) -> u64
         Some(_) => OWN_MIB,
         None => TRANSLATED_MIB,
     }
+}
+
+/// What QEMU commits at most, in MiB, of what Windows can commit ([`crate::os::memory_room_mib`]), for a
+/// VM of `profile` with `memory_mib` of RAM on a Windows `host` that runs it on the accelerator
+/// `engine` of QEMU's own; None elsewhere. A VM of 6 GiB with macOS 27.3 committed 12.4 GiB
+/// (measured), 4 of them Rootstock's.
+pub fn commits_mib(
+    memory_mib: u64,
+    profile: Profile,
+    host: Host,
+    engine: Option<&str>,
+) -> Option<u64> {
+    (host.os == Os::Windows && foreign(profile, host) && engine.is_some())
+        .then_some(2 * memory_mib + 1024)
 }
 
 /// Whether what runs the CPU of a VM of `profile` on `host` can save it: KVM an x86-64 VM's, and an
@@ -293,6 +321,19 @@ pub fn known_with(profile: Profile, host: Host, macos: &str) -> Known {
     let qemu = crate::install::qemu_binary(profile).ok();
     Known::answered(qemu.and_then(|q| kept(&q, Some(macos))))
 }
+
+/// Whether an accelerator of the installed QEMU's own could run the arm64 VMs of a Windows `host` in
+/// TCG's place but for the Windows Hypervisor Platform, which it runs on and which is off or runs no
+/// hypervisor: Rootstock's words say to turn the feature on. Those on a Windows that is too old don't.
+#[cfg(any(windows, test))]
+pub fn wants_hypervisor_platform(host: Host) -> bool {
+    let refused = installed(Profile::VmappleArm64, host).refused;
+    host.os == Os::Windows && refused.iter().any(|(_, why)| why.contains(PLATFORM))
+}
+
+/// The Windows Hypervisor Platform, as Rootstock's words on turning it on have it, before its name.
+#[cfg(any(windows, test))]
+const PLATFORM: &str = "Windows feature";
 
 /// Whether the QEMU installed in `dir` can run arm64 VMs on Rootstock on `host` but for Rootstock's
 /// own part, which an install lacks where its release could not be downloaded.
@@ -446,11 +487,11 @@ fn own(name: &str) -> Option<String> {
 }
 
 /// The accelerator a QEMU's command `line` names first, without its options. Its arguments are
-/// apart by NULs, or on Windows by spaces.
+/// apart by NULs, or on Windows by spaces, one that has a space in it in quotes.
 fn accel_in(line: &[u8]) -> Option<String> {
     let line = String::from_utf8_lossy(line).replace('\0', " ");
     let (_, value) = line.split_once(" -accel ")?;
-    let name = value.split([',', ' ']).next()?;
+    let name = value.trim_start_matches('"').split([',', ' ']).next()?;
     Some(name.to_string())
 }
 
@@ -578,22 +619,27 @@ mod tests {
         vm
     }
 
-    /// Every x86-64 host runs an arm64 VM on TCG, and only those of [`OWN_ON`] ask QEMU for another:
-    /// on Windows one that QEMU lists is not asked.
+    /// Every x86-64 host runs an arm64 VM on TCG, and those of [`OWN_ON`] ask QEMU for another.
     #[test]
-    fn only_a_host_that_was_let_in_asks() {
+    fn a_host_that_was_let_in_asks() {
         let env = Env::new("engine-hosts");
-        let qemu = stand_in(&env, "q", "swift\\n", CAN);
-        assert_eq!(found(ARM, WINDOWS, &qemu, None), Found::default());
-        assert!(asked(&env, "q").is_empty());
-        let on_linux = found(ARM, LINUX, &qemu, None);
-        assert_eq!(on_linux.name.as_deref(), Some("swift"));
+        for (at, host) in [("linux", LINUX), ("windows", WINDOWS)] {
+            let qemu = stand_in(&env, at, "swift\\n", CAN);
+            let own = found(ARM, host, &qemu, None);
+            assert_eq!(own.name.as_deref(), Some("swift"), "{at}");
+            let none = stand_in(&env, &format!("{at}-tcg"), "tcg\\nwhpx\\n", CAN);
+            assert_eq!(found(ARM, host, &none, None), Found::default(), "{at}");
+        }
         for host in [LINUX, WINDOWS] {
             assert!(foreign(ARM, host) && emulated(ARM, host, None) && suspends(ARM, host));
             assert_eq!(beside_ram_mib(ARM, host, None), TRANSLATED_MIB);
             assert_eq!(beside_ram_mib(ARM, host, Some("swift")), 4096);
             assert_eq!(beside_ram_mib(Profile::Q35X86_64, host, None), 0);
         }
+        assert_eq!(commits_mib(6144, ARM, WINDOWS, Some("swift")), Some(13312));
+        assert_eq!(commits_mib(6144, ARM, WINDOWS, None), None);
+        assert_eq!(commits_mib(6144, ARM, LINUX, Some("swift")), None);
+        assert_eq!(commits_mib(6144, Profile::Q35X86_64, WINDOWS, None), None);
     }
 
     /// What QEMU is told to run a VM's CPU with, on each host.
@@ -635,8 +681,10 @@ mod tests {
             &env.root.join("takes"),
             &format!("{help}echo '  store=<str>'\n"),
         );
-        assert_eq!(store(&vm, "swift", &older), None);
-        assert_eq!(store(&vm, "swift", &takes), Some(vm.dir.join(STORE)));
+        for host in [LINUX, WINDOWS] {
+            assert_eq!(store(&vm, host, "swift", &older), None);
+            assert_eq!(store(&vm, host, "swift", &takes), Some(vm.dir.join(STORE)));
+        }
     }
 
     /// No other file of reims-ctl's asks whether TCG runs a VM, but the one that names each host's
@@ -931,6 +979,7 @@ mod tests {
             installed(ARM, LINUX);
             let said = why_slow(ARM, LINUX).unwrap();
             assert!(said.starts_with(why), "{said}");
+            assert!(!wants_hypervisor_platform(WINDOWS), "{at}");
         }
         // Windows runs no stand-in by the name that an installed QEMU has there.
         #[cfg(unix)]
@@ -949,7 +998,36 @@ mod tests {
             known(Profile::Q35X86_64, LINUX).describe(Profile::Q35X86_64, LINUX),
             host
         );
-        assert!(known(ARM, WINDOWS).emulates(ARM, WINDOWS));
+        let mac = Host {
+            os: Os::Mac,
+            arch: Arch::Aarch64,
+        };
+        assert_eq!(known(ARM, mac), Known::Hosts);
+    }
+
+    /// Rootstock's two words on a Windows without its hypervisor tell that the Windows Hypervisor
+    /// Platform is what it lacks, and a QEMU that has only TCG lacks nothing.
+    #[test]
+    fn the_hypervisor_platform_is_missed_only_by_an_accelerator_that_needs_it() {
+        let env = Env::new("engine-platform");
+        let off = "echo \"Rootstock can't run here: Windows has no WinHvPlatform.dll: turn on the \
+                   Windows feature 'Windows Hypervisor Platform', and restart the PC\"; exit 1";
+        let idle = "echo \"Rootstock can't run here: this Windows runs no hypervisor: turn on the \
+                    CPU's virtualization in the PC's BIOS, and the Windows feature 'Windows \
+                    Hypervisor Platform'\"; exit 1";
+        let old = "echo \"Rootstock can't run here: this Windows is too old: its Windows Hypervisor \
+                   Platform has no WHvSuspendPartitionTime\"; exit 1";
+        for (at, names, check, wants) in [
+            ("off", "rootstock\\n", off, true),
+            ("idle", "rootstock\\n", idle, true),
+            ("old", "rootstock\\n", old, false),
+            ("on", "rootstock\\n", CAN, false),
+            ("tcg", "tcg\\nwhpx\\n", off, false),
+        ] {
+            env.set("REIMS_CTL_QEMU", stand_in(&env, at, names, check));
+            assert_eq!(wants_hypervisor_platform(WINDOWS), wants, "{at}");
+            assert!(!wants_hypervisor_platform(LINUX), "{at}");
+        }
     }
 
     /// The accelerator a running QEMU has, by its command line on each system.
@@ -962,6 +1040,9 @@ mod tests {
             of(b"\"C:\\q\\qemu.exe\" -accel swift,a=b -m 4G").unwrap(),
             "swift"
         );
+        // Windows quotes an argument with a space in it, as the folder of a VM can have.
+        let quoted = br#""C:\q\qemu.exe" -accel "swift,store=C:\Users\A B\x" -m 4G"#;
+        assert_eq!(of(quoted).unwrap(), "swift");
         assert_eq!(of(b"/q/qemu\0-m\x004G\0"), None);
         for no in ["", "a b", "a,b", "a=b"] {
             assert_eq!(own(no), None, "{no}");

@@ -8,8 +8,8 @@
 //! - an arm64 Mac, arm64 Linux, and Linux and Windows on x86-64: [`Profile::VmappleArm64`],
 //!   QEMU's `vmapple` booted by Ambrosia (ambrosia.rs), with reims-vgpu's own GPU device, whose
 //!   VMs reims-ctl makes by restoring macOS from an IPSW (restore.rs): on Hypervisor.framework
-//!   (HVF) on a Mac, on KVM on arm64 Linux, on Rootstock on x86-64 Linux where that can run it
-//!   ([`crate::engine`]), and elsewhere on x86-64 emulated by QEMU's TCG, where an arm64 guest runs
+//!   (HVF) on a Mac, on KVM on arm64 Linux, on Rootstock on x86-64 where QEMU has it and it can run
+//!   it ([`crate::engine`]), and elsewhere on x86-64 emulated by QEMU's TCG, where an arm64 guest runs
 //!   several times slower than on an arm64 host. On x86-64 it is the second profile,
 //!   an IPSW's, and q35 the default. Of Windows we have only a contributor's report (PR 203):
 //!   macOS 27.2.1 booted to its desktop on Windows 11, on an Intel Core i7-12700H with an RTX
@@ -558,7 +558,21 @@ pub enum Profile {
     VmappleArm64,
 }
 
+/// The most vCPUs an arm64 VM is given, and starts with: the most that one has been seen to boot
+/// with. With more, the guest resets itself as its kernel starts: QEMU's board numbers the 17th CPU
+/// 0x100, in a second cluster, where Apple's device tree has 0x10. An arm64 VM seen to boot with
+/// more raises this number alone, up to the board's own most, 32.
+pub const ARM64_CPUS_MAX: u32 = 16;
+
 impl Profile {
+    /// The most vCPUs a VM can have.
+    pub fn cpus_max(self) -> u32 {
+        match self {
+            Profile::Q35X86_64 => 256,
+            Profile::VmappleArm64 => ARM64_CPUS_MAX,
+        }
+    }
+
     pub fn supported_on(host: Host) -> &'static [Profile] {
         match (host.os, host.arch) {
             (Os::Linux | Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],

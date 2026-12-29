@@ -2522,6 +2522,22 @@ yet (`/xhci/pci/mfindex-wrap/vcpu`, a real vCPU that reads it without pause).
 "USBFrameTimeCorrelater preemption limit exceeded", which it logs where such a
 read takes it more than 80 µs, came no less often with this than without.
 
+macOS can ring an endpoint's doorbell after its Stop Endpoint has ended, but
+before it has read that. It then reads the endpoint's state, and where the
+endpoint runs again it logs "endpoint did not stop" and powers the whole
+controller off, a keyboard and a mouse on it included. So `qemu-xhci` keeps the
+endpoint stopped and owes it that doorbell. A command for the endpoint drops it,
+else it is carried out 100 ms after the guest has passed the stop's event, or
+1 s after it was rung (`/xhci/pci/stopped-ep-doorbell`). **Measured** in 26.7.2
+guests that played to a made-up USB audio interface on busy hosts: one such
+doorbell in 1,446 stops, 1.8 ms after its stop.
+
+While the guest has the controller halted, `qemu-xhci` starts no transfer and
+reports no empty ring: the guest may have given the memory of its rings to
+something else. What came for an endpoint by then is done once the controller
+runs again, from microframe 0 on (`/xhci/pci/isoch/halted` and
+`/xhci/pci/halted-keyboard`).
+
 **A USB camera.** macOS queues an isochronous TD that crosses a page as an
 Isoch TRB with ISP and Chain, then a Normal TRB with ISP and IOC, and waits for
 the Normal TRB's event after a short packet. `qemu-xhci` posts both
@@ -2640,6 +2656,44 @@ and reims-ctl's (`crates/reims-ctl/src/usb/windows.rs`):
   **Measured** on a Windows host on 2026-12-28 with no guest running: a look
   each millisecond takes 5 % of one processor thread, one each second 2 %. A
   QEMU with no `usb-host` device has no such timer.
+- The timers that run a sound stream's packets come late on Windows, by 1 to
+  3 ms each time. Until 2026-12-29 `qemu-xhci` then ran the stream at about a
+  quarter of its rate, and macOS stopped and started it over and over. Now it
+  catches up on what is up to 128 ms late, tells the guest at each doorbell
+  that a ring has run dry, and holds packets back while the guest's event ring
+  is nearly full (`late-sia`, `underrun` and `event-ring-full` under
+  `/xhci/pci/isoch/`). **Measured** on one Windows host that was busy with
+  other jobs, in 26.7.2 guests kept busy too, with an audio interface made in
+  software in libusb's place: of the seconds in which a stream ran, not one of
+  518 had all its sound before, and most had none; with it 300 of 854 had. The
+  other jobs differed between the two. On a Linux host four boots had no stop.
+  macOS at times still queues no sound for 1 to 3 s on such a busy host, while
+  it goes on recording. In the three such stops that were traced, macOS's own
+  sound programs had done nothing for 0.9 to 1.4 s and no USB event was lost.
+  **Unknown**: a real interface, and one stop of 10 s.
+- A stream sometimes doesn't start. macOS's USB sound driver reads the
+  controller's frame counter (MFINDEX) at each start, twice in a row, and
+  wants the two within 80 µs in one of ten tries, which take about 1 ms
+  together. Where none is, it logs `performStartIO failed`, and the app plays
+  to nothing until it starts its sound again. **Measured** on one quiet
+  Windows host with a Core i7-8700B and an idle 26.7.2 guest, 2026-12-29: 43
+  of 162 starts failed. The processor's clock was timed at each read in 92 of
+  them: it was under 1.8 GHz in all 28 that failed, and over it in 59 of the
+  64 that didn't. A read takes 13 to 16 µs at best, most of it the
+  hypervisor's way out of the guest and back, and about 50 µs in the starts
+  that failed. What didn't raise the clock at a start: QEMU's process and its
+  vCPU threads exempt from Windows' power throttling, and the vCPU threads in
+  the multimedia scheduler's Audio class. With an input event on the host 0.2 s
+  before the start, 8 of 48 failed, and 13 of 46 without, which chance can
+  explain. On busy hosts, Linux ones too, fewer than 1 in 100 failed.
+- Under WHPX a plain 32-bit or 64-bit load or store of a device's register has
+  a short path past QEMU's instruction emulator (`whpx_try_mmio_read`,
+  `whpx_try_mmio_write`). **Measured** on the same host, medians: QEMU's work
+  for a load of MFINDEX 1.9 µs instead of 4.2, and for a 32-bit store 3.5
+  instead of 7.5; with a build beside the VM, 2.4 instead of 6.1 for a 64-bit
+  load and 2.6 instead of 6.3 for a 64-bit store. In a boot that played to a
+  USB sound device about 4 in 10 of all loads and stores were 64-bit ones, of
+  macOS's xHCI driver, and 98.7% of all took the short path.
 - reims-ctl lists the devices through QEMU's own `libusb-1.0.dll`, beside
   QEMU's binary, as QEMU asks for them. With no QEMU installed, or no libusb
   beside it, it lists none, and says so. Names and drivers come from
@@ -2741,16 +2795,21 @@ other jobs meanwhile: its load is the 1-minute average as each began.
   91 % and 89 to 90 % with Safari; the rest went as one repeated byte. So a
   state grows with the guest's RAM. On the disk it takes 39 to 44 % of what
   QEMU sent.
-- **Eight channels shorten the start, not the suspend.** The table's states went
-  over one stream. **Measured** (2026-12-29), the same guest with 8 GiB and
-  Safari on the same host, its load 2 to 8, each state read from the disk: four
-  pairs of a suspend and a start by reims-ctl before and after it used channels,
-  in turn, each timed from the command to its end. The start took 3.85 to 4.24 s
-  over one stream, median 4.09 s, and 2.60 to 2.75 s over eight channels, median
-  2.69 s. The suspend took 3.22 to 4.45 s, median 3.43 s, and 3.49 to 4.02 s,
-  median 3.82 s. Over channels QEMU's migration thread used 0.6 s of CPU time in
-  a suspend, down from 2.5 to 3.0 s; each channel is packed by one thread, where
-  the one stream is packed by one a CPU thread of the host.
+- **Eight channels shorten both, where all of them share the threads that
+  pack.** The table's states went over one stream. **Measured** (2026-12-29),
+  the same guest with 8 GiB and Safari on the same host, its load 3 to 6, each
+  state read from the disk: four suspends and starts each by three reims-ctl on
+  one QEMU, in turn, each timed from the command to its end.
+
+  | the guest's memory goes over | suspend, median | start, median |
+  |---|---|---|
+  | one stream, packed by a thread a CPU thread of the host | 3.60 s (3.51 to 4.32) | 4.17 s (3.95 to 4.52) |
+  | eight channels, each packed by one thread of its own | 3.90 s (3.83 to 4.31) | 2.90 s (2.74 to 2.94) |
+  | eight channels, all packed by the first row's threads | 2.54 s (2.49 to 2.97) | 2.84 s (2.75 to 3.04) |
+
+  One stream is held back by QEMU's thread that writes it, and channels with a
+  thread each by the packing, which leaves the rest of the host's CPU threads
+  idle. A start unpacks each channel on one thread, before and after.
 - **Every driver loaded costs a start more than the graphics device does.**
   Where a VM's settings name its GPU without the driver's manifest, the loader
   starts each driver installed on the host. With NVIDIA's there and no such
@@ -4187,9 +4246,12 @@ one ("arm64 guests: the boot check of our configuration", below), with:
   beside its disks. While the VM's first boot is left, the bundle's
   `BootArgs` are `serial=3`, which lowers how often that boot fails by
   chance (crates/reims-restore/docs/design.md, "The Data volume, by
-  EACS"), and its serial port goes nowhere, or, where QEMU emulates the CPU,
-  to a buffer in QEMU's memory that reims-ctl reads for a crash of macOS's at
-  that boot, so the guest's console is in no log.
+  EACS"), and its serial port goes to a buffer in QEMU's memory, which
+  reims-ctl reads for a crash of macOS's at that boot where the host's CPU
+  doesn't run the VM, and to `logs/serial.log`, with the VM's logs off too.
+  There a panic of macOS's kernel, which resets the VM and so ends QEMU, can be
+  read; reims-ctl says it, and a report has it. The log goes once such a boot
+  ended well.
 
 While the VM starts, its display shows the Apple logo, which Ambrosia reads
 from the VM's own disk, and from the kernel's start the progress bar under

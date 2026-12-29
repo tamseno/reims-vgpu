@@ -435,10 +435,10 @@ index 6f126c5d0b275473a6d2b85e346dc961222aa6fa..5cd6c7c158233066e9ca40202e60cf17
  void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf);
 
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e30b1929f3 100644
+index 0f7edb4c6fc4955428e82b87f8d22e5658dfef96..cd63cad5f7da0a89e6d4c049e6bd2784db40ae10 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
-@@ -325,6 +325,7 @@ struct ReimsGraphicsPCIState {
+@@ -329,6 +329,7 @@ struct ReimsGraphicsPCIState {
      /* The window's input, queued on its thread and run under the BQL. */
      QemuMutex event_lock;
      QSIMPLEQ_HEAD(, ReimsGraphicsEvent) events; /* event_lock protected */
@@ -446,7 +446,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
      QEMUBH *event_bh;
 
      /*
-@@ -817,11 +818,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
+@@ -821,11 +822,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
      if (scroll->momentum < ARRAY_SIZE(momenta)) {
          momentum = momenta[scroll->momentum];
      }
@@ -471,7 +471,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
      qemu_input_event_sync();
  }
 
-@@ -946,6 +955,9 @@ static void reims_graphics_event_bh(void *opaque)
+@@ -950,6 +959,9 @@ static void reims_graphics_event_bh(void *opaque)
              event = QSIMPLEQ_FIRST(&s->events);
              if (event) {
                  QSIMPLEQ_REMOVE_HEAD(&s->events, next);
@@ -481,7 +481,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
              }
          }
          if (event == NULL) {
-@@ -1031,6 +1043,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
+@@ -1035,6 +1047,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
  {
      WITH_QEMU_LOCK_GUARD(&s->event_lock) {
          QSIMPLEQ_INSERT_TAIL(&s->events, event, next);
@@ -489,7 +489,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
      }
      qemu_bh_schedule(s->event_bh);
  }
-@@ -1051,26 +1064,91 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
+@@ -1055,26 +1068,91 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
                                               uint32_t buttons)
  {
      ReimsGraphicsHead *head = ctx;
@@ -587,7 +587,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
  }
 
  /* usage is a USB HID keyboard usage (page 0x07). */
-@@ -1152,6 +1230,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
+@@ -1156,6 +1234,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
      if (display >= s->displays) {
          return;
      }
@@ -608,7 +608,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
      reims_graphics_event_push(
          s, reims_graphics_event_new(REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
                                      display));
-@@ -2861,6 +2953,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
+@@ -2905,6 +2997,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
              QSIMPLEQ_REMOVE_HEAD(&s->events, next);
              reims_graphics_event_free(event);
          }
@@ -616,7 +616,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
      }
      g_clear_pointer(&s->input_owed, g_free);
      for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
-@@ -3693,13 +3786,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3749,13 +3842,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
  {
      ERRP_GUARD();
      ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
@@ -640,7 +640,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
  #ifdef CONFIG_EVENTFD
          .route_doorbell = reims_graphics_route_doorbell_cb,
  #endif
-@@ -3712,7 +3812,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3770,7 +3870,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
      RvgWindowConfig window_configs[RVG_GRAPHICS_DISPLAYS_MAX];
      const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
@@ -648,7 +648,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
      /*
       * The guest's architecture is this QEMU's target: the device answers an
       * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
-@@ -3939,10 +4038,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3998,10 +4097,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
          goto fail;
      }
@@ -671,7 +671,7 @@ index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e3
 
      pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
                       PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
-@@ -4066,6 +4173,7 @@ static void reims_graphics_pci_finalize(Object *obj)
+@@ -4125,6 +4232,7 @@ static void reims_graphics_pci_finalize(Object *obj)
          QSIMPLEQ_REMOVE_HEAD(&s->events, next);
          reims_graphics_event_free(event);
      }
@@ -1727,10 +1727,10 @@ index 0000000000000000000000000000000000000000..77ada3b43c3b4834290471790e39d8fe
 +
 +#endif
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index 0b068c7bb2eee503e2626c5d5eb01da9f82998ea..ca49458aa7803297e452f4e32e392b1339960490 100644
+index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..6c252fd67ce7d484ad8e7475bfb31da4c0426861 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
-@@ -1251,86 +1251,272 @@ static int emulate_msr_instruction(CPUState *cpu,
+@@ -1251,6 +1251,77 @@ static int emulate_msr_instruction(CPUState *cpu,
      return 0;
  }
 
@@ -1805,43 +1805,32 @@ index 0b068c7bb2eee503e2626c5d5eb01da9f82998ea..ca49458aa7803297e452f4e32e392b13
 +        address_space_to_flatview(&address_space_memory));
 +}
 +
- /* Returns 1 if the original emulator must handle the exit. */
--static int whpx_try_mmio_write32(CPUState *cpu,
--                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
-+static int whpx_try_mmio_fast(CPUState *cpu,
-+                              const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
- {
+ /*
+  * Whether an exit is of a plain MOV to memory (@write) or from it that
+  * the short paths below take: @mov is then the MOV, and @source the value it
+@@ -1263,22 +1334,25 @@ static bool whpx_decode_mmio(CPUState *cpu,
      const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
      const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
--    WhpxMovStore32 store;
-+    WhpxMovAccess op;
-+    bool is_write = mem->AccessInfo.AccessType == WHvMemoryAccessWrite;
-+    bool is_read = mem->AccessInfo.AccessType == WHvMemoryAccessRead;
 
 -    /* Require an unmapped GPA and a corresponding valid linear address. */
--    if (mem->AccessInfo.AccessType != WHvMemoryAccessWrite ||
++    /* Require an unmapped GPA and verify the address before dispatch. */
+     if (mem->AccessInfo.AccessType !=
+         (write ? WHvMemoryAccessWrite : WHvMemoryAccessRead) ||
 -        !mem->AccessInfo.GpaUnmapped || !mem->AccessInfo.GvaValid ||
-+    /* Require an unmapped GPA and independently verify the address below. */
-+    if ((!is_write && !is_read) ||
 +        !mem->AccessInfo.GpaUnmapped ||
          !vp->ExecutionState.EferLma || !vp->Cs.Long ||
          vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
          vp->ExecutionState.InterruptionPending ||
-         (vp->Rflags & (TF_MASK | RF_MASK)) || cpu_single_stepping(cpu) ||
+         !whpx_mmio_rflags_valid(vp->Rflags) || cpu_single_stepping(cpu) ||
          cpu->vcpu_dirty ||
--        !whpx_decode_mov_store32(mem->InstructionBytes,
--                                 mem->InstructionByteCount,
--                                 vp->InstructionLength, &store)) {
-+        !whpx_decode_mov_access(mem->InstructionBytes,
-+                                mem->InstructionByteCount,
-+                                vp->InstructionLength, &op)) {
-+        return 1;
+-        !whpx_decode_mov(mem->InstructionBytes, mem->InstructionByteCount,
+-                         vp->InstructionLength, !write, mov)) {
++        !whpx_decode_mov_form(mem->InstructionBytes, mem->InstructionByteCount,
++                              vp->InstructionLength, !write, true, mov)) {
++        return false;
 +    }
-+    if (op.is_load != is_read) {
-+        return 1;
-+    }
-+    if (!whpx_mmio_extended_enabled() && (op.is_load || op.width != 4)) {
-         return 1;
++    if (!whpx_mmio_extended_enabled() && (!write || mov->size != 4)) {
+         return false;
      }
 
 -    WHV_REGISTER_NAME names[3];
@@ -1850,23 +1839,11 @@ index 0b068c7bb2eee503e2626c5d5eb01da9f82998ea..ca49458aa7803297e452f4e32e392b13
 +    WHV_REGISTER_VALUE values[3 + WHPX_MOV_EXTRA];
      unsigned int reg_count = 0;
 
--    if (!store.immediate) {
--        names[reg_count++] = whpx_register_names_for_vmexit[store.reg];
-+    if (!op.is_load && !op.immediate) {
-+        names[reg_count++] = whpx_register_names_for_vmexit[op.reg];
+     if (write && !mov->immediate) {
+@@ -1292,6 +1366,16 @@ static bool whpx_decode_mmio(CPUState *cpu,
+     if (mov->has_index) {
+         names[reg_count++] = whpx_register_names_for_vmexit[mov->index_reg];
      }
-     unsigned int base_slot = reg_count;
--    if (store.has_base) {
--        names[reg_count++] = whpx_register_names_for_vmexit[store.base_reg];
-+    if (op.has_base) {
-+        names[reg_count++] = whpx_register_names_for_vmexit[op.base_reg];
-     }
-     unsigned int index_slot = reg_count;
--    if (store.has_index) {
--        names[reg_count++] = whpx_register_names_for_vmexit[store.index_reg];
-+    if (op.has_index) {
-+        names[reg_count++] = whpx_register_names_for_vmexit[op.index_reg];
-+    }
 +    unsigned int extra = reg_count;
 +    if (!mem->AccessInfo.GvaValid) {
 +        names[extra + WHPX_MOV_CR0] = WHvX64RegisterCr0;
@@ -1876,231 +1853,96 @@ index 0b068c7bb2eee503e2626c5d5eb01da9f82998ea..ca49458aa7803297e452f4e32e392b13
 +        names[extra + WHPX_MOV_DS] = WHvX64RegisterDs;
 +        names[extra + WHPX_MOV_SS] = WHvX64RegisterSs;
 +        reg_count += WHPX_MOV_EXTRA;
-     }
++    }
      if (reg_count && FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
          whpx_global.partition, cpu->cpu_index, names, reg_count, values))) {
-         return 1;
-     }
-
--    uint64_t ea = whpx_mov_store32_ea(
--        &store, vp->Rip, store.has_base ? values[base_slot].Reg64 : 0,
--        store.has_index ? values[index_slot].Reg64 : 0);
--    if (!whpx_mmio_write32_address_valid(mem->Gpa, mem->Gva, ea)) {
-+    uint64_t ea = whpx_mov_access_ea(
-+        &op, vp->Rip, op.has_base ? values[base_slot].Reg64 : 0,
-+        op.has_index ? values[index_slot].Reg64 : 0);
+         return false;
+@@ -1300,7 +1384,13 @@ static bool whpx_decode_mmio(CPUState *cpu,
+     uint64_t ea = whpx_mov_ea(
+         mov, vp->Rip, mov->has_base ? values[base_slot].Reg64 : 0,
+         mov->has_index ? values[index_slot].Reg64 : 0);
+-    if (!whpx_mmio_address_valid(mem->Gpa, mem->Gva, ea, mov->size)) {
 +    if (mem->AccessInfo.GvaValid) {
-+        if (!whpx_mmio_access_address_valid(mem->Gpa, mem->Gva, ea,
-+                                            op.width)) {
-+            return 1;
++        if (!whpx_mmio_address_valid(mem->Gpa, mem->Gva, ea, mov->size)) {
++            return false;
 +        }
-+    } else if (!whpx_mmio_confirm_gpa(cpu, mem->Gpa, ea, op.width,
-+                                      vp->ExecutionState.Cpl, is_write,
++    } else if (!whpx_mmio_confirm_gpa(cpu, mem->Gpa, ea, mov->size,
++                                      vp->ExecutionState.Cpl, write,
 +                                      &values[extra])) {
+         return false;
+     }
+
+@@ -1323,11 +1413,39 @@ static int whpx_try_mmio_write(CPUState *cpu,
          return 1;
      }
 
--    uint32_t value = store.immediate ? store.value : (uint32_t)values[0].Reg64;
 -    /* Once dispatched, the write must never be replayed by the emulator. */
--    const uint32_t data = cpu_to_le32(value);
+     const uint64_t data = cpu_to_le64(value);
 -    MemTxResult result = address_space_write(&address_space_memory, mem->Gpa,
 -                                             MEMTXATTRS_UNSPECIFIED, &data,
--                                             sizeof(data));
-+    uint64_t next_rip = vp->Rip + op.len;
-+
-+    if (!op.is_load) {
-+        uint64_t value = op.immediate ? op.value : values[0].Reg64;
-+        /* Once dispatched, the write must never be replayed by the emulator. */
-+        MemTxResult result;
-+        if (op.width == 2) {
-+            const uint16_t data16 = cpu_to_le16((uint16_t)value);
-+            hwaddr offset, len = sizeof(data16);
-+            MemoryRegion *mr;
-+
-+            /*
-+             * Only accelerate modern virtio-net notifications. This region
-+             * always needs the BQL. Keep it from the final BAR lookup through
-+             * the ordinary address-space write so a BAR move cannot switch
-+             * the target. Reuse QEMU's normal MMIO checks and ioeventfds.
-+             */
-+            BQL_LOCK_GUARD();
-+            RCU_READ_LOCK_GUARD();
-+            mr = flatview_translate(address_space_to_flatview(
-+                                        &address_space_memory),
-+                                    mem->Gpa, &offset, &len, true,
-+                                    MEMTXATTRS_UNSPECIFIED);
-+            if (!mr || !mr->name || len != sizeof(data16) ||
-+                (offset & 3) ||
-+                strcmp(mr->name, "virtio-pci-notify-virtio-net")) {
-+                return 1;
-+            }
-+            result = address_space_write(&address_space_memory, mem->Gpa,
-+                                         MEMTXATTRS_UNSPECIFIED, &data16,
-+                                         sizeof(data16));
-+        } else if (op.width == 4) {
-+            const uint32_t data32 = cpu_to_le32((uint32_t)value);
-+            result = address_space_write(&address_space_memory, mem->Gpa,
-+                                         MEMTXATTRS_UNSPECIFIED, &data32,
-+                                         sizeof(data32));
-+        } else {
-+            const uint64_t data64 = cpu_to_le64(value);
-+            result = address_space_write(&address_space_memory, mem->Gpa,
-+                                         MEMTXATTRS_UNSPECIFIED, &data64,
-+                                         sizeof(data64));
-+        }
-+
-+        if (result != MEMTX_OK) {
-+            qemu_log_mask(LOG_GUEST_ERROR,
-+                          "WHPX: MMIO write%u at GPA 0x%" PRIx64
-+                          " returned 0x%" PRIx32 "\n",
-+                          op.width * 8, (uint64_t)mem->Gpa, result);
-+            if (result == MEMTX_ACCESS_ERROR) {
-+                /* Like exec_mov(), leave RIP at the denied write. */
-+                return 0;
-+            }
-+        }
-+
-+        /* As in the emulator, writes to unassigned addresses complete. */
-+        WHV_REGISTER_VALUE rip = { .Reg64 = next_rip };
-+        if (cpu->vcpu_dirty) {
-+            X86_CPU(cpu)->env.eip = rip.Reg64;
-+            return 0;
-+        }
-+
-+        const WHV_REGISTER_NAME name = WHvX64RegisterRip;
-+        HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
-+            whpx_global.partition, cpu->cpu_index, &name, 1, &rip);
-+        if (FAILED(hr)) {
-+            error_report("WHPX: Failed to advance RIP after MMIO write, hr=%08lx",
-+                         hr);
-+            return -1;
-+        }
-+        return 0;
-+    }
-+
-+    /* Once dispatched, the read must never be replayed by the emulator. */
-+    uint64_t loaded = 0;
+-                                             store.size);
 +    MemTxResult result;
-+    if (op.width == 4) {
-+        uint32_t data32 = 0xffffffffU;
-+        result = address_space_read(&address_space_memory, mem->Gpa,
-+                                    MEMTXATTRS_UNSPECIFIED, &data32,
-+                                    sizeof(data32));
-+        /* 32-bit MOV to GPR zero-extends into the 64-bit register. */
-+        loaded = (result == MEMTX_DECODE_ERROR) ? 0xffffffffULL
-+                                                : (uint64_t)le32_to_cpu(data32);
++
++    /* Once dispatched, the write must never be replayed by the emulator. */
++    if (store.size == 2) {
++        hwaddr offset, len = store.size;
++        MemoryRegion *mr;
++
++        /*
++         * Only accelerate modern virtio-net notifications. This region
++         * always needs the BQL. Keep it from the final BAR lookup through
++         * the ordinary address-space write so a BAR move cannot switch
++         * the target. Reuse QEMU's normal MMIO checks and ioeventfds.
++         */
++        BQL_LOCK_GUARD();
++        RCU_READ_LOCK_GUARD();
++        mr = flatview_translate(address_space_to_flatview(
++                                    &address_space_memory),
++                                mem->Gpa, &offset, &len, true,
++                                MEMTXATTRS_UNSPECIFIED);
++        if (!mr || !mr->name || len != store.size ||
++            (offset & 3) ||
++            strcmp(mr->name, "virtio-pci-notify-virtio-net")) {
++            return 1;
++        }
++        result = address_space_write(&address_space_memory, mem->Gpa,
++                                     MEMTXATTRS_UNSPECIFIED, &data,
++                                     store.size);
 +    } else {
-+        uint64_t data64 = ~0ULL;
-+        result = address_space_read(&address_space_memory, mem->Gpa,
-+                                    MEMTXATTRS_UNSPECIFIED, &data64,
-+                                    sizeof(data64));
-+        loaded = (result == MEMTX_DECODE_ERROR) ? ~0ULL
-+                                                : le64_to_cpu(data64);
++        result = address_space_write(&address_space_memory, mem->Gpa,
++                                     MEMTXATTRS_UNSPECIFIED, &data,
++                                     store.size);
 +    }
 
      if (result != MEMTX_OK) {
          qemu_log_mask(LOG_GUEST_ERROR,
--                      "WHPX: MMIO write at GPA 0x%" PRIx64
-+                      "WHPX: MMIO read%u at GPA 0x%" PRIx64
-                       " returned 0x%" PRIx32 "\n",
--                      (uint64_t)mem->Gpa, result);
-+                      op.width * 8, (uint64_t)mem->Gpa, result);
-         if (result == MEMTX_ACCESS_ERROR) {
--            /* Like exec_mov(), leave RIP at the denied write. */
-             return 0;
-         }
-     }
-
--    /* As in the emulator, writes to unassigned addresses complete. */
--    WHV_REGISTER_VALUE rip = { .Reg64 = vp->Rip + store.len };
-     if (cpu->vcpu_dirty) {
--        X86_CPU(cpu)->env.eip = rip.Reg64;
-+        CPUX86State *env = &X86_CPU(cpu)->env;
-+        env->regs[op.reg] = loaded;
-+        env->eip = next_rip;
-         return 0;
-     }
-
--    const WHV_REGISTER_NAME name = WHvX64RegisterRip;
-+    const WHV_REGISTER_NAME out_names[2] = {
-+        whpx_register_names_for_vmexit[op.reg],
-+        WHvX64RegisterRip,
-+    };
-+    const WHV_REGISTER_VALUE out_values[2] = {
-+        { .Reg64 = loaded },
-+        { .Reg64 = next_rip },
-+    };
-     HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
--        whpx_global.partition, cpu->cpu_index, &name, 1, &rip);
-+        whpx_global.partition, cpu->cpu_index, out_names, 2, out_values);
-     if (FAILED(hr)) {
--        error_report("WHPX: Failed to advance RIP after MMIO write, hr=%08lx",
--                     hr);
-+        error_report("WHPX: Failed to commit MMIO read result, hr=%08lx", hr);
-         return -1;
-     }
-     return 0;
-@@ -1343,7 +1529,7 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
-     int ret;
-
-     if (allow_fast_path) {
--        ret = whpx_try_mmio_write32(cpu, exit_ctx);
-+        ret = whpx_try_mmio_fast(cpu, exit_ctx);
-         if (ret <= 0) {
-             return ret;
-         }
 diff --git a/target/i386/whpx/whpx-mmio.h b/target/i386/whpx/whpx-mmio.h
-index 826f36eb5a2bc99f69a9736d0df1c904acc14efd..91e681fbe01f071ec332963ab64801c61092e7af 100644
+index 38ebca2b72bd73e54ee093faa5114626f3db05ca..3e840cab732ab21a7301bd91c1ac5b5fa5e515f2 100644
 --- a/target/i386/whpx/whpx-mmio.h
 +++ b/target/i386/whpx/whpx-mmio.h
-@@ -6,6 +6,22 @@
- #include <stdbool.h>
- #include <stdint.h>
+@@ -8,14 +8,14 @@
+ #include "exec/memattrs.h"
 
-+typedef struct WhpxMovAccess {
-+    unsigned int len;
-+    unsigned int width;     /* 2 (stores only), 4 or 8 bytes */
-+    bool is_load;           /* true: 0x8b load; false: 0x89 / 0xc7 store */
-+    unsigned int reg;       /* source reg (store) or destination reg (load) */
-+    uint64_t value;         /* immediate value (sign-extended if width == 8) */
-+    bool immediate;
-+    bool has_base;
-+    unsigned int base_reg;
-+    bool has_index;
-+    unsigned int index_reg;
-+    unsigned int scale;
-+    bool rip_relative;
-+    int32_t disp;
-+} WhpxMovAccess;
-+
- typedef struct WhpxMovStore32 {
+ /*
+- * A MOV of 4 or 8 bytes between memory and a register, or of 4 from an
+- * immediate to memory: reg is a load's destination or a store's source.
++ * A MOV between memory and a register, or of an immediate to memory.
++ * Only stores may be 2 bytes. A load's destination or a store's source is reg.
+  */
+ typedef struct WhpxMov {
      unsigned int len;
+     unsigned int size;
      unsigned int reg;
-@@ -20,9 +36,19 @@ typedef struct WhpxMovStore32 {
-     int32_t disp;
- } WhpxMovStore32;
-
--static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
-+static inline uint64_t whpx_mov_access_ea(const WhpxMovAccess *op,
-                                           uint64_t rip, uint64_t base,
-                                           uint64_t index)
-+{
-+    if (op->rip_relative) {
-+        base = rip + op->len;
-+    }
-+    return base + index * op->scale + op->disp;
-+}
-+
-+static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
-+                                           uint64_t rip, uint64_t base,
-+                                           uint64_t index)
- {
-     if (store->rip_relative) {
-         base = rip + store->len;
-@@ -30,11 +56,79 @@ static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
-     return base + index * store->scale + store->disp;
+-    uint32_t value;
++    uint64_t value;
+     bool immediate;
+     bool has_base;
+     unsigned int base_reg;
+@@ -35,12 +35,72 @@ static inline uint64_t whpx_mov_ea(const WhpxMov *mov, uint64_t rip,
+     return base + index * mov->scale + mov->disp;
  }
 
+-/* An access that is aligned to its size, 4 or 8, lies within one page. */
 +/* A MOV can use this path only when entirely within one aligned page. */
 +static inline bool whpx_mmio_same_offset(uint64_t gpa, uint64_t ea,
 +                                         unsigned int width)
@@ -2113,11 +1955,12 @@ index 826f36eb5a2bc99f69a9736d0df1c904acc14efd..91e681fbe01f071ec332963ab64801c6
 +           (gpa & 0xfff) == (ea & 0xfff);
 +}
 +
-+static inline bool whpx_mmio_access_address_valid(uint64_t gpa, uint64_t gva,
-+                                                  uint64_t ea,
-+                                                  unsigned int width)
-+{
-+    return ea == gva && whpx_mmio_same_offset(gpa, ea, width);
+ static inline bool whpx_mmio_address_valid(uint64_t gpa, uint64_t gva,
+                                            uint64_t ea, unsigned int size)
+ {
+-    return ea == gva && (ea & (size - 1)) == 0 &&
+-           (gpa & 0xfff) == (ea & 0xfff);
++    return ea == gva && whpx_mmio_same_offset(gpa, ea, size);
 +}
 +
 +/*
@@ -2168,156 +2011,107 @@ index 826f36eb5a2bc99f69a9736d0df1c904acc14efd..91e681fbe01f071ec332963ab64801c6
 +    }
 +    /* No supervisor access to a user mapping, even with SMAP off. */
 +    return all_user == user && (table | (ea & 0xfff)) == gpa;
-+}
-+
- static inline bool whpx_mmio_write32_address_valid(uint64_t gpa, uint64_t gva,
-                                                    uint64_t ea)
- {
--    return ea == gva && (ea & 3) == 0 && (ea & 0xfff) <= 0xffc &&
--           (gpa & 0xfff) == (ea & 0xfff);
-+    return whpx_mmio_access_address_valid(gpa, gva, ea, 4);
  }
 
- static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
-@@ -43,37 +137,61 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
-            ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+ /*
+@@ -85,24 +145,32 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
  }
 
--static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
--                                           unsigned int available,
--                                           unsigned int exit_len,
--                                           WhpxMovStore32 *store)
-+/*
-+ * Decodes 64-bit-mode aligned 32-bit and 64-bit MOV MMIO accesses with at
-+ * most one REX prefix. A single 0x66 before REX is accepted for 16-bit
-+ * memory stores only (0x89 register and 0xc7 /0 imm16). No other prefix
-+ * is accepted. The caller restricts word stores to virtio-net notify.
-+ * - 0x89: MOV r/m32, r32 and REX.W MOV r/m64, r64
-+ * - 0xc7 /0: MOV r/m32, imm32 and REX.W MOV r/m64, signext(imm32)
-+ * - 0x8b: MOV r32, r/m32 (zero-extended) and REX.W MOV r64, r/m64
-+ */
-+static inline bool whpx_decode_mov_access(const uint8_t *bytes,
-+                                          unsigned int available,
-+                                          unsigned int exit_len,
-+                                          WhpxMovAccess *op)
+ /*
+- * A load (0x8b) where @load is set, and else a store (0x89 or 0xc7 /0), of 4
+- * bytes, or with REX.W of 8. A 64-bit store of an immediate, which is
+- * sign-extended, is the emulator's.
++ * A load (0x8b) where @load is set, and else a store (0x89 or 0xc7 /0).
++ * @extended also takes a word store (restricted at dispatch to virtio-net
++ * notifications) and a qword store of a sign-extended immediate.
+  */
+-static inline bool whpx_decode_mov(const uint8_t *bytes,
+-                                   unsigned int available,
+-                                   unsigned int exit_len, bool load,
+-                                   WhpxMov *mov)
++static inline bool whpx_decode_mov_form(const uint8_t *bytes,
++                                        unsigned int available,
++                                        unsigned int exit_len, bool load,
++                                        bool extended, WhpxMov *mov)
  {
      unsigned int len = 0;
-+    unsigned int width = 4;
      uint8_t rex = 0;
++    bool word = false;
 
      if (available < 2 || available > 16) {
          return false;
      }
 -    if ((bytes[0] & 0xf0) == 0x40) {
 +    if (bytes[0] == 0x66) {
-+        width = 2;
-+        len++;
-+        if (available < len + 2) {
++        if (!extended || load || available < 3) {
 +            return false;
 +        }
++        word = true;
++        len++;
 +    }
 +    if ((bytes[len] & 0xf0) == 0x40) {
          rex = bytes[len++];
--        if ((rex & 8) || available < 3) {
-+        if (available < len + 2 || (width == 2 && (rex & 8))) {
+-        if (available < 3) {
++        if (available < len + 2 || (word && (rex & 8))) {
              return false;
          }
-+        if (rex & 8) {
-+            width = 8;
-+        }
      }
-
-     uint8_t opcode = bytes[len++];
--    if (opcode != 0x89 && opcode != 0xc7) {
-+    if (opcode != 0x89 && opcode != 0xc7 && opcode != 0x8b) {
-         return false;
-     }
-     uint8_t modrm = bytes[len++];
-     unsigned int mod = modrm >> 6;
-     unsigned int reg = (modrm >> 3) & 7;
-     unsigned int base = modrm & 7;
-+    bool is_load = opcode == 0x8b;
-     bool immediate = opcode == 0xc7;
-     bool has_sib = base == 4;
+@@ -120,7 +188,8 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
      unsigned int index = 4;
      unsigned int scale = 1;
 
-+    if (width == 2 && (is_load || (immediate && (rex & 4)))) {
-+        return false;
-+    }
-     if (mod == 3 || (immediate && reg != 0)) {
+-    if (mod == 3 || (immediate && (reg != 0 || (rex & 8)))) {
++    if (mod == 3 || (immediate && (reg != 0 || (!extended && (rex & 8)) ||
++                                   (word && (rex & 4))))) {
          return false;
      }
-@@ -94,14 +212,16 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+     if (has_sib) {
+@@ -140,7 +209,7 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
 
      len += disp_size;
      if (immediate) {
 -        len += 4;
-+        len += width == 2 ? 2 : 4;
++        len += word ? 2 : 4;
      }
      if (len > available || (exit_len && len != exit_len)) {
          return false;
-     }
+@@ -148,7 +217,7 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
 
--    *store = (WhpxMovStore32) {
-+    *op = (WhpxMovAccess) {
+     *mov = (WhpxMov) {
          .len = len,
-+        .width = width,
-+        .is_load = is_load,
+-        .size = (rex & 8) ? 8 : 4,
++        .size = word ? 2 : (rex & 8) ? 8 : 4,
          .reg = reg + ((rex & 4) ? 8 : 0),
          .immediate = immediate,
          .has_base = has_base,
-@@ -112,13 +232,44 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
-         .rip_relative = !has_sib && !has_base,
-     };
-     if (disp_size == 4) {
--        store->disp = (int32_t)whpx_mov_read_le32(disp);
-+        op->disp = (int32_t)whpx_mov_read_le32(disp);
+@@ -163,10 +232,23 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
      } else if (disp_size == 1) {
--        store->disp = (int8_t)*disp;
-+        op->disp = (int8_t)*disp;
+         mov->disp = (int8_t)*disp;
      }
 -    if (immediate) {
--        store->value = whpx_mov_read_le32(bytes + len - 4);
-+    if (immediate && width == 2) {
-+        op->value = bytes[len - 2] | ((uint32_t)bytes[len - 1] << 8);
+-        mov->value = whpx_mov_read_le32(bytes + len - 4);
++    if (immediate && word) {
++        mov->value = bytes[len - 2] | ((uint32_t)bytes[len - 1] << 8);
 +    } else if (immediate) {
-+        uint32_t imm32 = whpx_mov_read_le32(bytes + len - 4);
-+        op->value = (width == 8) ? (uint64_t)(int64_t)(int32_t)imm32
-+                                 : (uint64_t)imm32;
-+    }
-+    return true;
-+}
++        uint32_t value = whpx_mov_read_le32(bytes + len - 4);
 +
-+static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
-+                                           unsigned int available,
-+                                           unsigned int exit_len,
-+                                           WhpxMovStore32 *store)
-+{
-+    WhpxMovAccess op;
-+
-+    if (!whpx_decode_mov_access(bytes, available, exit_len, &op) ||
-+        op.is_load || op.width != 4) {
-+        return false;
++        mov->value = mov->size == 8 ? (uint64_t)(int64_t)(int32_t)value : value;
      }
-+    *store = (WhpxMovStore32) {
-+        .len = op.len,
-+        .reg = op.reg,
-+        .value = (uint32_t)op.value,
-+        .immediate = op.immediate,
-+        .has_base = op.has_base,
-+        .base_reg = op.base_reg,
-+        .has_index = op.has_index,
-+        .index_reg = op.index_reg,
-+        .scale = op.scale,
-+        .rip_relative = op.rip_relative,
-+        .disp = op.disp,
-+    };
      return true;
  }
 
++/* The standard forms exclude word stores and 64-bit immediate stores. */
++static inline bool whpx_decode_mov(const uint8_t *bytes,
++                                   unsigned int available,
++                                   unsigned int exit_len, bool load,
++                                   WhpxMov *mov)
++{
++    return whpx_decode_mov_form(bytes, available, exit_len, load, false, mov);
++}
++
+ #endif
 diff --git a/tests/unit/meson.build b/tests/unit/meson.build
-index 429579bc52a977716dc0079c300681862bb0ca1c..86c48cd662859c31b3b2b9f8dcbcc6060d288bdb 100644
+index 32669c7a204a04575e2bb8656df7e9b0a6b0a6e3..c4f729e901946dc26fd8bd168699e84bf662e802 100644
 --- a/tests/unit/meson.build
 +++ b/tests/unit/meson.build
 @@ -58,6 +58,9 @@ tests = {
@@ -3042,11 +2836,41 @@ index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..de05a9164e911832b27c2acd7352efb7
      }
 
 diff --git a/tests/unit/test-whpx-mmio.c b/tests/unit/test-whpx-mmio.c
-index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770119c55d9 100644
+index 26ac14aba9cbcac53dcd7b6b1f0acc77b70fc4d0..754644a139feecdee8af12a45fd097cfc23980d1 100644
 --- a/tests/unit/test-whpx-mmio.c
 +++ b/tests/unit/test-whpx-mmio.c
-@@ -321,9 +321,173 @@ static void test_doorbell_store(void)
-     g_assert_false(whpx_mmio_write32_address_valid(0xfebf0ffe, ea, ea));
+@@ -139,6 +139,8 @@ static const DecodeCase stores[] = {
+       4, 2, true,
+       { .len = 2, .size = 4, .reg = RAX, .has_base = true, .base_reg = RDI } },
+     /* With REX.W MOV r/m64, r64, its other bits as without. */
++    { "mov [rdi], rax", { 0x48, 0x89, 0x07 }, 3, 3, true,
++      { .len = 3, .size = 8, .reg = RAX, .has_base = true, .base_reg = RDI } },
+     { "mov [rdi], rsi", { 0x48, 0x89, 0x37 }, 3, 3, true,
+       { .len = 3, .size = 8, .reg = RSI, .has_base = true, .base_reg = RDI } },
+     { "mov [r12+8], r15", { 0x4d, 0x89, 0x7c, 0x24, 0x08 }, 5, 5, true,
+@@ -195,7 +197,7 @@ static const DecodeCase loads[] = {
+       { .len = 7, .size = 8, .reg = RCX, .rip_relative = true, .disp = -4 } },
+ };
+
+-/* What they leave to the emulator: every other instruction. */
++/* Instructions outside the standard 32-bit and 64-bit forms. */
+ static const DecodeCase refused[] = {
+     /*
+      * A 64-bit store of an immediate, which is sign-extended; register
+@@ -308,6 +310,11 @@ static void check_decodes(const DecodeCase *cases, size_t n, bool load)
+         g_assert_true(whpx_decode_mov(c->bytes, c->available, c->exit_len,
+                                       load, &got));
+         check_mov(c, &got);
++        g_assert_false(whpx_decode_mov_form(c->bytes, c->available,
++                                            c->exit_len, !load, true, &got));
++        g_assert_true(whpx_decode_mov_form(c->bytes, c->available,
++                                           c->exit_len, load, true, &got));
++        check_mov(c, &got);
+     }
+ }
+
+@@ -466,9 +473,178 @@ static void test_doorbell_store(void)
+     g_assert_false(whpx_mmio_address_valid(0xfebf0ffe, ea, ea, 4));
  }
 
 +static void test_mmio_word_store(void)
@@ -3057,6 +2881,7 @@ index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770
 +        0x66, 0xc7, 0x05, 0x08, 0, 0, 0, 0xcd, 0xab
 +    };
 +    const uint8_t reject[][6] = {
++        { 0x66, 0x44, 0xc7, 0x07, 1, 0 }, /* REX.R with C7 /0 */
 +        { 0x66, 0x8b, 0x07 },             /* partial register load */
 +        { 0x66, 0x48, 0x89, 0x07 },       /* REX.W overrides 0x66 */
 +        { 0x66, 0x66, 0x89, 0x07 },
@@ -3066,35 +2891,37 @@ index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770
 +        { 0x66, 0x89, 0xc7 },
 +        { 0x66, 0xc7, 0x0f, 0x01, 0x00 },
 +    };
-+    WhpxMovAccess op;
-+    WhpxMovStore32 old;
++    WhpxMov op;
++    WhpxMov narrow;
 +
-+    g_assert_true(whpx_decode_mov_access(reg, sizeof(reg), 3, &op));
-+    g_assert_cmpuint(op.width, ==, 2);
-+    g_assert_false(op.immediate || op.is_load);
++    g_assert_true(whpx_decode_mov_form(reg, sizeof(reg), 3, false, true, &op));
++    g_assert_cmpuint(op.size, ==, 2);
++    g_assert_false(op.immediate);
++    g_assert_false(whpx_decode_mov_form(reg, sizeof(reg), 3, true, true, &op));
 +    g_assert_cmpuint(op.reg, ==, RAX);
 +    g_assert_cmpuint(op.base_reg, ==, RDI);
-+    g_assert_false(whpx_decode_mov_store32(reg, sizeof(reg), 3, &old));
-+    g_assert_true(whpx_decode_mov_access(sib, sizeof(sib), 6, &op));
++    g_assert_false(whpx_decode_mov(reg, sizeof(reg), 3, false, &narrow));
++    g_assert_true(whpx_decode_mov_form(sib, sizeof(sib), 6, false, true, &op));
 +    g_assert_cmpuint(op.reg, ==, R9);
 +    g_assert_cmpuint(op.base_reg, ==, R12);
 +    g_assert_cmpuint(op.index_reg, ==, R13);
 +    g_assert_cmpuint(op.scale, ==, 4);
 +    g_assert_cmpint(op.disp, ==, -8);
-+    g_assert_true(whpx_decode_mov_access(imm, sizeof(imm), 9, &op));
-+    g_assert_true(op.rip_relative && op.immediate && !op.is_load);
++    g_assert_true(whpx_decode_mov_form(imm, sizeof(imm), 9, false, true, &op));
++    g_assert_true(op.rip_relative && op.immediate);
 +    g_assert_cmphex(op.value, ==, 0xabcd);
-+    g_assert_cmphex(whpx_mov_access_ea(&op, 0x1000, 0, 0), ==, 0x1011);
++    g_assert_cmphex(whpx_mov_ea(&op, 0x1000, 0, 0), ==, 0x1011);
 +    for (unsigned n = 0; n < sizeof(imm); n++) {
-+        g_assert_false(whpx_decode_mov_access(imm, n, 0, &op));
++        g_assert_false(whpx_decode_mov_form(imm, n, 0, false, true, &op));
 +    }
 +    for (unsigned n = 0; n < sizeof(sib); n++) {
-+        g_assert_false(whpx_decode_mov_access(sib, n, 0, &op));
++        g_assert_false(whpx_decode_mov_form(sib, n, 0, false, true, &op));
 +    }
 +    for (unsigned i = 0; i < ARRAY_SIZE(reject); i++) {
-+        g_assert_false(whpx_decode_mov_access(reject[i], 6, 0, &op));
++        g_assert_false(whpx_decode_mov_form(reject[i], 6, 0, false, true, &op));
++        g_assert_false(whpx_decode_mov_form(reject[i], 6, 0, true, true, &op));
 +    }
-+    g_assert_false(whpx_decode_mov_access(imm, sizeof(imm), 8, &op));
++    g_assert_false(whpx_decode_mov_form(imm, sizeof(imm), 8, false, true, &op));
 +    g_assert_true(whpx_mmio_same_offset(0xffe, 0x1ffe, 2));
 +    g_assert_false(whpx_mmio_same_offset(0xfff, 0x1fff, 2));
 +    g_assert_false(whpx_mmio_same_offset(0xffe, 0x1ffc, 2));
@@ -3107,35 +2934,37 @@ index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770
 +    const uint8_t store[] = { 0x4d, 0x89, 0x4d, 0x00 };
 +    const uint8_t imm[] = { 0x48, 0xc7, 0x07, 0xfe, 0xff, 0xff, 0xff };
 +    const uint8_t lod[] = { 0x44, 0x8b, 0x0f };
-+    WhpxMovAccess op;
++    WhpxMov op;
 +
-+    g_assert_true(whpx_decode_mov_access(load, sizeof(load), 0, &op));
-+    g_assert_true(op.is_load);
-+    g_assert_cmpuint(op.width, ==, 8);
++    g_assert_true(whpx_decode_mov_form(load, sizeof(load), 0, true, true, &op));
++    g_assert_false(op.immediate);
++    g_assert_cmpuint(op.size, ==, 8);
 +    g_assert_cmpuint(op.reg, ==, 9);
 +    g_assert_true(op.has_base && op.has_index);
 +    g_assert_cmpuint(op.base_reg, ==, 12);
 +    g_assert_cmpuint(op.index_reg, ==, 13);
 +    g_assert_cmpuint(op.scale, ==, 4);
 +    g_assert_cmpint(op.disp, ==, -8);
-+    g_assert_cmphex(whpx_mov_access_ea(&op, 0, 0x100, 4), ==, 0x108);
-+    g_assert_false(whpx_decode_mov_access(load, sizeof(load), 4, &op));
-+    g_assert_true(whpx_decode_mov_access(store, sizeof(store), 4, &op));
-+    g_assert_false(op.is_load || op.immediate);
-+    g_assert_cmpuint(op.width, ==, 8);
++    g_assert_cmphex(whpx_mov_ea(&op, 0, 0x100, 4), ==, 0x108);
++    g_assert_false(whpx_decode_mov_form(load, sizeof(load), 4, true, true, &op));
++    g_assert_true(whpx_decode_mov_form(store, sizeof(store), 4, false, true, &op));
++    g_assert_false(op.immediate);
++    g_assert_cmpuint(op.size, ==, 8);
 +    g_assert_cmpuint(op.base_reg, ==, 13);
 +    g_assert_cmpuint(op.reg, ==, 9);
-+    g_assert_true(whpx_decode_mov_access(imm, sizeof(imm), 7, &op));
-+    g_assert_true(op.immediate && !op.is_load);
-+    g_assert_cmpuint(op.width, ==, 8);
++    g_assert_true(whpx_decode_mov_form(imm, sizeof(imm), 7, false, true, &op));
++    g_assert_true(op.immediate);
++    g_assert_cmpuint(op.size, ==, 8);
 +    g_assert_cmphex(op.value, ==, UINT64_MAX - 1);
++    g_assert_false(whpx_decode_mov(imm, sizeof(imm), 7, false, &op));
++    g_assert_false(whpx_decode_mov_form(imm, sizeof(imm), 7, true, true, &op));
 +    for (unsigned n = 0; n < sizeof(imm); n++) {
-+        g_assert_false(whpx_decode_mov_access(imm, n, 0, &op));
++        g_assert_false(whpx_decode_mov_form(imm, n, 0, false, true, &op));
 +    }
-+    g_assert_true(whpx_decode_mov_access(lod, sizeof(lod), 3, &op));
-+    g_assert_true(op.is_load);
++    g_assert_true(whpx_decode_mov_form(lod, sizeof(lod), 3, true, true, &op));
++    g_assert_false(op.immediate);
 +    g_assert_cmpuint(op.reg, ==, 9);
-+    g_assert_cmpuint(op.width, ==, 4);
++    g_assert_cmpuint(op.size, ==, 4);
 +}
 +
 +/* One canonical 4 KiB translation. An unexpected read refuses the walk. */
@@ -3217,8 +3046,8 @@ index 3a1168de2270ed248fe6559a90408d433f6a60d4..9ae951c5d0f9dddfcbde51455018a770
 +    g_test_add_func("/whpx-mmio/word-store", test_mmio_word_store);
 +    g_test_add_func("/whpx-mmio/walk", test_mmio_walk);
      g_test_add_func("/whpx-mmio/decode/stores", test_decode_stores);
+     g_test_add_func("/whpx-mmio/decode/loads", test_decode_loads);
      g_test_add_func("/whpx-mmio/decode/refused", test_decode_refused);
-     g_test_add_func("/whpx-mmio/effective-address", test_effective_address);
 diff --git a/util/main-loop.c b/util/main-loop.c
 index e59af0e270e4acf1fdf16f5715ec4bc3638af7f7..a1e8d4ad1ba8517c2fdcb48e3e33e8573749cbf1 100644
 --- a/util/main-loop.c

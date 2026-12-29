@@ -5,6 +5,7 @@ potluck notes what it was given, and made-up reports stand in for Windows'. xtas
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,25 +47,37 @@ class Dispatch(unittest.TestCase):
         for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "VK_DRIVER_FILES",
                      "VK_ICD_FILENAMES"):
             self.env.pop(name, None)
+        # The script goes by the settings of the checkout it lies in.
+        for name in ("dispatch.sh", "without-card.sh", "windows-gpu-job.sh", "yield-job.sh"):
+            shutil.copy(HERE / name, self.root)
         self.git("init", "-q")
         self.git("config", "--add", "land.never", "theirs")
         self.git("config", "--add", "land.never-gpu", "Both 10DE")
 
-    def git(self, *words):
-        subprocess.run(["git", *words], cwd=self.root, env=self.env, check=True)
+    def git(self, *words, cwd=None):
+        subprocess.run(["git", *words], cwd=cwd or self.root, env=self.env, check=True)
 
-    def call(self, *words):
+    def call(self, *words, cwd=None):
         """(the exit code, the words potluck was given or None, what was said)."""
         sent = self.root / "sent"
         sent.unlink(missing_ok=True)
-        ran = subprocess.run([HERE / "dispatch.sh", *words], cwd=self.root, env=self.env, capture_output=True, text=True)
+        ran = subprocess.run([self.root / "dispatch.sh", *words], cwd=cwd or self.root, env=self.env, capture_output=True,
+                             text=True)
         return ran.returncode, sent.read_text().split("\0")[:-1] if sent.exists() else None, ran.stderr
 
     def sent(self, *words):
         code, sent, said = self.call(*words)
         self.assertEqual((code, said), (0, ""))
         self.assertEqual(sent[0], "dispatch")
-        return sent[1:]
+        at = next(i for i, word in enumerate(sent) if word.startswith("sent-by="))
+        self.assertEqual((sent[at - 1], sent[at]), ("--label", self.label()))
+        return sent[1:at - 1] + sent[at + 1:]
+
+    def label(self):
+        """The one by which the script knows what it sent."""
+        of = subprocess.run(["git", "hash-object", "--stdin"], input=f"{self.root / '.git'}\n", cwd=self.root, env=self.env,
+                            check=True, capture_output=True, text=True).stdout
+        return f"sent-by={of[:12]}"
 
     def refused(self, *words):
         code, sent, said = self.call(*words)
@@ -80,11 +93,35 @@ class Dispatch(unittest.TestCase):
         self.assertIn("land.never", self.refused("--on", "node=theirs", "--", "true"))
         self.assertIn("land.never", self.refused("--workspace", "theirs-w3", "--gpu", "any", "--", "true"))
 
-    def has(self, state="running", ram=2048, source=None, key=None, workspace=None, on=None, node="desk", more=()):
+    def test_a_call_from_another_repository_goes_by_the_scripts_own_settings(self):
+        other = self.root / "kit"
+        other.mkdir()
+        self.git("init", "-q", cwd=other)
+        self.git("config", "--add", "land.never", "plain", cwd=other)
+        self.git("config", "--add", "land.atmost", "pair 0", cwd=other)
+        self.git("config", "--add", "land.cpus", "Pair 4", cwd=other)
+        for git_dir in ({}, {"GIT_DIR": str(other / ".git")}):
+            self.env.update(git_dir)
+            code, sent, said = self.call("--on", "node=theirs", "--", "true", cwd=other)
+            self.assertEqual((code, sent), (64, None))
+            self.assertIn("land.never", said)
+            for node in "plain", "pair":
+                code, sent, said = self.call("--on", f"node={node}", "--", "true", cwd=other)
+                self.assertEqual((code, said, sent[-2:]), (0, "", ["--", "true"]))
+        del self.env["GIT_DIR"]
+        self.git("config", "--unset-all", "land.never")
+        code, sent, said = self.call("--on", "node=theirs", "--", "true", cwd=other)
+        self.assertEqual((code, sent), (64, None))
+        self.assertIn("names no land.never", said)
+
+    def has(self, state="running", ram=2048, source=None, key=None, workspace=None, on=None, node="desk", more=(),
+            sent_by=None):
         """The machine of a person has this one job, and one that runs with each of MORE in its request."""
         job = {"id": "a-7", "node": node if state == "running" else None, "workspace": workspace, "spec": {
             "on": on or {"node": node}, "workspace": None, "key": key, "labels": {"lane": "x"}, "request": {"ram_mib": ram},
             "repo": {"source": source or str(self.root / ".git")}}}
+        if sent_by:
+            job["spec"]["labels"]["sent-by"] = sent_by
         jobs = {"running": [], "queued": []}
         for number, asks in enumerate(more, 8):
             request = {**job["spec"]["request"], **asks}
@@ -116,6 +153,29 @@ class Dispatch(unittest.TestCase):
             self.has(**there)
             self.sent(*big)
 
+    def test_a_job_the_script_sent_from_another_repository_counts(self):
+        other = self.root / "kit"
+        other.mkdir()
+        self.git("init", "-q", cwd=other)
+        self.git("config", "--add", "land.onejob", "desk")
+        self.git("config", "--add", "land.atmost", "plain 1")
+        ours = self.label().partition("=")[2]
+        for node, words in ("desk", "one job of ours at a time"), ("plain", "1 of our jobs without a card"):
+            job = ["--on", f"node={node}", "--ram", "8", "--", "true"]
+            # One of the other repository stands before this one's and before one more of its own.
+            self.has(node=node, source=str(other / ".git"), sent_by=ours)
+            for cwd in self.root, other:
+                code, sent, said = self.call(*job, cwd=cwd)
+                self.assertEqual((code, sent), (64, None))
+                self.assertIn(words, said)
+                self.assertIn("a-7 (lane=x) runs", said)
+            # This one's stands before the other's.
+            self.has(node=node)
+            self.assertEqual(self.call(*job, cwd=other)[0], 64)
+            # Another project's, sent by a script of its own.
+            self.has(node=node, source="/theirs/.git", sent_by="0123456789ab")
+            self.assertEqual(self.call(*job, cwd=other)[0], 0)
+
     def test_two_calls_at_once_send_one(self):
         """Each looked before the other's job was there, and both were sent (12-27)."""
         self.git("config", "--add", "land.onejob", "desk")
@@ -127,7 +187,7 @@ class Dispatch(unittest.TestCase):
         # A dispatch takes a while until the daemon has the job.
         (self.root / "potluck").write_text(POTLUCK.replace(
             "for word;", 'sleep 1; echo sent >> "$SAID/count"; cp "$SAID/after" "$SAID/status"\nfor word;'))
-        calls = [subprocess.Popen([HERE / "dispatch.sh", "--on", "node=desk", "--ram", "8", "--", "true"], cwd=self.root,
+        calls = [subprocess.Popen([self.root / "dispatch.sh", "--on", "node=desk", "--ram", "8", "--", "true"], cwd=self.root,
                                   env=self.env, stderr=subprocess.PIPE, text=True) for _ in range(3)]
         said = [call.communicate()[1] for call in calls]
         self.assertEqual(sorted(call.returncode for call in calls), [0, 64, 64], said)
@@ -186,6 +246,60 @@ class Dispatch(unittest.TestCase):
         self.assertIn("give its command after --", self.refused("--on", "node=plain"))
         self.git("config", "--add", "land.cpus", "plain all")
         self.assertIn("land.cpus gives plain no number", self.refused("--on", "node=plain", *command))
+
+    def on_owners(self, command, vm=None, degrees=50, hot="60"):
+        """What a job of a machine whose owner runs VMs does there. The pids of /proc and the sensors are made up:
+        VM is the cgroup of a VM there, and COMMAND may write either."""
+        proc, sensor = self.root / "proc", self.root / "hwmon/hwmon3"
+        shutil.rmtree(proc, ignore_errors=True)
+        for pid, name, group in ((7, "qemu-system-x86", "0::/app.slice/potluck-a-7.service"), (9, "bash", "0::/session"),
+                                 *([(8, "qemu-system-x86", vm)] if vm else [])):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "comm").write_text(f"{name}\n")
+            (proc / str(pid) / "cgroup").write_text(f"{group}\n")
+        sensor.mkdir(parents=True, exist_ok=True)
+        for name, said in ("name", "coretemp"), ("temp1_label", "Package id 0"), ("temp1_input", degrees * 1000):
+            (sensor / name).write_text(f"{said}\n")
+        sent = self.sent("--on", "node=plain", "--ram", "8", "--", "bash", "-c", command, "sh", "two words")
+        ran = subprocess.run(sent[sent.index("--") + 1:], capture_output=True, text=True, timeout=60,
+                             env={**self.env, "YIELD_PROC": str(proc), "YIELD_SENSORS": str(sensor.parent),
+                                  "YIELD_EVERY": "1", "YIELD_HOT": hot, "SENSOR": str(sensor / "temp1_input")})
+        return ran.returncode, ran.stdout
+
+    @unittest.skipIf(sys.platform == "win32", "the machines are Linux ones")
+    def test_a_job_gives_way_to_a_vm_of_the_machines_owner(self):
+        self.git("config", "--add", "land.yield", "Plain 90")
+        vm = "0::/user.slice/app.slice/app-kitty-1.scope"
+        code, said = self.on_owners("echo begun", vm=vm)
+        self.assertEqual((code, said), (75, "yield-job: NOT RUN: a VM of its owner's runs on this machine (pid 8)\n"))
+        # One that starts later ends the job, and what the job started: the sleep would hold the output open.
+        starts = f'mkdir "$YIELD_PROC/8"; echo "{vm}" > "$YIELD_PROC/8/cgroup"; echo qemu-system-x86 > "$YIELD_PROC/8/comm"'
+        code, said = self.on_owners(f"echo begun; {starts}; sleep 100 & sleep 100; echo went on")
+        self.assertEqual((code, said), (
+            75, "begun\nyield-job: NOT RUN: a VM of its owner's started on this machine (pid 8)\n"))
+        # A VM of a potluck job is none of the owner's, and a job that nothing disturbs ends as its command does.
+        self.assertEqual(self.on_owners('echo "of=$1"; sleep 2; exit 3'), (3, "of=two words\n"))
+        self.assertIn("give its command after --", self.refused("--on", "node=plain"))
+        self.assertNotIn("yield-job.sh", self.sent("--on", "node=both", "--", "true"))
+        self.git("config", "--add", "land.yield", "plain hot")
+        self.assertIn("no number of degrees", self.refused("--on", "node=plain", "--", "true"))
+
+    @unittest.skipIf(sys.platform == "win32", "the machines are Linux ones")
+    def test_a_job_ends_where_it_keeps_the_machine_hot(self):
+        self.git("config", "--add", "land.yield", "plain 90")
+        code, said = self.on_owners("sleep 100", degrees=95, hot="3")
+        self.assertEqual(code, 75, said)
+        self.assertRegex(said, r"NOT RUN: the CPU was hotter than 90 C for \d s, now 95 C")
+        # A peak is no reason, nor is the limit itself.
+        self.assertEqual(self.on_owners('sleep 2; echo 90000 > "$SENSOR"; sleep 3', degrees=95, hot="4"), (0, ""))
+        # Without a sensor to go by, nothing runs.
+        shutil.rmtree(self.root / "hwmon")
+        (self.root / "hwmon").mkdir()
+        sent = self.sent("--on", "node=plain", "--", "echo", "begun")
+        ran = subprocess.run(sent[sent.index("--") + 1:], capture_output=True, text=True,
+                             env={**self.env, "YIELD_SENSORS": str(self.root / "hwmon"), "YIELD_PROC": str(self.root)})
+        self.assertEqual(ran.returncode, 75)
+        self.assertIn("NOT RUN: the temperature", ran.stdout)
 
     def test_a_machine_nobody_named_takes_any_number(self):
         self.has()

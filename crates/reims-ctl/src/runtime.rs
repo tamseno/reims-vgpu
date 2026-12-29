@@ -742,7 +742,7 @@ pub fn stopped_why(vm: &Vm) -> Option<String> {
 
 /// What the lists say of the first boot of the stopped `vm`, which is left
 /// ([`crate::first_boot::left`]): that a start finishes it, and what ended its last run where that
-/// was reims-vgpu's fatal error or want of memory. That boot ends at the guest's reset, which QEMU
+/// was reims-vgpu's fatal error, want of memory or macOS's own panic. That boot ends at the guest's reset, which QEMU
 /// does not trace, so a log that tells no end is no sign of a crash there.
 pub fn first_boot_left(vm: &Vm) -> String {
     let finishes = format!("unfinished: reims-ctl start {} finishes it", vm.name());
@@ -750,7 +750,12 @@ pub fn first_boot_left(vm: &Vm) -> String {
         Some(end) if matches!(end.end, End::Fault | End::OutOfMemory) => {
             format!("{finishes}. Its last run: {}", end.why)
         }
-        _ => finishes,
+        _ => match crate::first_boot::panic(vm) {
+            Some(said) => {
+                format!("{finishes}. At its last run macOS stopped with an error: {said}")
+            }
+            None => finishes,
+        },
     }
 }
 
@@ -963,6 +968,7 @@ fn preflight_on(
 ) -> Result<()> {
     let c = &vm.config;
     c.check()?;
+    c.check_cpus_started(crate::create::host_cpus())?;
     if !crate::host::Profile::supported_on(host).contains(&c.profile) {
         bail!("{}", crate::host::UNSUPPORTED);
     }
@@ -2229,7 +2235,7 @@ fn context_of(
         },
         || {
             let engine = crate::engine::for_vm(vm, host, &qemu).name;
-            let store = (engine.as_ref()).and_then(|e| crate::engine::store(vm, e, &qemu));
+            let store = (engine.as_ref()).and_then(|e| crate::engine::store(vm, host, e, &qemu));
             let holds = tablet_holds(profile, host, engine.as_deref(), &qemu);
             (
                 engine,
@@ -3764,7 +3770,7 @@ fn script_failed(saved: &crate::suspend::Saved, came: &CameUp) -> bool {
 
 /// Runs `inv`, a QEMU command of `vm`'s, and waits until it answers QMP: its pid, and what the
 /// start says of how it was launched ([`launch_note`]), of the memory it leaves the host
-/// ([`short_host_note`]) and of sound nobody hears ([`qemu::unheard_note`]). A start Windows refused the VM's RAM runs once more after a wait
+/// ([`short_host_note`], [`commit_note`]) and of sound nobody hears ([`qemu::unheard_note`]). A start Windows refused the VM's RAM runs once more after a wait
 /// ([`retry_after`]), and one that did not load every Vulkan driver, on which the library opened no
 /// GPU, once more with every driver ([`every_driver_after`]). A VM brought back whose script did not
 /// run its QEMU as it ran ([`script_failed`]) is started once more by QEMU itself. Where another
@@ -3802,8 +3808,11 @@ fn run_qemu(
     let ram = vm.config.memory_mib;
     let engine = crate::engine::of_args(&inv.args);
     let beside = crate::engine::beside_ram_mib(vm.config.profile, host, engine.as_deref());
-    let short = free
-        .and_then(|free| short_host_note(vm.name(), ram, beside, free, saved))
+    let commits = crate::engine::commits_mib(ram, vm.config.profile, host, engine.as_deref());
+    let short = commits
+        .zip(crate::os::memory_room_mib())
+        .and_then(|(takes, room)| commit_note(vm.name(), takes, room, saved))
+        .or_else(|| short_host_note(vm.name(), ram, beside, free?, saved))
         .or_else(|| {
             // A suspended VM's RAM can't change, and its start before the suspend said so.
             let note = crate::create::memory_note(ram, vm.config.profile).filter(|_| !saved)?;
@@ -4332,11 +4341,11 @@ const NO_DRIVER: &str = "Unable to find a Vulkan driver";
 
 /// How long a start waits before it runs QEMU once more, after its `tries`th try ended `how`
 /// ([`ram_refused`]): [`COMMIT_RETRY`] after a first try Windows refused the VM's RAM
-/// ([`RamRefused::Commit`]); otherwise no more tries, and a second refusal among them ends the
+/// or what goes with it ([`RamRefused::commits`]); otherwise no more tries, and a second refusal among them ends the
 /// start with [`memory_note`]. A user's start refused so worked when it was run again 29 s
 /// later, as what Windows can commit grows where it grows a page file it manages.
 pub fn retry_after(how: Option<RamRefused>, tries: u32) -> Option<Duration> {
-    (how == Some(RamRefused::Commit) && tries == 1).then_some(COMMIT_RETRY)
+    (how.is_some_and(RamRefused::commits) && tries == 1).then_some(COMMIT_RETRY)
 }
 
 /// How long a start Windows refused the VM's RAM waits before it runs QEMU once more
@@ -4881,6 +4890,16 @@ pub enum RamRefused {
     /// limit, the host's RAM and page file together, and refuses past it (a 32 GiB VM's start
     /// a user met failed so, with "Failed to CreateFileMapping: Insufficient system resources").
     Commit,
+    /// On Windows, the RAM was committed, and what runs the VM's CPU found too little left for itself
+    /// ([`crate::engine::NO_MEMORY`]).
+    Beside,
+}
+
+impl RamRefused {
+    /// Whether it was Windows' commit limit.
+    fn commits(self) -> bool {
+        matches!(self, RamRefused::Commit | RamRefused::Beside)
+    }
 }
 
 /// Whether `log`, the tail of QEMU's log of a start it did not survive, shows it ended for want
@@ -4900,6 +4919,9 @@ pub fn ram_refused(log: &str, profile: Profile, host: Host) -> Option<RamRefused
     }
     let says = |s: &str| log.lines().any(|l| l.contains(s));
     if profile.section_ram(host) {
+        if says(crate::engine::NO_MEMORY) {
+            return Some(RamRefused::Beside);
+        }
         return says("Cannot set up guest memory 'ram'").then_some(RamRefused::Commit);
     }
     if log.lines().last().is_some_and(|l| l.trim() == "----") {
@@ -4951,15 +4973,36 @@ pub fn short_host_note(
         0 => format!("takes {ram}, and this host has {} free", gib(free_mib)),
         _ => format!("takes {ram}, which leaves this host {} free", gib(left)),
     };
-    let less = if saved {
+    Some(format!(
+        "{name} {short}, so the whole computer may become slow or stop responding: close programs, \
+         {}",
+        or_less(name, saved)
+    ))
+}
+
+/// How a VM's RAM is made less, as the notes on a host's memory say it after "close programs".
+fn or_less(name: &str, saved: bool) -> String {
+    if saved {
         String::from("as its RAM can't change while it is suspended")
     } else {
         format!("or give the VM less with reims-ctl set {name} --memory SIZE")
-    };
-    Some(format!(
-        "{name} {short}, so the whole computer may become slow or stop responding: close programs, \
-         {less}"
-    ))
+    }
+}
+
+/// What a start says where the VM may commit up to `takes_mib` on Windows
+/// ([`crate::engine::commits_mib`]), more than Windows can commit now, `room_mib`
+/// ([`crate::os::memory_room_mib`]), and what to do. The VM is started all the same: QEMU ends at once
+/// where Windows gives it too little to begin with, and says so ([`ram_refused`]).
+pub fn commit_note(name: &str, takes_mib: u64, room_mib: u64, saved: bool) -> Option<String> {
+    (room_mib < takes_mib).then(|| {
+        format!(
+            "{name} may take up to {} of memory, and Windows has {} left to give, its page file \
+             included, so the VM may not start, or may run out of memory later: close programs, {}",
+            gib(takes_mib),
+            gib(room_mib),
+            or_less(name, saved)
+        )
+    })
 }
 
 /// What a start adds where QEMU ended for want of host memory for the VM's RAM, `how`
@@ -4985,14 +5028,28 @@ pub fn memory_note(
              memory"
         }
         RamRefused::Allocation => "QEMU could not allocate the VM's RAM",
-        RamRefused::Commit => {
+        RamRefused::Commit | RamRefused::Beside => {
+            let beside = match how {
+                RamRefused::Beside => crate::engine::OWN_LEAST_MIB,
+                _ => 0,
+            };
+            let (what, and) = match beside {
+                0 => (format!("its {need} of RAM"), ""),
+                _ => (
+                    format!(
+                        "{need} of RAM and the {} or more that Rootstock takes beside it",
+                        gib(beside)
+                    ),
+                    ", and Rootstock's memory with it,",
+                ),
+            };
             let commit = format!(
-                "Windows did not give {name} its {need} of RAM: QEMU commits all of a VM's RAM \
+                "Windows did not give {name} {what}: QEMU commits all of a VM's RAM{and} \
                  as it starts, against Windows' commit limit (the host's RAM and page file \
                  together)"
             );
             return match room_mib {
-                Some(r) if r >= memory_mib => format!(
+                Some(r) if r >= memory_mib + beside => format!(
                     "{commit}, and Windows can commit {} more now, enough for it, so starting it \
                      again may work. If it does not, close programs to free memory{less}",
                     gib(r)
@@ -7016,6 +7073,23 @@ mod tests {
         assert!(note.ends_with(end), "{note}");
     }
 
+    /// A start on Windows of a VM that may commit more than Windows has left says both, and what
+    /// helps; one with room enough says nothing.
+    #[test]
+    fn a_start_that_windows_may_have_no_memory_for_says_so() {
+        assert_eq!(commit_note("mac", 13312, 13312, false), None);
+        assert_eq!(
+            commit_note("mac", 13312, 9728, false).as_deref(),
+            Some(
+                "mac may take up to 13 GB of memory, and Windows has 9.5 GB left to give, its page \
+                 file included, so the VM may not start, or may run out of memory later: close \
+                 programs, or give the VM less with reims-ctl set mac --memory SIZE"
+            )
+        );
+        let note = commit_note("mac", 13312, 9728, true).unwrap();
+        assert!(note.ends_with("as its RAM can't change while it is suspended"));
+    }
+
     /// This host says what it can give, and no more than its RAM.
     #[test]
     fn this_hosts_free_memory_is_within_its_ram() {
@@ -7201,6 +7275,13 @@ mod tests {
              requested service."
         );
         assert_eq!(ram_refused(&commit, q35, windows), Some(RamRefused::Commit));
+        let beside = format!(
+            "{command}\nqemu-system-aarch64.exe: rootstock: Windows has no 1024 MiB of memory for the \
+             monitor beside the guest's: The paging file is too small for this operation to \
+             complete."
+        );
+        assert_eq!(ram_refused(&beside, arm, windows), Some(RamRefused::Beside));
+        assert_eq!(retry_after(Some(RamRefused::Beside), 1), Some(COMMIT_RETRY));
         // On Windows, QEMU says why it ended: an end with no error of its own is not taken for
         // the RAM's.
         assert_eq!(ram_refused(command, q35, windows), None);
@@ -7244,6 +7325,18 @@ mod tests {
             ),
             "{note}"
         );
+        // What Rootstock needs beside it counts too: room for the RAM alone is not enough.
+        let beside = |room| memory_note("mac", 8192, Some(room), RamRefused::Beside, false);
+        let note = beside(8704);
+        assert!(
+            note.starts_with(
+                "Windows did not give mac 8 GB of RAM and the 1 GB or more that Rootstock takes \
+                 beside it: QEMU commits all of a VM's RAM, and Rootstock's memory with it, as it \
+                 starts"
+            ) && note.contains("can commit 8.5 GB more now. Close programs"),
+            "{note}"
+        );
+        assert!(beside(9216).contains("enough for it"));
     }
 
     /// A start Windows refused the VM's RAM runs once more after a wait, as a user's start run
@@ -9957,9 +10050,30 @@ mod tests {
         assert_eq!(on(crate::host::Arch::X86_64), Ok(()));
     }
 
+    /// A start ends before QEMU for an arm64 VM that has more CPUs than one boots with, where the
+    /// host has them to give.
+    #[test]
+    fn a_start_refuses_an_arm64_vm_with_too_many_cpus() {
+        let env = crate::testenv::Env::new("start-arm64-cpus");
+        let (mut vm, ..) = restored_vm(&env);
+        vm.config.cpus = 24;
+        let on = |cores| {
+            let cores = crate::create::HostCores {
+                performance: cores,
+                efficiency: 0,
+            };
+            crate::create::on_a_host_of(cores, cores.performance, 65536);
+            preflight(&vm, arm64_mac()).map_err(|e| e.to_string())
+        };
+        assert_eq!(on(16), Ok(()));
+        let e = on(32).unwrap_err();
+        assert!(e.contains("reims-ctl set t --cpus 16"), "{e}");
+    }
+
     /// An arm64 VM whose first boot made its Data volume and reset, which an older reims-ctl
     /// left for its finish by hand (its QEMU stopped in Ambrosia, then stopped), is
-    /// finished by its next start before QEMU runs: the restore's copies go, the start says so,
+    /// finished by its next start before QEMU runs: the restore's copies go, and what that boot's
+    /// kernel wrote to its console, the start says so,
     /// and it goes on to start the VM, here as far as Ambrosia's image, which the tests do not
     /// download.
     #[test]
@@ -9968,11 +10082,14 @@ mod tests {
         let env = crate::testenv::Env::new("first-boot-older");
         let (vm, t, n) = restored_vm(&env);
         testkit::boot_by_eacs(&vm.dir, &t, &n);
+        std::fs::create_dir_all(vm.logs_dir()).unwrap();
+        std::fs::write(vm.serial_log(), "that boot's console").unwrap();
         let mut said = Vec::new();
         let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
             said.push(s.to_string())
         })
         .unwrap_err();
+        assert!(!vm.serial_log().exists());
         assert_eq!(
             said,
             [
@@ -10152,7 +10269,7 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
             said[0].starts_with(
-                "macOS's first boot was cut short before it made its Data volume: the VM is back \
+                "macOS's first boot was cut short before its Data volume was ready: the VM is back \
                  as the restore left it for one more first boot (try 2 of 20), losing only what \
                  that boot wrote"
             ),
@@ -10203,7 +10320,7 @@ mod tests {
         let e = format!("{e:#}");
         assert!(
             e.contains(&format!(
-                "macOS's first boot was cut short before it made its Data volume, and {} holds no \
+                "macOS's first boot was cut short before its Data volume was ready, and {} holds no \
                  copy of the restored disk to start again from, which a restore keeps only where \
                  the file system makes clones: restore the VM again (reims-ctl delete t, then \
                  reims-ctl create t --ipsw)",
@@ -10220,6 +10337,67 @@ mod tests {
         }
         for c in [EACS_DISK, EACS_TRIES, EACS_AGAIN] {
             assert!(!vm.dir.join(c).exists(), "{c}");
+        }
+    }
+
+    /// Only a first boot that macOS's own reset ended is finished. One that was ended otherwise,
+    /// as macOS filled the Data volume it had just made, whose disk looks the same, starts again
+    /// from the restore's copies, which stay: a stop, the window's close, a signal, a kill or a
+    /// power cut, a reset from outside, a panic. A boot whose end no command saw is finished by the
+    /// line QEMU itself wrote, whatever the library wrote after it, and so is one whose log is gone.
+    #[test]
+    fn only_a_first_boot_that_macos_ended_itself_is_finished() {
+        use reims_restore::pipeline::{EACS_AUX, EACS_ISC, EACS_TRIES, testkit};
+        let reset = "2026-12-29T10:00:00Z qemu-system-aarch64: info: VM reset asked for: ";
+        let guest = format!("{reset}guest-reset\n");
+        let exit = "reims-vgpu: counts: rt-submit-barriers 5\n".repeat(4000);
+        let trace = |n: u32| Some(format!("qemu_system_shutdown_request reason={n}\n"));
+        for (how, lines, console, finished) in [
+            ("its reset", Some(guest.clone() + &exit), "Darwin\n", true),
+            ("a lost log", None, "", true),
+            ("a stop", trace(2), "", false),
+            ("the window's close", trace(5), "", false),
+            ("a signal", trace(4), "", false),
+            ("a kill or a power cut", Some(exit.clone()), "", false),
+            (
+                "another's reset",
+                Some(format!("{reset}host-qmp-system-reset\n")),
+                "",
+                false,
+            ),
+            (
+                "a panic",
+                Some(guest.clone()),
+                "panic(cpu 0 caller 0x1): why\n",
+                false,
+            ),
+        ] {
+            let env = crate::testenv::Env::new("first-boot-ends");
+            let (vm, t, n) = restored_vm(&env);
+            testkit::boot_by_eacs(&vm.dir, &t, &n);
+            std::fs::create_dir_all(vm.logs_dir()).unwrap();
+            std::fs::write(vm.serial_log(), console).unwrap();
+            if let Some(lines) = lines {
+                let head = "reims-ctl 0.1.0 started t at 2026-12-29 10:00:00 +0000\n#!/bin/sh\n\
+                            exec qemu-system-aarch64 \\\n  -trace qemu_system_shutdown_request\n\
+                            ----\n";
+                std::fs::write(vm.qemu_log(), format!("{head}{lines}")).unwrap();
+            }
+            let mut said = Vec::new();
+            let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
+                said.push(s.to_string())
+            })
+            .unwrap_err();
+            let e = format!("{e:#}");
+            assert!(e.starts_with("the tests download nothing"), "{how}: {e}");
+            let kept = [EACS_ISC, EACS_AUX].map(|f| vm.dir.join(f).exists());
+            assert_eq!(kept, [!finished; 2], "{how}: {said:?}");
+            assert_eq!(vm.dir.join(EACS_TRIES).exists(), !finished, "{how}");
+            let says = match finished {
+                true => crate::first_boot::FINISHED,
+                false => "macOS's first boot was cut short before its Data volume was ready",
+            };
+            assert!(said[0].starts_with(says), "{how}: {said:?}");
         }
     }
 

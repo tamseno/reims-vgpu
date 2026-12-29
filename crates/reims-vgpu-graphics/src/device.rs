@@ -303,6 +303,7 @@ use crate::display::{
     CursorImage, Mode, Scanout, ScanoutRoom, Screen, fixed_rate_mode, offered_modes_shaped_in,
 };
 use crate::ops::{RGFX_COMMAND_BUFFER_OPS_OFFSET, RgfxCommandBuffer, ends_in_ask};
+use crate::rate_log::{Chosen, Rate, RateLog};
 use crate::region::Region;
 use crate::ring::{Consumer, Message, Posted, Producer, RingAt, reached, sized};
 use crate::snapshot::{
@@ -2711,6 +2712,8 @@ pub(crate) struct Display {
     /// The screen's rate, in thousandths of a hertz, that the display's set rate
     /// ([`Screen::fixed_rate`]) was last logged lowered to; 0 while it is not lowered.
     pub(crate) lowered_mhz: AtomicU32,
+    /// What the log was last told of the rate it refreshes at.
+    pub(crate) rate_log: RateLog,
     /// It is plugged in: always, but on a device with a connected state ([`Shared::connect`]),
     /// where the host plugs it in and out ([`Device::set_connected`]).
     pub(crate) connected: AtomicBool,
@@ -3040,6 +3043,7 @@ impl Device {
                 screen,
                 state: Mutex::new(DisplayState::default()),
                 lowered_mhz: AtomicU32::new(0),
+                rate_log: RateLog::default(),
                 connected: AtomicBool::new(mask & (1 << i) != 0),
                 vblank_on: Arc::new(AtomicBool::new(false)),
                 #[cfg(windows)]
@@ -5909,23 +5913,22 @@ impl Shared {
     /// set (`SET_DISPLAY_RATE`) while the display offers a mode at it, the modes the guest was
     /// last told among them, and otherwise of its screen's mode ([`Screen::mode`]). A rate the
     /// display no longer offers (the window moved to a screen that lists it not) gives way to
-    /// the screen's at the refresh that finds the change.
+    /// the screen's at the refresh that finds the change. Once the guest set a rate, the log has
+    /// the one the display refreshes at, and each change of it ([`RateLog`]).
     fn refresh_timing(&self, display: &Display) -> RefreshTiming {
         let screen = display.screen.mode();
         let state = display.state.lock();
-        let offered = |rate: u32| {
-            (state.told.as_ref()).is_some_and(|told| told.iter().any(|m| m.refresh_mhz == rate))
+        let set = state.rate_mhz;
+        let offered = |rate: &u32| {
+            (state.told.as_ref()).is_some_and(|told| told.iter().any(|m| m.refresh_mhz == *rate))
         };
-        let mode = match state.rate_mhz {
-            Some(rate) if offered(rate) => Mode {
+        let rate = set.filter(offered).unwrap_or(screen.refresh_mhz);
+        let timing = RefreshTiming {
+            mode: Mode {
                 refresh_mhz: rate,
                 ..screen
             }
             .period_ns(),
-            _ => screen.period_ns(),
-        };
-        RefreshTiming {
-            mode,
             // RgfxFeatures.hpp: the desktop framebuffer takes display power,
             // the mobile display pipe takes cursor colour instead.
             #[cfg(windows)]
@@ -5938,7 +5941,38 @@ impl Shared {
             } else {
                 None
             },
+        };
+        // Use one state snapshot for both periods. Logging may ask the screen for its mode.
+        drop(state);
+        if let Some(set) = set
+            && display.rate_log.differs(rate, screen.refresh_mhz)
+        {
+            self.say_rate(display, rate, screen.refresh_mhz, set);
         }
+        timing
+    }
+
+    /// Tells the log that `display` refreshes at `at`, its screen's mode at `screen` and the rate
+    /// its guest set `set`, all in thousandths of a hertz ([`RateLog::say`]): once its screen's
+    /// modes are its own ([`Screen::settled`]).
+    fn say_rate(&self, display: &Display, at: u32, screen: u32, set: u32) {
+        if !display.screen.settled() {
+            return;
+        }
+        let id = (self.displays.iter())
+            .position(|d| std::ptr::eq(d, display))
+            .unwrap_or(0);
+        let chosen = match display.screen.fixed_rate() {
+            _ if at != set => Chosen::Neither(set),
+            Some(fixed) => Chosen::Settings(fixed),
+            None => Chosen::Guest,
+        };
+        let rate = Rate {
+            display: at,
+            screen: display.screen.host_rate(),
+            chosen,
+        };
+        display.rate_log.say(id, screen, &rate, now_ns());
     }
 
     #[cfg(test)]

@@ -332,10 +332,16 @@ workaround.
 
 On a Windows host, a USB audio interface, sound card or headset that you give a VM with
 `reims-ctl usb` can show up in macOS and then lose its sound within a moment, over and over, in every
-app. A user reported it with an interface used through UsbDk. We found and fixed one cause: while
-nothing else of the device was in use, QEMU picked up its finished sound only once a second. We
-haven't tried a real device on a Windows host, so its sound may still break up. On a Linux host, the
-one device that has played in our tests was made in software.
+app. A user reported it with an interface used through UsbDk. We found and fixed several causes in
+QEMU, which handled the sound too late. In our tests on a busy Windows computer, an interface made in
+software now plays, but its sound still breaks up, at times for seconds. We haven't tried a real
+device on a Windows host. On a Linux host, the one device that has played in our tests was made in
+software too.
+
+On a Windows host a sound also sometimes doesn't start at all: the app plays, and nothing comes out
+of the device. This happens on a computer with nothing else to do, too. macOS gives up on the device
+where it takes too long to answer as a sound starts, which it does while the processor runs at a low
+speed. Start the sound again; sometimes it takes several tries. We don't have a fix.
 
 If your device's sound breaks up, use it through Windows instead: take it back with `reims-ctl usb
 VM --remove DEVICE`, choose it as Windows' sound output, and play through the VM's own sound device.
@@ -1221,9 +1227,10 @@ without the GPU finishing any of it, we treat the GPU as stuck: the VM's window 
 stops, and reims-ctl shows `stopped: reims-vgpu: fatal: platform call the device's reset: the GPU
 had not run the work committed before the reset: ...`, with where QEMU's log is. A single piece of
 GPU work that runs longer than 30 seconds, on a driver that never stops it, ends the same way.
-The drivers we test stop hung work well before that (AMD's after 2 seconds, Intel's within 25),
-so this only happens on a GPU no driver recovered. Start the VM again. If it happens again, send
-us QEMU's log.
+The AMD and Intel drivers we test stop hung work well before that (AMD's after 2 seconds, Intel's
+within 25), so there this only happens on a GPU no driver recovered. On a Mac it may not be stopped
+at all: see "Graphics work that never ends isn't stopped", under "On a Mac". Start the VM again. If
+it happens again, send us QEMU's log.
 
 ## Updating your graphics driver while a VM runs can make heavy GPU work in it fail
 
@@ -1231,25 +1238,24 @@ A running VM keeps the graphics driver it started with. If you update the driver
 meantime, heavy GPU work that a program in the VM asks for the first time can fail. Once that has
 happened, `reims-ctl show` usually tells you: shut the VM down and start it again.
 
-## A write to a texture's memory can be lost in a rare case
+## A program's change to memory it shares with the GPU can be lost, in a very rare case
 
-On some hosts, making a texture over the guest's own memory copies that memory out and back: the
-GPU driver lays the texture out first, and we copy the bytes back over it. The copy takes well
-under 4 ms. A write the guest makes to those bytes in that time is lost, and a read may see other
-bytes, where a real Mac keeps the write and reads the guest's bytes. The guest's usual writes wait
-for the copy: a write under a lock of the surface for writing, the writes of the thread that made a
-texture over a buffer once the make returns, and `replaceRegion:` of a Managed texture. What still
-loses a write is another thread writing those bytes with no lock during the copy, or a device other
-than the CPU (another device's DMA) writing them then. A lock for reading waits for nothing, so a
-read under it during the copy may see other bytes. We have seen no app do any of these.
+A program can let the GPU use a part of its own memory. On some computers, a few bytes of that memory
+are written back a moment after they were read while this is set up. If another thread of the program
+changes the same bytes in just that moment, usually a few milliseconds, its change is lost. You could
+then see a wrong spot in a picture. We have seen no program run into it, and there is nothing you need
+to do. Where we can, the VM's CPUs stand still for that moment, so that nothing can be lost.
 
-| Host | Copies the memory out and back |
+| Your VM | Can a change be lost? |
 |---|---|
-| A Mac | each such texture |
-| Windows, with an integrated GPU | each such texture |
-| Linux, with an Intel integrated GPU | few: those over memory in more than 1,024 pieces, and all of them where you have no access to `/dev/udmabuf` |
-| Linux, with an AMD integrated GPU | none we have seen |
-| A discrete GPU | none |
+| On Linux with an AMD or NVIDIA graphics card, or AMD's integrated graphics | We have seen no case |
+| On Linux with Intel's integrated graphics | Only while a program makes a texture over memory in more than 1,024 pieces, which is rare, or over any memory if you have no access to `/dev/udmabuf` |
+| An Intel (x86-64) VM on Windows | No, its CPUs stand still. Only if your computer is so busy that they can't be stopped in time |
+| Any VM on a Mac | Yes, in rare cases, while a program makes a texture over its own memory: its CPUs aren't stopped there yet |
+| An Apple silicon VM on Windows | Yes, in rare cases, while a program gives memory to the GPU: its CPUs can't be stopped there |
+
+If you want to know whether it could have happened in your VM, look for `guest-not-held` or
+`guest-holds-ran-out` in QEMU's log.
 
 ## A shader can still reach memory an app freed, for a few seconds
 
@@ -1427,6 +1433,14 @@ use and stops. The prebuilt archive carries the driver. Building from source,
 `scripts/install-ctl.sh` installs Homebrew's `mesa` for you on macOS 26 and later, and tells you
 when your Mac's macOS is too old. We've booted arm64
 macOS 27.0.1 to its desktop this way on an M3 Max.
+
+### Graphics work that never ends isn't stopped
+
+If an app in the VM gives a Mac's GPU work that never ends, the VM's screen stands still, and the
+GPU stays fully busy, which can slow the Mac's other apps. Closing the VM doesn't stop the work: if
+it doesn't end by itself, restart the Mac. We've seen this once, on one Mac with Mesa 26.3.2, after
+Blender 5.3.1's 3D view was switched to Material Preview. For now, don't switch to Material Preview
+or Rendered in Blender 5.1 or later in a VM on a Mac.
 
 ### macOS may ask whether the VM can reach your local network
 

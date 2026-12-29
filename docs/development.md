@@ -229,14 +229,14 @@ If you package reims-ctl with a script in QEMU's place that runs the real QEMU b
 VM brought back from a suspend starts through that script again, which must then pass the arguments it
 gets on unchanged: with others, reims-ctl starts the real QEMU itself.
 
-On x86-64 Linux, where TCG emulates the CPU of an arm64 VM, `reims-ctl` asks that QEMU for its
+On an x86-64 host, where TCG emulates the CPU of an arm64 VM, `reims-ctl` asks that QEMU for its
 accelerators (`-accel help`). One that QEMU itself doesn't have is asked whether it can run the VM's
 macOS on this computer: `qemu-system-aarch64 -machine none -nodefaults -display none -accel
 NAME,check=27.3` says so in one sentence and ends with 0. With any other exit code, or without a
 `check` option, the VM runs on TCG, and a start and `reims-ctl show` give the sentence. A VM
 that was suspended comes back on what it ran on. `crates/reims-ctl/src/engine.rs` decides all of it.
 That accelerator is Rootstock's: `scripts/install-ctl.sh` configures QEMU with it where QEMU's source
-has it, and puts the monitor of the release that `crates/reims-ctl/src/rootstock.rs` names beside it.
+has it for the host's system, Linux or Windows, and puts the monitor of the release that `crates/reims-ctl/src/rootstock.rs` names beside it.
 That is always a published release of Rootstock's, never a commit, and
 `scripts/internal/rootstock_pin.py` moves it to the newest, once a day at most. It checks the archive
 against the release's `SHA256SUMS`, and that its monitor speaks the version of `vendor/qemu`'s half,
@@ -433,7 +433,8 @@ nightly:
   scanout (`spice_qxl_gl_scanout2`), which only `-spice gl=on` reaches and reims-ctl never passes,
   and polls libslirp's sockets through 4.8's calls by file descriptor, which 4.9's calls by socket
   replace (`net/slirp.c`): on Linux, a socket is its file descriptor.
-- The x86-64 Linux archive and Reims OS's package have Rootstock's monitor in
+- The x86-64 Linux archive, Reims OS's package, and the Windows archive once `vendor/qemu` has
+  Rootstock's accelerator for Windows, have Rootstock's monitor in
   `qemu/share/qemu/rootstock.bin`, and its licence texts beside it in `rootstock/`. An install goes on
   without them where Rootstock's release can't be downloaded. The packing tries the download for five
   minutes more, then stops, and it stops where the monitor and QEMU don't go together (`release.sh`'s
@@ -783,6 +784,11 @@ and give it to each cargo command, after the subcommand: `cargo nextest run -p r
 uncommitted edits among them. `Cargo.lock` stays as committed, unless the checkout's own
 dependencies differ from the pin's. `cargo xtask` runs its cargo steps on the pin, so a change that
 needs the newer metal2vulkan is checked and lands after the pin has moved.
+
+The shader cache's key holds metal2vulkan's `SEMANTICS_VERSION` and none of its code, so a changed
+copy that keeps the version reads shaders of the code before the change. The tests on a local copy
+therefore keep a cache beside each test program, new with each build; a QEMU linked with one takes
+the user's own (`~/.cache/reims-vgpu-rt`), so run it with `HOME` set to an empty directory.
 
 #### Building through kache
 

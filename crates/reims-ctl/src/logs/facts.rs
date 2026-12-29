@@ -17,8 +17,9 @@
 //!   gigabytes free where a program asks for a huge page there is none of and `defrag` has that wake
 //!   the reclaim (`defer+madvise`, which some distributions set);
 //! - **processors** ([`processors`]), on a Linux host: whether other programs keep the host's
-//!   processors from the guest's, which stutters while they wait, and QEMU's nice value, which some
-//!   distributions raise by a rule of their own;
+//!   processors from the guest's, which stutters while they wait, QEMU's nice value, which some
+//!   distributions raise by a rule of their own, and what sets the processors' frequency and how
+//!   far it favours power over speed, plugged in or on battery ([`power`]);
 //! - **the VM's disk** ([`disk`]), on a Linux host: which file system its image is on, as each writes
 //!   and flushes in its own way, and a network drive's waits are the network's.
 //!
@@ -402,10 +403,106 @@ pub(super) fn swapped(root: &Path, pid: i32) -> String {
     told
 }
 
+/// What sets the frequency of the host's processors, by the kernel under `root`: their driver,
+/// their governor and, where the driver takes one, their preference between power and speed, each
+/// value once, with how many processors have it where they differ; and whether the host runs on its
+/// battery ([`supplied`]). No supply is named.
+fn power(root: &Path) -> String {
+    let under = |dir: &str| {
+        let entries = std::fs::read_dir(root.join(dir));
+        (entries.into_iter().flatten().flatten()).map(|entry| entry.path())
+    };
+    let read = |file: &Path| std::fs::read_to_string(file).ok();
+    let numbered = |path: &Path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        (name.and_then(|name| name.strip_prefix("cpu")))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let cpus: Vec<_> = under("sys/devices/system/cpu")
+        .filter(|path| numbered(path))
+        .collect();
+    let set = |file: &str| {
+        let mut values = std::collections::BTreeMap::<String, usize>::new();
+        for cpu in &cpus {
+            if let Some(value) = read(&cpu.join("cpufreq").join(file)) {
+                *values.entry(value.trim().to_owned()).or_default() += 1;
+            }
+        }
+        match values.len() {
+            0 => None,
+            1 => values.into_keys().next(),
+            _ => {
+                let each = values.iter().map(|(value, n)| format!("{value} on {n}"));
+                Some(each.collect::<Vec<_>>().join(", "))
+            }
+        }
+    };
+    let mut told = format!(
+        "frequency: driver {}, governor {}",
+        set("scaling_driver").unwrap_or("not said".to_owned()),
+        set("scaling_governor").unwrap_or("not said".to_owned())
+    );
+    if let Some(preference) = set("energy_performance_preference") {
+        told += &format!(", preference {preference}");
+    }
+    told + "\npower: " + supplied(root)
+}
+
+/// Whether the host runs on its battery, by the kernel under `root`, in words. Its battery says so
+/// where it has one: a laptop that takes its power over USB-C can have a supply of type `Mains`
+/// that is not in use. Where no battery says, a supply that is online does. A battery or a supply
+/// of scope `Device` is a mouse's or another device's, and not the host's.
+fn supplied(root: &Path) -> &'static str {
+    let supplies = std::fs::read_dir(root.join("sys/class/power_supply"));
+    let (mut discharging, mut powered, mut online) = (false, false, false);
+    for supply in supplies.into_iter().flatten().flatten() {
+        let read = |file: &str| {
+            let said = std::fs::read_to_string(supply.path().join(file)).unwrap_or_default();
+            said.trim().to_owned()
+        };
+        if read("scope") == "Device" {
+            continue;
+        }
+        match read("type").as_str() {
+            "Battery" => match read("status").as_str() {
+                "Discharging" => discharging = true,
+                "Charging" | "Full" | "Not charging" => powered = true,
+                _ => {}
+            },
+            kind if kind == "Mains" || kind.starts_with("USB") => {
+                online |= !matches!(read("online").as_str(), "" | "0");
+            }
+            _ => {}
+        }
+    }
+    if discharging {
+        "on battery"
+    } else if powered || online {
+        "plugged in"
+    } else {
+        "not said"
+    }
+}
+
+/// Whether a thread of QEMU's named `name` runs a processor of the guest's: `CPU <n>/` and what
+/// runs it, `KVM`, `TCG` or `RS` (Rootstock).
+fn runs_a_processor(name: &str) -> bool {
+    let number = name.strip_prefix("CPU ").and_then(|s| s.split_once('/'));
+    number.is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The name of the one thread TCG runs all of the guest's processors in, where it does not give
+/// each its own.
+const ALL_PROCESSORS: &str = "ALL CPUs/TCG";
+
+/// How the names of Rootstock's own threads begin, which run none of the guest's processors.
+const ROOTSTOCK_S_OWN: &str = "rootstock-";
+
 /// How far the host's processors are in demand, by the kernel under `root` (the share of the last
-/// 10, 60 and 300 s in which a program waited for one, and the load), and of the running QEMU `pid`
-/// its nice value and how long the guest's processors ran and waited for one of the host's since
-/// the VM started.
+/// 10, 60 and 300 s in which a program waited for one, and the load), what sets their frequency
+/// ([`power`]), and of the running QEMU `pid` its nice value and how long the guest's processors
+/// ran and waited for one of the host's since the VM started, with how long Rootstock's own
+/// threads ran, which translate the guest's code and keep it, where it runs the guest.
 pub(super) fn processors(root: &Path, pid: Option<i32>) -> String {
     let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap_or_default();
     let pressure = read("proc/pressure/cpu");
@@ -415,7 +512,11 @@ pub(super) fn processors(root: &Path, pid: Option<i32>) -> String {
         .unwrap_or("not counted");
     let load = read("proc/loadavg");
     let load: Vec<&str> = load.split_whitespace().take(3).collect();
-    let mut told = format!("pressure: {pressure}\nload: {}", load.join(" "));
+    let mut told = format!(
+        "pressure: {pressure}\nload: {}\n{}",
+        load.join(" "),
+        power(root)
+    );
     let Some(pid) = pid else {
         return told;
     };
@@ -424,24 +525,44 @@ pub(super) fn processors(root: &Path, pid: Option<i32>) -> String {
     let stat = read(&format!("proc/{pid}/stat"));
     let nice = (stat.rsplit_once(')')).and_then(|(_, rest)| rest.split_whitespace().nth(16));
     let tasks = std::fs::read_dir(root.join(format!("proc/{pid}/task")));
-    let guests: Vec<[u64; 2]> = (tasks.into_iter().flatten().flatten())
-        .map(|task| format!("proc/{pid}/task/{}", task.file_name().display()))
-        .filter(|task| read(&format!("{task}/comm")).trim_end().ends_with("/KVM"))
-        .filter_map(|task| {
-            let times = read(&format!("{task}/schedstat"));
-            let mut times = times.split_whitespace().map(|ns| ns.parse::<u64>().ok());
-            Some([times.next()??, times.next()??])
-        })
-        .collect();
+    let mut in_one = false;
+    let mut guests: Vec<[u64; 2]> = Vec::new();
+    let mut own: Option<u64> = None;
+    for task in tasks.into_iter().flatten().flatten() {
+        let task = format!("proc/{pid}/task/{}", task.file_name().display());
+        let name = read(&format!("{task}/comm"));
+        let all = name.trim_end() == ALL_PROCESSORS;
+        let is_own = name.starts_with(ROOTSTOCK_S_OWN);
+        if !all && !is_own && !runs_a_processor(&name) {
+            continue;
+        }
+        let times = read(&format!("{task}/schedstat"));
+        let mut times = times.split_whitespace().map(|ns| ns.parse::<u64>().ok());
+        if let (Some(Some(ran)), Some(Some(waited))) = (times.next(), times.next()) {
+            if is_own {
+                own = Some(own.unwrap_or(0) + ran);
+                continue;
+            }
+            in_one |= all;
+            guests.push([ran, waited]);
+        }
+    }
     let seconds = |i: usize| guests.iter().map(|times| times[i]).sum::<u64>() / 1_000_000_000;
     told += &format!("\nQEMU: nice {}", nice.unwrap_or("not said"));
     if !guests.is_empty() {
+        let whose = if in_one {
+            "the one thread of all the guest's processors".to_owned()
+        } else {
+            format!("the guest's {} processors", guests.len())
+        };
         told += &format!(
-            "; the guest's {} processors ran {} s and waited {} s for one of the host's",
-            guests.len(),
+            "; {whose} ran {} s and waited {} s for one of the host's",
             seconds(0),
             seconds(1)
         );
+    }
+    if let Some(ran) = own {
+        told += &format!("; Rootstock's own threads ran {} s", ran / 1_000_000_000);
     }
     told
 }
@@ -597,14 +718,20 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, text).unwrap();
         };
-        assert_eq!(processors(&env.root, None), "pressure: not counted\nload: ");
+        let unsaid = "frequency: driver not said, governor not said\npower: not said";
+        assert_eq!(
+            processors(&env.root, None),
+            format!("pressure: not counted\nload: \n{unsaid}")
+        );
         write(
             "proc/pressure/cpu",
             "some avg10=39.35 avg60=25.00 avg300=15.67 total=148125251090\n\
              full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
         );
         write("proc/loadavg", "39.64 31.89 35.71 26/1707 2044391\n");
-        let host = "pressure: avg10=39.35 avg60=25.00 avg300=15.67\nload: 39.64 31.89 35.71";
+        let host = format!(
+            "pressure: avg10=39.35 avg60=25.00 avg300=15.67\nload: 39.64 31.89 35.71\n{unsaid}"
+        );
         assert_eq!(processors(&env.root, None), host);
         write(
             "proc/7/stat",
@@ -628,6 +755,140 @@ mod tests {
                  of the host's"
             )
         );
+        // An emulated guest's have the same names but for what runs them.
+        let ran = "; the guest's 2 processors ran 1520 s and waited 71 s for one of the host's";
+        for by in ["TCG", "RS"] {
+            for (task, n) in [(8, 0), (9, 1)] {
+                write(
+                    &format!("proc/7/task/{task}/comm"),
+                    &format!("CPU {n}/{by}\n"),
+                );
+            }
+            let told = processors(&env.root, Some(7));
+            assert!(told.ends_with(ran), "{told}");
+        }
+        // Rootstock's own threads are none of the guest's processors, and are told together.
+        for (task, name) in [
+            (10, "rootstock-store"),
+            (11, "rootstock-ahead"),
+            (12, "log-later"),
+        ] {
+            write(&format!("proc/7/task/{task}/comm"), &format!("{name}\n"));
+            write(
+                &format!("proc/7/task/{task}/schedstat"),
+                "2600000000 900000000 5\n",
+            );
+        }
+        let told = processors(&env.root, Some(7));
+        let own = "; Rootstock's own threads ran 5 s";
+        assert!(told.ends_with(&format!("{ran}{own}")), "{told}");
+        for task in [10, 11] {
+            write(&format!("proc/7/task/{task}/comm"), "IO iothread\n");
+        }
+        // One thread of TCG's runs them all, where it doesn't give each its own.
+        write("proc/7/task/8/comm", "ALL CPUs/TCG\n");
+        write("proc/7/task/9/comm", "CPU throttle\n");
+        let told = processors(&env.root, Some(7));
+        let ran = "; the one thread of all the guest's processors ran 1500 s and waited 60 s for \
+                   one of the host's";
+        assert!(told.ends_with(ran), "{told}");
+    }
+
+    /// What sets the host's processors' frequency is told once each, with how many have it where
+    /// they differ.
+    #[test]
+    fn what_sets_the_processors_frequency_is_told_once() {
+        let env = crate::testenv::Env::new("facts-power");
+        let write = |file: &str, text: &str| {
+            let file = env.root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, format!("{text}\n")).unwrap();
+        };
+        let set = |cpu: u32, file: &str, value: &str| {
+            write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cpufreq/{file}"),
+                value,
+            );
+        };
+        for cpu in 0..12 {
+            set(cpu, "scaling_driver", "acpi-cpufreq");
+            set(cpu, "scaling_governor", "schedutil");
+        }
+        // Not processors.
+        write("sys/devices/system/cpu/cpufreq/scaling_driver", "no");
+        write(
+            "sys/devices/system/cpu/cpuidle/cpufreq/scaling_driver",
+            "no",
+        );
+        let same = "frequency: driver acpi-cpufreq, governor schedutil\npower: not said";
+        assert_eq!(power(&env.root), same);
+
+        for cpu in 0..12 {
+            let governor = if cpu < 4 { "performance" } else { "powersave" };
+            set(cpu, "scaling_governor", governor);
+            set(cpu, "energy_performance_preference", "balance_power");
+        }
+        let differ = "frequency: driver acpi-cpufreq, governor performance on 4, powersave on 8, \
+                      preference balance_power\npower: not said";
+        assert_eq!(power(&env.root), differ);
+    }
+
+    /// The host's battery says whether the host runs on it, before a supply that is online or not:
+    /// a laptop charged over USB-C has power, though its supply of type `Mains` is not in use. A
+    /// mouse's battery says nothing of the host, and without a battery's word an online supply does.
+    #[test]
+    fn a_laptop_charged_over_usb_c_is_plugged_in_and_a_mouse_s_battery_is_not_its_own() {
+        let env = crate::testenv::Env::new("facts-supplies");
+        let told = |supplies: &[(&str, &[(&str, &str)])]| {
+            let all = env.root.join("sys/class/power_supply");
+            let _ = std::fs::remove_dir_all(&all);
+            for (name, files) in supplies {
+                std::fs::create_dir_all(all.join(name)).unwrap();
+                for (file, text) in *files {
+                    std::fs::write(all.join(name).join(file), format!("{text}\n")).unwrap();
+                }
+            }
+            supplied(&env.root)
+        };
+        let battery = |status| [("type", "Battery"), ("scope", "System"), ("status", status)];
+        let plain = |status| [("type", "Battery"), ("status", status)];
+        let mouse = [
+            ("type", "Battery"),
+            ("scope", "Device"),
+            ("status", "Discharging"),
+            ("online", "1"),
+        ];
+        let (unused, used) = (
+            [("type", "Mains"), ("online", "0")],
+            [("type", "Mains"), ("online", "1")],
+        );
+        let usb_c = [("type", "USB"), ("scope", "System"), ("online", "1")];
+        for (status, want) in [
+            ("Charging", "plugged in"),
+            ("Full", "plugged in"),
+            ("Not charging", "plugged in"),
+            ("Discharging", "on battery"),
+        ] {
+            assert_eq!(told(&[("AC", &unused), ("BAT0", &battery(status))]), want);
+            assert_eq!(told(&[("AC", &used), ("BAT0", &plain(status))]), want);
+        }
+        let (idle, in_use) = (battery("Not charging"), plain("Discharging"));
+        assert_eq!(told(&[("BAT0", &idle), ("BAT1", &in_use)]), "on battery");
+        let port = ("ucsi-source-psy-1", &usb_c[..]);
+        assert_eq!(told(&[("AC", &unused), port]), "plugged in");
+        assert_eq!(told(&[port, ("BAT0", &plain("Unknown"))]), "plugged in");
+        assert_eq!(
+            told(&[("AC", &used), ("hidpp_battery_0", &mouse)]),
+            "plugged in"
+        );
+        for none in [
+            &[("hidpp_battery_0", &mouse[..])][..],
+            &[("AC", &unused[..])],
+            &[("BAT0", &plain("Unknown")[..])],
+            &[],
+        ] {
+            assert_eq!(told(none), "not said");
+        }
     }
 
     /// A guest that freezes as its memory is read back from the drive shows it in the report: what
