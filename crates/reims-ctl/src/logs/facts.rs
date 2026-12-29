@@ -9,6 +9,9 @@
 //!   arguments give it, which their addresses there don't tell. QEMU maps the VM's whole memory for
 //!   them, the GPU's memory that reims-vgpu lends the guest among it, so what they are, their IOMMU
 //!   group and how much memory QEMU may lock decide whether it can;
+//! - **the processor** ([`processor`]), on a Linux host: which one it is to the last digit, its
+//!   microcode, what it can do and which of its cores are of which kind, as what runs an arm64 VM on
+//!   an x86-64 host goes by all of them;
 //! - **memory** ([`memory`]), on a Linux host: whether Linux takes files out of memory, whose next
 //!   read then waits for the disk and a VM with it. Linux does so where memory is short, and with
 //!   gigabytes free where a program asks for a huge page there is none of and `defrag` has that wake
@@ -299,6 +302,106 @@ pub(super) fn memory(root: &Path) -> String {
     )
 }
 
+/// What /proc/cpuinfo says of a processor that a report has: x86-64's lines, then arm64's.
+const PROCESSOR: [&str; 14] = [
+    "vendor_id",
+    "cpu family",
+    "model",
+    "model name",
+    "stepping",
+    "microcode",
+    "flags",
+    "vmx flags",
+    "Features",
+    "CPU implementer",
+    "CPU architecture",
+    "CPU variant",
+    "CPU part",
+    "CPU revision",
+];
+
+/// The host's processor, by the kernel under `root`: what it is ([`PROCESSOR`]) by its first core,
+/// how many threads it runs, which of them are of which kind where the kernel tells the kinds apart,
+/// and the host's memory.
+pub(super) fn processor(root: &Path) -> String {
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap_or_default();
+    let info = read("proc/cpuinfo");
+    let is = |line: &str, key: &str| line.split(':').next().is_some_and(|k| k.trim() == key);
+    let mut told: Vec<String> = (info.lines().take_while(|l| !l.trim().is_empty()))
+        .filter(|l| PROCESSOR.iter().any(|key| is(l, key)))
+        .map(|l| l.replace('\t', ""))
+        .collect();
+    let threads = info.lines().filter(|l| is(l, "processor")).count();
+    told.push(format!("threads: {threads}"));
+    for (kind, dir) in [
+        ("performance", "cpu_core"),
+        ("efficiency", "cpu_atom"),
+        ("low-power efficiency", "cpu_lowpower"),
+    ] {
+        let cpus = read(&format!("sys/devices/{dir}/cpus"));
+        if !cpus.trim().is_empty() {
+            told.push(format!("{kind} threads: {}", cpus.trim()));
+        }
+    }
+    let memory = read("proc/meminfo");
+    told.extend(memory.lines().find(|l| is(l, "MemTotal")).map(String::from));
+    told.join("\n")
+}
+
+/// How much of the running QEMU `pid`'s memory the kernel under `root` has moved to swap, and how
+/// often QEMU waited for a page to be read from a drive since the VM started: what tells a guest
+/// that freezes as its memory comes back from the drive from one that freezes for another reason.
+/// The cgroup's part is of QEMU's own systemd scope, or says that it has none.
+///
+/// The guest's RAM is a shared memfd. Measured on Linux 7.3.1 with 256 MiB of one paged out:
+/// `Swap` of smaps_rollup and the scope's memory.swap.current are 256 MiB, and `VmSwap` of status
+/// and `SwapPss` are 0. Reading smaps_rollup takes 31 ms with 4 GiB resident in 4 KiB pages.
+pub(super) fn swapped(root: &Path, pid: i32) -> String {
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).ok();
+    let mapped = read(&format!("proc/{pid}/smaps_rollup")).unwrap_or_default();
+    let swap = (mapped.lines())
+        .find_map(|line| line.strip_prefix("Swap:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok());
+    let swap = swap.map_or("not said".to_owned(), |kib| format!("{} MiB", kib / 1024));
+    // As in `processors`: field 12 of stat, the major faults, is the tenth after the name.
+    let stat = read(&format!("proc/{pid}/stat")).unwrap_or_default();
+    let faults = (stat.rsplit_once(')')).and_then(|(_, rest)| rest.split_whitespace().nth(9));
+    let mut told = format!(
+        "QEMU: {swap} in swap, {} major faults",
+        faults.unwrap_or("unknown")
+    );
+    let cgroup = read(&format!("proc/{pid}/cgroup")).unwrap_or_default();
+    let scope = (cgroup.lines())
+        .find_map(|line| line.strip_prefix("0::/"))
+        .filter(|path| path.ends_with(".scope") && path.contains("/reims-ctl-"));
+    let Some(scope) = scope else {
+        return told + "\nno systemd scope of its own";
+    };
+    // Bytes, or the word max, as the kernel gives them.
+    let of_scope = |file: &str| read(&format!("sys/fs/cgroup/{scope}/{file}"));
+    for file in [
+        "memory.current",
+        "memory.swap.current",
+        "memory.swap.peak",
+        "memory.swap.max",
+        "memory.events",
+        "memory.pressure",
+    ] {
+        let said = of_scope(file).unwrap_or("not counted".to_owned());
+        let said: Vec<&str> = said.lines().collect();
+        told += &format!("\n{file}: {}", said.join(", "));
+    }
+    // Pages read from swap and written to it, and the faults that waited for a drive.
+    let stat = of_scope("memory.stat").unwrap_or_default();
+    for counter in ["pswpin", "pswpout", "pgmajfault"] {
+        let said = (stat.lines())
+            .filter_map(|line| line.split_once(' '))
+            .find_map(|(name, n)| (name == counter).then_some(n));
+        told += &format!("\n{counter}: {}", said.unwrap_or("not counted"));
+    }
+    told
+}
+
 /// How far the host's processors are in demand, by the kernel under `root` (the share of the last
 /// 10, 60 and 300 s in which a program waited for one, and the load), and of the running QEMU `pid`
 /// its nice value and how long the guest's processors ran and waited for one of the host's since
@@ -363,6 +466,35 @@ pub(super) fn disk(file_system: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The processor is told to its microcode and flags, once, with how many threads it runs and
+    /// which are of which kind.
+    #[test]
+    fn a_processor_is_told_once_with_its_kinds_of_cores() {
+        let env = crate::testenv::Env::new("report-processor");
+        let put = |file: &str, text: &str| {
+            let at = env.root.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        };
+        let core = |n: u32| {
+            format!(
+                "processor\t: {n}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 186\n\
+                 model name\t: A CPU\nstepping\t: 2\nmicrocode\t: 0x6134\ncpu MHz\t\t: 3280.1\n\
+                 flags\t\t: fpu waitpkg\nvmx flags\t: ept\n\n"
+            )
+        };
+        put("proc/cpuinfo", &(core(0) + &core(1) + &core(2)));
+        put("proc/meminfo", "MemTotal:       31810 kB\nMemFree:  1 kB\n");
+        let cpu = "vendor_id: GenuineIntel\ncpu family: 6\nmodel: 186\nmodel name: A CPU\n\
+                   stepping: 2\nmicrocode: 0x6134\nflags: fpu waitpkg\nvmx flags: ept\nthreads: 3\n";
+        let memory = "MemTotal:       31810 kB";
+        assert_eq!(processor(&env.root), format!("{cpu}{memory}"));
+        put("sys/devices/cpu_core/cpus", "0-1\n");
+        put("sys/devices/cpu_atom/cpus", "2\n");
+        let kinds = "performance threads: 0-1\nefficiency threads: 2\n";
+        assert_eq!(processor(&env.root), format!("{cpu}{kinds}{memory}"));
+    }
 
     #[test]
     fn a_name_server_is_told_by_its_kind_and_never_its_address() {
@@ -494,6 +626,70 @@ mod tests {
             format!(
                 "{host}\nQEMU: nice 9; the guest's 2 processors ran 1520 s and waited 71 s for one \
                  of the host's"
+            )
+        );
+    }
+
+    /// A guest that freezes as its memory is read back from the drive shows it in the report: what
+    /// QEMU has in swap, its major faults, and what its own scope counted. The guest's RAM is shared
+    /// memory, which status and `SwapPss` leave out. The scope's path, with the VM's name, stays out.
+    #[test]
+    fn what_a_vm_has_in_swap_is_told_with_its_waits_for_the_drive() {
+        let env = crate::testenv::Env::new("facts-swapped");
+        let write = |file: &str, text: &str| {
+            let file = env.root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        assert_eq!(
+            swapped(&env.root, 7),
+            "QEMU: not said in swap, unknown major faults\nno systemd scope of its own"
+        );
+        write(
+            "proc/7/status",
+            "Name:\tqemu\nVmRSS:\t 8192 kB\nVmSwap:\t 0 kB\n",
+        );
+        write(
+            "proc/7/smaps_rollup",
+            "5581-7ffd ---p 00000000 00:00 0    [rollup]\nRss:     8192 kB\n\
+             Swap:            3145728 kB\nSwapPss:               0 kB\n",
+        );
+        write(
+            "proc/7/stat",
+            "7 (qemu (a) b) S 1 7 7 0 -1 4194560 900 0 51234 0 5 6 0 0 29 9 40 0 100 200 300\n",
+        );
+        let qemu = "QEMU: 3072 MiB in swap, 51234 major faults";
+        // Started without a scope, QEMU is in its caller's, whose counts are not the VM's.
+        write("proc/7/cgroup", "0::/user.slice/session-3.scope\n");
+        assert_eq!(
+            swapped(&env.root, 7),
+            format!("{qemu}\nno systemd scope of its own")
+        );
+        let scope = "user.slice/app.slice/reims-ctl-kv-26.scope";
+        write("proc/7/cgroup", &format!("0::/{scope}\n"));
+        for (file, text) in [
+            ("memory.current", "9000000000\n"),
+            ("memory.swap.current", "3221225472\n"),
+            ("memory.swap.max", "max\n"),
+            ("memory.events", "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n"),
+            ("memory.stat", "anon 5\npswpin 700\npgmajfault 51240\n"),
+            (
+                "memory.pressure",
+                "some avg10=1.00 avg60=2.00 avg300=3.00 total=4\n\
+                 full avg10=0.00 avg60=1.00 avg300=2.00 total=3\n",
+            ),
+        ] {
+            write(&format!("sys/fs/cgroup/{scope}/{file}"), text);
+        }
+        assert_eq!(
+            swapped(&env.root, 7),
+            format!(
+                "{qemu}\nmemory.current: 9000000000\nmemory.swap.current: 3221225472\n\
+                 memory.swap.peak: not counted\nmemory.swap.max: max\n\
+                 memory.events: low 0, high 0, max 0, oom 0, oom_kill 0\n\
+                 memory.pressure: some avg10=1.00 avg60=2.00 avg300=3.00 total=4, \
+                 full avg10=0.00 avg60=1.00 avg300=2.00 total=3\n\
+                 pswpin: 700\npswpout: not counted\npgmajfault: 51240"
             )
         );
     }

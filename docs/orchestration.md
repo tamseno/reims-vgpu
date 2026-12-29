@@ -25,8 +25,9 @@ starts none.
   where the first ends red.
 - **One frozen tip.** The script rebases the lanes on origin's `development`
   and freezes that tip: no lane and no fix joins it afterwards.
-- **Cheap checks first.** The lints and rustdoc run before anything long
-  starts. One red there, or the first red after them, ends the landing.
+- **Cheap checks first.** The lints, and the tests of the modules of reims-ctl
+  that changed, run before anything long starts. One red there, or the first red
+  after them, ends the landing.
 - **Green lands by itself.** With `--push` the script moves origin's
   `development` and `master` to the tip as the last check passes, and the main
   checkout's `development` after them. No person's word stands between.
@@ -63,7 +64,11 @@ starts none.
 - **The disk is tidied after each push.** `land.py` runs
   `scripts/internal/tidy_disk.py`, which removes what is ours and over: cargo's
   checkouts of metal2vulkan that nothing names, our potluck workspaces whose
-  hold is over, and the worktrees of ended landings. Its last line says how
+  hold is over, the worktrees of landings that were killed (any other removes
+  its own as it ends), and landings' logs after three days. `target/land` is
+  `land.py`'s alone and no lane works there: only a tree that is as `land.py`
+  left it, and that no process works in, is removed, and any other worktree
+  there is told as `DISK`. Its last line says how
   much is left. One that starts with `DISK` is acted on at once: find what grew
   and remove its cause. `--dry-run` lists what it would remove, and
   `git config land.scratch DIRECTORY` names the lanes' scratch directory for it

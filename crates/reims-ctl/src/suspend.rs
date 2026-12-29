@@ -127,6 +127,16 @@ const START_AGAIN: &str = "Shut macOS down in it once and start it again, then s
 /// writes or reads the GPU's memory, gigabytes of it on a slow disk.
 pub(crate) const QMP_WAIT: Duration = Duration::from_secs(900);
 
+/// How long QEMU has to answer a suspend outside the save itself, but for [`STOP_WAIT`]: it only
+/// looks something up there, or lets the guest go on. The device's own waits, for the GPU's work and
+/// the pipelines under way, are `migrate`'s, in the save. One that takes longer hangs, as where one of
+/// the VM's CPUs stops answering it, and [`QMP_WAIT`] at each step would keep the suspend for an hour.
+const STANDS_WAIT: Duration = Duration::from_secs(60);
+
+/// How long QEMU has to stop the VM for a save: it answers once the disks have ended the guest's
+/// writes and hold what the host kept of them in memory, which can be gigabytes, on a slow drive.
+const STOP_WAIT: Duration = Duration::from_secs(300);
+
 /// How often a save or a load asks QEMU how it stands.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -145,9 +155,13 @@ const PASSING: Duration = Duration::from_secs(10);
 /// The pause between two of its tries, while the guest runs on.
 const PASSING_LOOK: Duration = Duration::from_millis(500);
 
-/// What the device's refusals that pass by themselves say: an app's textures over a surface it is
-/// letting go of, and a library still being sent.
+/// What refusals that pass by themselves say: the device's, for an app's textures over a surface it
+/// is letting go of and a library still being sent, and [`TOO_LATE`]'s.
 const CAN_PASS: &str = "again in a moment";
+
+/// What QEMU says of a save of a VM on Rootstock where a virtual CPU did not stand still in time,
+/// before and after words of its own.
+const TOO_LATE: &str = "has not come to a stop";
 
 /// How long a suspend that a forced stop gave up waits to see the stop end QEMU: longer than the
 /// stop's own waits ([`runtime::stop`]).
@@ -714,7 +728,7 @@ fn stand(
     let held = crate::hold::of(vm, "suspending it")?;
     let under_way = Lock::new(vm)?;
 
-    let mut q = Qmp::connect(&vm.qmp_socket(), QMP_WAIT)?;
+    let mut q = Qmp::connect(&vm.qmp_socket(), STANDS_WAIT)?;
     if migrating(&mut q)? {
         bail!("{name} is being suspended already");
     }
@@ -816,7 +830,7 @@ fn unsaved_cpu(vm: &Vm, host: Host) -> Option<&'static str> {
         Profile::Q35X86_64 => "runs without KVM, which a suspend needs",
         Profile::VmappleArm64 => {
             "runs on this computer's own arm64 CPU, and in this version an arm64 VM can be \
-             suspended only on an x86-64 computer, which emulates its CPU"
+             suspended only on an x86-64 computer"
         }
     })
 }
@@ -1129,12 +1143,19 @@ fn migrating(q: &mut Qmp) -> Result<bool> {
 }
 
 /// Why QEMU did not save or load the VM `name`, from `query-migrate`'s answer `s`: the graphics
-/// device's own words, without QEMU's before them, where it is the device that refused.
+/// device's own words, without QEMU's before them, where it is the device that refused, and what to
+/// do where a virtual CPU was too late ([`TOO_LATE`]). One that is only slow makes it at a second
+/// try, and one that hangs at none.
 fn reason(s: &serde_json::Value, name: &str) -> String {
-    device_s(
-        s["error-desc"].as_str().unwrap_or("QEMU gave no reason"),
-        name,
-    )
+    let said = s["error-desc"].as_str().unwrap_or("QEMU gave no reason");
+    if said.contains(TOO_LATE) {
+        return format!(
+            "one of its processors did not stop in time, as can happen while this computer is \
+             short of memory. Suspend {name} again in a moment; if that keeps failing, shut macOS \
+             down in it and start it again"
+        );
+    }
+    device_s(said, name)
 }
 
 /// `said`, or what the graphics device said in it, of the VM `name`.
@@ -1211,11 +1232,14 @@ fn save(
     progress(SAVING);
     let part = vm.dir.join(PART);
     // Where `stop`'s answer is lost, the guest can stand still all the same.
-    let saved = (q.execute("stop", None))
-        .and_then(|_| save_stopped(q, vm, &part, record, progress, cancel));
+    let saved = (q.answers_within(STOP_WAIT))
+        .and_then(|()| q.execute("stop", None))
+        .and_then(|_| q.answers_within(QMP_WAIT))
+        .and_then(|()| save_stopped(q, vm, &part, record, progress, cancel));
     let Err(why) = saved else {
         return Ok(());
     };
+    let _ = q.answers_within(STANDS_WAIT);
     let given_up = part.join(GIVE_UP).exists();
     let _ = steps::remove_dir_all(&part);
     if given_up {
@@ -1706,7 +1730,8 @@ fn option_value(arg: &str, key: &str) -> Option<(std::ops::Range<usize>, String)
 }
 
 /// The directory `from` and all it holds, at `to`: a file as a hard link where the file system
-/// makes one, else a copy.
+/// makes one, else a copy, and a relative symbolic link as one where it takes those, as FAT and
+/// exFAT do not, else what it leads to.
 fn link_tree(from: &Path, to: &Path) -> Result<()> {
     steps::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
@@ -1718,20 +1743,32 @@ fn link_tree(from: &Path, to: &Path) -> Result<()> {
             // Its own relative links hold in the copy; another is followed.
             let target = std::fs::read_link(&src)?;
             #[cfg(unix)]
-            if target.is_relative() {
-                std::os::unix::fs::symlink(&target, &dst)?;
+            if target.is_relative() && steps::symlink(&target, &dst).is_ok() {
                 continue;
             }
-            crate::copy::file(&src.with_file_name(target), &dst, &mut |_| {})?;
-        } else if steps::hard_link(&src, &dst).is_err() {
-            crate::copy::file(&src, &dst, &mut |_| {})?;
-            // As the link would have it, which tells the build from another ([`same_build`]).
-            if let Ok(changed) = e.metadata().and_then(|m| m.modified())
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&dst)
-            {
-                let _ = f.set_modified(changed);
+            let target = src.with_file_name(target);
+            if !target.is_dir() {
+                copy_as_changed(&target, &dst)?;
+            } else if steps::canonicalize(from)?.starts_with(steps::canonicalize(&target)?) {
+                bail!("{} leads to a folder it is in", crate::paths::tilde(&src));
+            } else {
+                link_tree(&target, &dst)?;
             }
+        } else if steps::hard_link(&src, &dst).is_err() {
+            copy_as_changed(&src, &dst)?;
         }
+    }
+    Ok(())
+}
+
+/// Copies the file `src` to `dst`, last changed when `src` was, as a hard link would have it, which
+/// tells the build from another ([`same_build`]).
+fn copy_as_changed(src: &Path, dst: &Path) -> Result<()> {
+    crate::copy::file(src, dst, &mut |_| {})?;
+    if let Ok(changed) = std::fs::metadata(src).and_then(|m| m.modified())
+        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(dst)
+    {
+        let _ = f.set_modified(changed);
     }
     Ok(())
 }
@@ -2025,6 +2062,7 @@ impl Saved {
     /// Once the guest runs on.
     fn back(&self, vm: &Vm, q: &mut Qmp) {
         crate::usb::put_back(vm, q);
+        crate::bridge::back_on_the_network(&self.record.args, q);
         // The guest has every byte of it; what does not go now goes at the next start.
         let _ = steps::remove_dir_all(vm.dir.join(USED));
     }

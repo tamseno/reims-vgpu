@@ -32,7 +32,7 @@ spec.loader.exec_module(land)
 LIBRARY = "crates/reims-vgpu/src/lib.rs"
 CTL = "crates/reims-ctl/src/main.rs"
 WINDOW = "crates/reims-vgpu-window/src/lib.rs"
-CHEAP = ["lints", "lints-mac", "rustdoc"]
+CHEAP = ["lints"]
 
 
 class Origin(unittest.TestCase):
@@ -172,11 +172,48 @@ class Tidied(Origin):
         self.assertEqual(self.land("--push", "change"), 0)
         self.assertEqual([len(held) for held in self.tidied], [1])
 
-    def test_a_landing_whose_tree_was_removed_is_frozen_again(self):
+    def left(self):
+        """The landings' worktrees and branches that are there."""
+        return ([str(tree) for tree in self.main.glob("target/land/*/tree")],
+                self.git("for-each-ref", "--format=%(refname)", "refs/heads/steelbrain/landing-*", cwd=self.main))
+
+    def test_no_landing_leaves_its_tree_whatever_became_of_it(self):
         self.assertEqual(self.land("change"), 0)
-        tree, = self.main.glob("target/land/*/tree")
-        self.git("worktree", "remove", "--force", str(tree))
+        self.assertEqual(self.left(), ([], ""), "a green one that was not pushed")
+        self.assertEqual(self.land("change", legs=lambda landing, name: (name, False)), 1)
+        self.assertEqual(self.left(), ([], ""), "a red one")
+        self.during = mock.Mock(side_effect=KeyboardInterrupt)
+        self.assertEqual(self.land("change"), 1)
+        self.assertEqual(self.left(), ([], ""), "one that was stopped")
+        with mock.patch.object(land, "Plan", side_effect=SystemExit(2)), self.assertRaises(SystemExit):
+            self.land("change")
+        self.assertEqual(self.left(), ([], ""), "one that was refused")
         self.assertEqual(self.land("--push", "change"), 0)
+        self.assertEqual(self.left(), ([], ""), "one that landed")
+
+    def test_a_tree_that_a_lane_took_for_its_own_stays_and_is_not_landed_from(self):
+        def lane():
+            tree, = self.main.glob("target/land/*/tree")
+            self.git("checkout", "-q", "--detach", "HEAD~1", cwd=tree)
+        self.during = lane
+        self.assertEqual(self.land("change"), 0)
+        self.assertIn("it is on no branch", self.said)
+        tree, = self.main.glob("target/land/*/tree")
+        at = self.git("rev-parse", "HEAD", cwd=tree)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as said:
+            self.land("--push", "change")
+        self.assertIn("is not this landing's", said.getvalue())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=tree), at)
+
+    def test_a_tree_that_another_call_of_the_landing_is_at_stays(self):
+        def another():
+            path, = self.main.glob("target/land/*/lock")
+            lock = open(path, "a")
+            self.addCleanup(lock.close)
+            land.fcntl.flock(lock, land.fcntl.LOCK_SH)
+        self.during = another
+        self.assertEqual(self.land("change"), 0)
+        self.assertEqual(len(self.left()[0]), 1)
 
     def test_a_tidying_that_fails_leaves_the_landing_green(self):
         with mock.patch.object(land.subprocess, "run", side_effect=OSError("no python")), \
@@ -430,33 +467,88 @@ class Repeated(Origin):
             self.assertEqual(self.repeated(), "package(reims-vgpu-c)" if life else None, line)
 
 
-class ReachesCtl(Origin):
-    """A library change that only the lints know to reach reims-ctl."""
+class Ctl(Origin):
+    """What a change to reims-ctl asks for."""
 
-    def land_with(self, other):
-        """The legs run, in their order, where a landing of the files OTHER comes in before the push."""
-        ran = []
+    def plan(self, *paths):
+        base = self.git("rev-parse", "HEAD")
+        self.commit("a change", {path: f"// {len(self.git('log', '--oneline').splitlines())}\n" for path in paths})
+        return land.Plan(self.main, base, "HEAD")
 
-        def leg(landing, name):
-            ran.append(name)
-            if name == "lints":
-                (landing.out / f"{landing.head()[:12]}-lints-1.log").write_text(
-                    f"check: this change reaches `make check-ctl` too: {LIBRARY} changed, which reims-ctl reads\n")
-            if name == "ctl-tests" and ran.count(name) == 1:
-                self.git("checkout", "-q", "-b", "other", "origin/development")
-                self.commit("another landing", other)
-                self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
-                self.git("checkout", "-q", "change")
-            return name, True
+    def test_the_tests_of_the_modules_that_changed(self):
+        plan = self.plan("crates/reims-ctl/src/usb/linux.rs", "crates/reims-ctl/src/tui/forms/disk.rs",
+                         "crates/reims-ctl/src/copy.rs", CTL, "crates/reims-ctl-gui/src/bin/shots.rs",
+                         "crates/reims-restore/apfs/src/tree.rs")
+        self.assertEqual(plan.legs, ["ctl-lints", "ctl-tests"])
+        ctl, restore = plan.ctl.splitlines()
+        self.assertTrue(ctl.endswith("reims-ctl/Cargo.toml --workspace --no-tests=pass -E 'test(/^copy::/) | test(/^tests::/)"
+                                     " | test(/^tui::forms::/) | test(/^usb::/)'"), ctl)
+        self.assertTrue(restore.endswith("reims-restore/Cargo.toml --workspace --no-tests=pass -E 'test(/^tree::/)'"), restore)
 
-        self.assertEqual(self.land("--push", "change", legs=leg), 0)
-        return ran
+    def test_those_of_the_modules_that_read_a_changed_file(self):
+        self.commit("a reader", {"crates/reims-ctl/src/install.rs": 'const A: &str = include_str!("../../../scripts/a.sh");\n',
+                                  "crates/reims-ctl/src/paths.rs": 'const B: &str = "guest/Makefile";\n',
+                                  "crates/reims-ctl/src/view.rs": 'const C: &str = include_str!("../../../Makefile");\n'})
+        plan = self.plan("scripts/a.sh", "scripts/b.sh")
+        self.assertEqual(plan.legs, ["ctl-tests"])
+        self.assertIn("-E 'test(/^install::/)'", plan.ctl)
+        self.assertIn("-E 'test(/^view::/)'", self.plan("Makefile").ctl)
 
-    def test_its_tests_run_once_where_what_came_in_does_not_reach_it(self):
-        self.assertEqual(self.land_with({WINDOW: "// other\n"}).count("ctl-tests"), 1)
+    def test_none_where_no_module_changed(self):
+        self.assertEqual(self.plan("crates/reims-ctl/Cargo.lock", "scripts/b.sh").legs, ["ctl-lints"])
 
-    def test_its_tests_run_again_where_reims_ctl_came_in(self):
-        self.assertEqual(self.land_with({WINDOW: "// other\n", CTL: "// other\n"}).count("ctl-tests"), 2)
+    def test_a_leg_run_alone_runs_all_of_them(self):
+        asked = []
+        with mock.patch.object(land, "runtime", lambda *_: []):
+            self.land("--leg", "ctl-tests", "change", legs=lambda landing, name: (asked.append(landing.ctl), (name, True))[1])
+        self.assertEqual((asked[0].count("cargo nextest run"), asked[0].count(" -E ")), (3, 0))
+
+
+class GreenElsewhere(FixBranch):
+    """The leg that a job of a lane's own ran, which potluck stands in for here."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit("a change", {CTL: "// changed\n"})
+        self.state, self.record, self.log, self.carried, run = "succeeded", None, "", False, subprocess.run
+
+        def potluck(command, *words, **more):
+            if command[0] != "potluck":
+                return run(command, *words, **more)
+            repo = {"commit": "0" * 40, "carried": [{"commit": self.record}]} if self.carried else {"commit": self.record}
+            ended = [{"id": "n-123456", "spec": {"repo": repo}}] if self.record else []
+            said = {"status": json.dumps({"recent": ended}), "logs": self.log, "why": f"job n-123456 {self.state}\n"}
+            return subprocess.CompletedProcess(command, 0, said[command[1]], "")
+
+        patch = mock.patch.object(land.subprocess, "run", potluck)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_one_that_ran_the_files_that_land_is_taken(self):
+        self.record = self.git("rev-parse", "fix")
+        self.move_library()
+        self.assertEqual(self.land("--green", "ctl-tests=n-123456", "fix"), 0)
+        self.assertEqual(self.runs, [["ctl-lints"]])
+        self.carried = True  # by a job of another repository, a lane's own scripts
+        self.assertEqual(self.land("--green", "ctl-tests=n-123456", "fix"), 0)
+        self.record, self.log = None, f"COMMIT {self.git('rev-parse', 'fix')} a change\n"
+        self.assertEqual(self.land("--green", "ctl-tests=n-123456", "fix"), 0)
+
+    def move_library(self):
+        self.git("checkout", "-q", "-b", "other", "origin/development")
+        self.commit("another landing", {LIBRARY: "// other\n"})
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+
+    def test_one_of_another_commit_a_red_one_and_one_that_tells_nothing_are_refused(self):
+        self.record = self.git("rev-parse", "origin/development")
+        self.assertIn(f"{CTL} is not what lands", self.refused("--green", "ctl-tests=n-123456", "fix"))
+        self.record = None
+        self.assertIn("which commit it ran", self.refused("--green", "ctl-tests=n-123456", "fix"))
+        self.record, self.state = self.git("rev-parse", "fix"), "failed"
+        self.assertIn("not that it succeeded", self.refused("--green", "ctl-tests=n-123456", "fix"))
+
+    def test_a_skip_names_no_job(self):
+        self.assertIn("--green LEG=JOB", self.refused("--skip", "ctl-tests=green in 123456", "fix"))
 
 
 class GreenAlready(Origin):
@@ -499,17 +591,6 @@ class GreenAlready(Origin):
         for words in (("--push", "--leg", "lints", "change"), ("--leg", "lint", "change"), ("--leg", "lints", "change", "other")):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.land(*words)
-
-    def test_what_copies_files_asks_for_the_mac_s_tests(self):
-        for path, asked in (("crates/reims-ctl/src/copy.rs", True), ("crates/reims-ctl/src/copy/unix.rs", True),
-                            ("crates/reims-restore/src/sys/unix.rs", True), ("crates/reims-ctl/src/os.rs", True),
-                            ("crates/reims-ctl/src/outbox/fat.rs", True), ("crates/reims-ctl/src/outbox.rs", False),
-                            ("crates/reims-ctl/src/created.rs", False), (CTL, False)):
-            base = self.git("rev-parse", "HEAD")
-            self.commit(path, {path: f"// {path}\n"})
-            legs = land.Plan(self.main, base, "HEAD").legs
-            self.assertIn("ctl-tests", legs)
-            self.assertEqual("ctl-tests-mac" in legs, asked, path)
 
 
 class Windows(Origin):
@@ -615,14 +696,8 @@ class Behind(Origin):
         (out / "windows-tests.log").write_text("     FAIL [   1.000s] (1/2) reims-vgpu tests::odd_width\n")
         return 100
 
-    def end(self):
-        """The script's process ends, and lets go of its landings."""
-        while land.HELD:
-            land.HELD.pop().close()
-
     def next(self, *words, **how):
-        """The answer for the next landing's push, by a process of its own."""
-        self.end()
+        """The answer for the next landing's push."""
         self.count = getattr(self, "count", 0) + 1
         self.commit("the next", {LIBRARY: f"// next {self.count}\n"})
         with contextlib.redirect_stderr(io.StringIO()) as self.refused:
@@ -663,10 +738,10 @@ class Behind(Origin):
 
     def test_a_run_that_never_ended_is_red_and_one_that_runs_is_not(self):
         def killed(*_):
+            self.assertEqual(land.behind(self.main), [])
             raise SystemExit(130)
         with self.assertRaises(SystemExit):
             self.land("--push", "change", windows=killed)
-        self.assertEqual(land.behind(self.main), [])  # its process holds the landing still
         self.assertEqual(self.next(), 2)
         self.assertIn("it never began", self.said)
 

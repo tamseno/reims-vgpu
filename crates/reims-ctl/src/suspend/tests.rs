@@ -345,9 +345,13 @@ fn a_saved_qemu_runs_on_and_uses_its_state_up() {
 }
 
 /// A save QEMU refuses or that fails says why, the graphics device's reason as a sentence of its
-/// own with the VM's name in it, removes what it wrote and lets the guest run on
+/// own with the VM's name in it, and a processor's that was too late with what to do, removes what
+/// it wrote and lets the guest run on
 #[test]
 fn a_suspend_that_fails_lets_the_guest_run_on() {
+    const LATE: &str = "t was not suspended, and runs on: one of its processors did not stop in time, as can \
+             happen while this computer is short of memory. Suspend t again in a moment; if that \
+             keeps failing, shut macOS down in it and start it again";
     let answers = [
         ("No space", "t was not suspended, and runs on: No space"),
         (
@@ -359,6 +363,14 @@ fn a_suspend_that_fails_lets_the_guest_run_on() {
         (
             "reims-graphics-pci: the device was not saved: No space left on device",
             "t was not suspended, and runs on: the device was not saved: No space left on device",
+        ),
+        (
+            "pre-save for rootstock failed: vCPU 1 has not come to a stop between two instructions",
+            LATE,
+        ),
+        (
+            "pre-save for rootstock failed: the monitor's own vCPU has not come to a stop",
+            LATE,
         ),
     ];
     for (why, said) in answers {
@@ -416,6 +428,33 @@ fn a_failed_save_whose_guest_does_not_run_on_says_the_way_on() {
         };
         let said = format!("{:#}", answer.unwrap_err());
         assert_eq!(said, format!("t was not suspended: No space. {way_on}"));
+    }
+}
+
+/// A QEMU that hangs holds a suspend for a minute at a step, or five as it stops the VM, not for as
+/// long as a save may take: only the save itself has that time.
+#[test]
+fn a_hung_qemu_has_the_long_wait_in_the_save_alone() {
+    assert!(STANDS_WAIT <= Duration::from_secs(60) && STOP_WAIT <= Duration::from_secs(300));
+    for (tag, refuses, waits) in [
+        ("sus-hung-stop", "stop", STANDS_WAIT),
+        ("sus-hung-save", "migrate", STANDS_WAIT),
+        ("sus-hung-not", "", QMP_WAIT),
+    ] {
+        let env = Env::new("suspend-hung");
+        let vm = vm(&env);
+        let fake = Fake::new(tag, move |command, _| match command {
+            c if c == refuses => Some(Err("refused".into())),
+            "query-migrate" => Some(Ok(json!({ "status": "completed" }))),
+            _ => None,
+        });
+        let mut q = fake.connect();
+        let saved = save(&mut q, &vm, record(&vm), &mut |_| {}, &GO, &|| false);
+        assert_eq!(
+            (saved.is_ok(), q.waits()),
+            (refuses.is_empty(), waits),
+            "{tag}"
+        );
     }
 }
 
@@ -633,6 +672,43 @@ fn a_refusal_that_can_pass_is_asked_again() {
     );
     let held = "an app uses graphics memory that a suspend can't save: quit some of your apps";
     assert_eq!(tried(None, false, &[held, memory]), (1, 1, false));
+}
+
+/// A VM on Rootstock whose processor was too late to stop for its save is saved at the second try,
+/// having run on in between, and the user is told of the wait alone.
+#[test]
+fn a_save_that_a_processor_was_late_for_is_tried_again() {
+    let env = Env::new("suspend-late");
+    let vm = vm(&env);
+    let mut saves = 0;
+    let fake = Fake::new("sus-late", move |command, _| match command {
+        "migrate" => {
+            saves += 1;
+            None
+        }
+        "query-migrate" if saves == 1 => Some(Ok(json!({
+            "status": "failed",
+            "error-desc": "pre-save for rootstock failed: vCPU 1 has not come to a stop between \
+                           two instructions",
+        }))),
+        "query-migrate" => Some(Ok(json!({ "status": "completed" }))),
+        _ => None,
+    });
+    let (mut q, mut told) = (fake.connect(), Vec::new());
+    while_it_passes(
+        &mut None,
+        &GO,
+        &mut |line| told.push(line.to_owned()),
+        |progress| save(&mut q, &vm, record(&vm), progress, &GO, &|| false),
+    )
+    .unwrap();
+    assert!(saved(&vm));
+    let said = fake.said();
+    let asked = |command: &str| said.iter().filter(|c| *c == command).count();
+    assert_eq!((asked("stop"), asked("cont")), (2, 1), "{said:?}");
+    let wait = "the VM is busy: trying again for up to 10 seconds";
+    let writes = "saving: writing it to the disk";
+    assert_eq!(told, [SAVING, wait, writes]);
 }
 
 /// Every file below `dir` with its bytes and its time of last change.
@@ -1537,6 +1613,68 @@ fn the_qemu_a_vm_ran_on_is_kept() {
     );
     let again = keep_qemu(&dir, &program, now.clone()).unwrap();
     assert_eq!(again, (program, now));
+}
+
+/// A build with symbolic links in it, to a file and to a folder, is kept whole on a file system that
+/// takes none, each as what it leads to, last changed when that was; a link to a folder it is in,
+/// which has no end so, is refused
+#[test]
+#[cfg(unix)]
+fn a_build_s_links_are_kept_where_the_file_system_takes_none() {
+    let env = Env::new("suspend-links");
+    let build = env.root.join("build");
+    std::fs::create_dir_all(build.join("lib")).unwrap();
+    let lib = build.join("lib/libz.so.1");
+    std::fs::write(&lib, "z").unwrap();
+    let day = std::time::SystemTime::now() - Duration::from_secs(86400);
+    let f = std::fs::OpenOptions::new().write(true).open(&lib).unwrap();
+    f.set_modified(day).unwrap();
+    // The file system of CI's FAT disk takes none to begin with, and so has none in a build.
+    if !crate::testenv::links("libz.so.1", &build.join("lib/libz.so"))
+        || !crate::testenv::links("lib", &build.join("lib64"))
+    {
+        return;
+    }
+    let kept = |turn: &steps::Turn| {
+        let to = env.root.join("kept");
+        let _ = std::fs::remove_dir_all(&to);
+        turn.run(|| link_tree(&build, &to)).map(|()| to)
+    };
+    let mut refused = Vec::new();
+    steps::refused_in_turn(kept, |to, step| {
+        if !step.starts_with("symlink ") {
+            return;
+        }
+        let to = to.unwrap();
+        for name in [
+            "lib/libz.so.1",
+            "lib/libz.so",
+            "lib64/libz.so.1",
+            "lib64/libz.so",
+        ] {
+            assert_eq!(
+                std::fs::read(to.join(name)).unwrap(),
+                b"z",
+                "{step}: {name}"
+            );
+            assert!(same_build(&to.join(name), &lib), "{step}: {name}");
+        }
+        let link = |name| std::fs::read_link(to.join(name)).is_ok();
+        let links = (link("lib/libz.so"), link("lib64"));
+        assert_eq!(links, (step != "symlink libz.so", step != "symlink lib64"));
+        refused.push(step.to_owned());
+    });
+    refused.sort();
+    assert_eq!(refused, ["symlink lib64", "symlink libz.so"]);
+
+    assert!(crate::testenv::links("..", &build.join("lib/up")));
+    let mut said = Vec::new();
+    steps::refused_in_turn(kept, |to, step| {
+        if step == "symlink up" {
+            said.push(format!("{:#}", to.unwrap_err()));
+        }
+    });
+    assert!(said[0].ends_with("leads to a folder it is in"), "{said:?}");
 }
 
 /// An arm64 VM's firmware and the configuration that firmware reads lie outside QEMU's build, where

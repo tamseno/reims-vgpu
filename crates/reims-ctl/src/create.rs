@@ -106,6 +106,8 @@ pub struct Spec {
     /// Its network card: on unless said off (an offline installer installs best without one). Off,
     /// an arm64 VM keeps its card, on no backend (`qemu::nic`).
     pub network: bool,
+    /// The card on the host's own network ([`crate::bridge`]), not behind the host.
+    pub bridged: bool,
     /// The host's Wi-Fi and Bluetooth ([`crate::wireless`]): off unless said on.
     pub wireless: bool,
     pub ssh_port: Option<u16>,
@@ -142,6 +144,7 @@ impl Spec {
             logs: false,
             audio: true,
             network: true,
+            bridged: false,
             wireless: false,
             ssh_port: None,
             forwards: Vec::new(),
@@ -348,11 +351,11 @@ pub fn host_memory_mib() -> u64 {
 /// [`crate::os::host_cores`]):
 /// - on a CPU whose cores are of one kind, one for each core, of at most 8, and where each core
 ///   runs two threads and this process may run on them all, one for each thread, so 16 of 8 cores;
-///   at least 2; an arm64 VM, which TCG emulates there, and any VM on a Windows host get one for
-///   each core;
+///   at least 2; an arm64 VM, whose code is translated there, and any VM on a Windows host get one
+///   for each core;
 /// - on an x86-64 host that lists efficiency cores beside others (a hybrid Intel CPU), its
-///   performance cores and half its efficiency cores, at least 2 and at most 16; an arm64 VM, which
-///   TCG emulates there, one for each performance core, but 6 where there are fewer of those, and
+///   performance cores and half its efficiency cores, at least 2 and at most 16; an arm64 VM, whose
+///   code is translated there, one for each performance core, but 6 where there are fewer of those, and
 ///   never more than an x86-64 VM ([`emulated_cores_for`]);
 /// - on any other host, half its logical CPUs, at least 2 and at most 8: a Mac, an arm64 Linux
 ///   host, and one whose cores cannot be read.
@@ -448,8 +451,8 @@ fn cores_for(logical: u32, cores: Option<HostCores>) -> u32 {
 /// [Rootstock](https://github.com/steelbrain/rootstock), an ARM translator in beta, under QEMU: a
 /// window dragged for 12 s showed 7.5 gaps over 25 ms between its frames with 6 vCPUs, 31 with 10
 /// and 27.5 with 14 (medians), and 280 short programs side by side took 3.15 s with 6 and 2.44 s
-/// with 10. reims-ctl's own emulated arm64 VMs run on QEMU's TCG, where it was not measured: the
-/// count is extrapolated there, as every other shape's is. The 6 below which it does not go is a
+/// with 10. A VM that runs on QEMU's TCG has the same count, which was not measured there: it is
+/// extrapolated, as every other shape's is. The 6 below which it does not go is a
 /// choice, not measured.
 fn emulated_cores_for(logical: u32, cores: Option<HostCores>) -> u32 {
     let most = cores_for(logical, cores);
@@ -725,13 +728,18 @@ fn cpu_list(text: &str) -> Option<Vec<u32>> {
     Some(cpus)
 }
 
-pub fn default_memory_mib() -> u64 {
-    default_memory_of(host_memory_mib())
+/// The RAM a new VM of `profile` gets, which the accelerator `engine` of QEMU's own runs, or none:
+/// half the host's, or half of what is left beside what that accelerator takes.
+pub fn default_memory_mib(profile: Profile, engine: Option<&str>) -> u64 {
+    let own = engine.map_or(0, |e| {
+        crate::engine::beside_ram_mib(profile, Host::current(), Some(e))
+    });
+    default_memory_of(host_memory_mib(), own)
 }
 
-/// [`default_memory_mib`] on a host of `host_mib`.
-fn default_memory_of(host_mib: u64) -> u64 {
-    ((host_mib / 2) / 1024 * 1024).clamp(4096, 16384)
+/// [`default_memory_mib`] on a host of `host_mib`, `own_mib` of which the accelerator takes.
+fn default_memory_of(host_mib: u64, own_mib: u64) -> u64 {
+    ((host_mib.saturating_sub(own_mib) / 2) / 1024 * 1024).clamp(4096, 16384)
 }
 
 /// What is to be left of a computer's memory beside a VM's RAM, below which a VM given more than a
@@ -745,19 +753,22 @@ const LEAVE_MIB: u64 = 16 << 10;
 
 /// What `memory_mib` for a VM leaves of a computer's `host_mib`, where that is too little, with
 /// `beside_mib` more taken by what runs it ([`crate::engine::beside_ram_mib`]). What a new VM gets by
-/// itself never is, whatever the computer has.
-fn memory_left_of(memory_mib: u64, host_mib: u64, beside_mib: u64) -> Option<u64> {
+/// itself, `new_mib`, never is, whatever the computer has.
+fn memory_left_of(memory_mib: u64, new_mib: u64, host_mib: u64, beside_mib: u64) -> Option<u64> {
     let left = host_mib.saturating_sub(memory_mib);
     let leave = LEAVE_MIB + beside_mib;
-    (memory_mib > default_memory_of(host_mib) && left < leave).then_some(left)
+    (memory_mib > new_mib && left < leave).then_some(left)
 }
 
 /// What `memory_mib` for a VM of `profile` leaves for all else on this computer, "15 GB", where that
 /// is too little ([`memory_left_of`]). It goes by the memory that is installed, not by what is free
 /// now, which a start looks at ([`crate::runtime::short_host_note`]).
 fn memory_left(memory_mib: u64, profile: Profile) -> Option<String> {
-    let beside = crate::engine::beside_ram_mib(profile, Host::current());
-    let left = memory_left_of(memory_mib, host_memory_mib(), beside)?;
+    let host = Host::current();
+    let runs = crate::engine::known(profile, host);
+    let beside = crate::engine::beside_ram_mib(profile, host, runs.own());
+    let new = default_memory_mib(profile, runs.own());
+    let left = memory_left_of(memory_mib, new, host_memory_mib(), beside)?;
     Some(match left / 1024 {
         0 => "nothing".into(),
         gb => format!("{gb} GB"),
@@ -881,6 +892,9 @@ fn create_until(
     let asked = asked_for(&spec, profile);
     if spec.macos.is_some() || spec.installer.is_some() {
         crate::vm::check_installer_memory(config.memory_mib)?;
+    }
+    if config.network.is_bridged() {
+        crate::bridge::for_host(host)?;
     }
     if spec.wireless {
         crate::wireless::check(profile, graphics, spec.network, host)?;
@@ -1556,6 +1570,7 @@ fn copy_parts(
         aux: VMAPPLE_AUX.into(),
         ecid: reims_restore::import::ecid(&ours.identifier)?,
         serial: Some(crate::vm::random_serial()),
+        sip_off: false,
     });
     let macos = format!("{} ({})", found.version, found.build);
     progress(&format!("the VM has macOS {macos}"));
@@ -1625,6 +1640,7 @@ fn make_vmapple(
         aux: VMAPPLE_AUX.into(),
         ecid: restored.ecid,
         serial: Some(crate::vm::random_serial()),
+        sip_off: false,
     });
     let macos = format!("{} ({})", restored.version, restored.build);
     progress(&format!("restored macOS {macos}"));
@@ -2336,7 +2352,10 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
         profile,
         cpus,
         threads_per_core,
-        memory_mib: spec.memory_mib.unwrap_or_else(default_memory_mib),
+        memory_mib: spec.memory_mib.unwrap_or_else(|| {
+            let engine = crate::engine::installed(profile, Host::current()).name;
+            default_memory_mib(profile, engine.as_deref())
+        }),
         disk,
         disk_format,
         stop_timeout_secs: 90,
@@ -2352,6 +2371,7 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
         },
         network: Network {
             enabled: spec.network,
+            bridged: spec.bridged,
             mac: spec.mac.clone().unwrap_or_else(random_mac),
             ssh_port: spec.ssh_port.and_then(ssh_port),
             forwards: spec.forwards.clone(),
@@ -3479,14 +3499,15 @@ pub(crate) mod tests {
     }
 
     /// What a new VM gets is never too much, whatever the computer has. More than that is where it
-    /// leaves under 16 GiB, 17 beside a VM that QEMU emulates.
+    /// leaves under 16 GiB, 17 beside a VM that QEMU emulates and 20 beside one of Rootstock's.
     #[test]
     fn a_vms_memory_leaves_the_computer_enough_or_a_note_says_what() {
         let gib = |n: u64| n << 10;
         for n in 4..=512 {
             let host = gib(n) - 700;
-            for beside in [0, 1024] {
-                assert_eq!(memory_left_of(default_memory_of(host), host, beside), None);
+            for (own, beside) in [(0, 0), (0, 1024), (4096, 4096)] {
+                let new = default_memory_of(host, own);
+                assert_eq!(memory_left_of(new, new, host, beside), None);
             }
         }
         // The computer's memory as its system counts it, the VM's, and what is said to be left.
@@ -3508,11 +3529,16 @@ pub(crate) mod tests {
             (gib(128), 96, None),
             (gib(128), 120, Some(8)),
         ] {
-            let said = memory_left_of(gib(vm), host, 0).map(|m| m / 1024);
+            let new = default_memory_of(host, 0);
+            let said = memory_left_of(gib(vm), new, host, 0).map(|m| m / 1024);
             assert_eq!(said, left, "{vm} GB of {host} MiB");
         }
-        assert_eq!(memory_left_of(gib(48), gib(64), 1024), Some(gib(16)));
-        assert_eq!(memory_left_of(gib(47), gib(64), 1024), None);
+        let beside = |vm| memory_left_of(gib(vm), gib(16), gib(64), 1024);
+        assert_eq!(beside(48), Some(gib(16)));
+        assert_eq!(beside(47), None);
+        // With an accelerator that takes 4 GiB, the VM gets half of the rest.
+        let own = [8, 16, 32, 64].map(|n| default_memory_of(gib(n), 4096) >> 10);
+        assert_eq!(own, [4, 6, 14, 16]);
     }
 
     /// The line a create, a `set` and a start say, and the form's few words.

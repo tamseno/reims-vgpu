@@ -11,15 +11,18 @@ land.py runs it after each push. It removes, each by a path it has shown to be o
 2. our potluck workspaces on this machine whose hold is over and in which no job runs or waits. potluck keeps
    those until all workspaces here pass its budget, and the newest of each repository for good. Ours are those
    whose commit descends from this repository's first.
-3. the worktrees and branches of land.py's landings that ended without removing them. A landing runs for as
-   long as its lock is held, and one that a file came to in the last six hours is left too: a red one is often
-   called again. The logs stay.
+3. the worktrees and branches of land.py's landings that were killed before they removed them. A landing runs
+   for as long as its lock is held, and one that a file came to in the last hour is left too.
+   land.py's rules say which are its own: one that is on another branch, at another commit or changed, or in
+   which a process works, stays.
+4. the logs of the landings that ended three days ago, but of one that owes the Windows host's tests. Only
+   files of the names that land.py gives go.
 
 Then it prints what is ours, in GiB: the main checkout's target/, the other worktrees on the same disk,
 cargo's checkouts of metal2vulkan with its database, our workspaces, kache's store, and the lanes' folders in
 the scratch directory, which git's configuration names (`git config land.scratch DIRECTORY`). The line starts
 with "DISK" where the sum without kache and the scratch directory passes 60 GiB, where less than 150 GiB is
-free, or where kache has a second store. kache's own limit, which its configuration sets, is for the files of
+free, where somebody's worktree stands in target/land, or where kache has a second store. kache's own limit, which its configuration sets, is for the files of
 its store, and it lets them pass it by a tenth, and by what build folders still hold, before it removes any.
 What was not measured in time is given as "?". Clones share their blocks on some file systems, so the figures
 are the most that the folders can hold.
@@ -49,6 +52,7 @@ GIB = 1 << 30
 OURS_AT_MOST, FREE_AT_LEAST = 60 * GIB, 150 * GIB
 HOUR = 3600
 NEWEST = 3
+LOGS = 72 * HOUR  # how long an ended landing's logs stay
 MEASURE = 15  # seconds for all the measures, which run together
 PIN = re.compile(r'^metal2vulkan(?:-runtime)? *=.*\brev *= *"([0-9a-f]{40})"', re.M)
 BUILDERS = ("cargo", "rustc", "rustdoc", "clippy", "rust-analy", "kache")
@@ -251,9 +255,48 @@ def ended(main, trees, now):
         # A tree that land.py did not make is on no such branch, or is no worktree of ours.
         if tree.exists() and trees.get(str(tree)) != branch:
             continue
-        if now - max(p.lstat().st_mtime for p in (out, *out.iterdir())) > 6 * HOUR:
+        if now - touched(out) > HOUR:
             found.append(out)
     return found
+
+
+def touched(out):
+    """When a file last came to the landing's directory OUT, or changed there."""
+    return max(p.lstat().st_mtime for p in (out, *out.iterdir()))
+
+
+def read(main, now):
+    """The directories of landings that hold only logs, and old ones."""
+    root = Path(main) / "target/land"
+    return [out for out in (sorted(root.iterdir()) if directory(root) else [])
+            if re.fullmatch(r"[0-9a-f]{12}", out.name) and directory(out)
+            and not any((out / name).exists() for name in ("tree", "frozen", land.OWED)) and now - touched(out) > LOGS]
+
+
+# What land.py leaves in a landing's directory: each file and folder of a leg after the tip it ran on.
+LEFT = re.compile(r"[0-9a-f]{10,12}-(every-leg|(ctl-|tests-|lints|rustdoc|boot|video-|build\b|test\b).*)|published\.git"
+                  r"|windows-tests\.log|" + "|".join(map(re.escape, (land.EXPLAINED, land.MENDS))))
+
+
+def remove_logs(out):
+    """Whether no landing held OUT and it is gone. Where somebody else put something there, that stays."""
+    with open(out / "lock", "a") as lock:
+        if not land.taken(lock):
+            return False
+        for path in out.iterdir():
+            if LEFT.fullmatch(path.name):
+                shutil.rmtree(path) if directory(path) else path.unlink()
+        if [path.name for path in out.iterdir()] == ["lock"]:
+            (out / "lock").unlink()
+            out.rmdir()
+    return not out.exists()
+
+
+def strangers(main, trees):
+    """Those of the worktrees TREES that stand in target/land and are not land.py's."""
+    root = Path(main) / "target/land"
+    return [tree for tree, branch in trees.items() if root in Path(tree).parents
+            and not (Path(tree).parent.parent == root and branch == f"refs/heads/steelbrain/landing-{Path(tree).parent.name}")]
 
 
 def remove_landing(main, out):
@@ -261,8 +304,7 @@ def remove_landing(main, out):
     with open(out / "lock", "a") as lock:
         if not land.taken(lock):
             return False
-        land.remove(main, out)
-    return not (out / "tree").exists()
+        return land.remove(main, out)
 
 
 # --------------------------------------------------------------------------------------------
@@ -366,6 +408,8 @@ def measure(main, trees, ours):
         text += f"; scratch: {', '.join(big) or 'no lane holds 1 GiB'}"
     loud = [f"ours passes {OURS_AT_MOST // GIB} GiB"] if total > OURS_AT_MOST else []
     loud += [f"less than {FREE_AT_LEAST // GIB} GiB is free"] if free < FREE_AT_LEAST else []
+    loud += [f"{tree} is in target/land, which is land.py's alone: move it with git worktree move"
+             for tree in strangers(main, trees)]
     loud += [f"kache has a second store, {p}: a job named it (docs/development.md, \"Building through kache\")"
              for p in others]
     return f"DISK: {'; '.join(loud)}: {text}" if loud else f"disk: {text}"
@@ -407,6 +451,10 @@ def tidy(main_checkout, dry):
                  lambda out=out: remove_landing(main_checkout, out))
         elif not dry:  # its branch and its mark are left, which are no size to speak of
             remove_landing(main_checkout, out)
+    logs = read(main_checkout, now)
+    if logs:
+        take(f"the logs of {len(logs)} landings", sum(size(out) or 0 for out in logs),
+             lambda: all([remove_logs(out) for out in logs]))
     over = [w for w in workspaces(main_checkout) if w["over"]]
     with ThreadPoolExecutor(8) as pool:  # potluck answers once a workspace's files are gone
         gone = {w["id"]: pool.submit(release, w) for w in over if not dry}

@@ -32,6 +32,7 @@ const MORE: &[&str] = &[
     "resolution",
     "refresh_rate",
     "network",
+    "bridged",
     "ssh_port",
     "wireless",
     "audio",
@@ -97,6 +98,12 @@ pub fn page<'a>(
         Step::Check => (fields::all(f).collect(), "Create", Message::Submit),
     };
     let missing = fields::missing(f, keys.iter().copied());
+    // Beside the button too, where it moves nothing: that the macOS that is picked is emulated.
+    let heed = || {
+        let picked = fields::shown(f, versions(kind)).filter(|_| f.step == Step::Macos)?;
+        Some(super::why_not(&f.form.note_of(picked)?).into())
+    };
+    let said = missing.or_else(heed);
     let next = fields::go(f, keys.into_iter(), label, does);
     // What the list of the first step is of is behind the step's own name.
     let about = match f.step {
@@ -111,7 +118,7 @@ pub fn page<'a>(
         shown,
         Some(
             row![back, space().width(Fill)]
-                .push(missing)
+                .push(said)
                 .push(next)
                 .spacing(14)
                 .align_y(Center)
@@ -190,10 +197,7 @@ fn kinds<'a>(app: &App, all: &[Kind], now: &str) -> Option<E<'a>> {
         };
         (k.label.to_string(), does)
     });
-    let slow = match can.iter().find(|k| k.emulated) {
-        Some(k) => format!("{} is emulated here, and several times slower.", k.label),
-        None => String::new(),
-    };
+    let slow = can.iter().find_map(|k| k.slow.clone()).unwrap_or_default();
     let list = fields::dropdown(fields::control_width(app), picks.collect(), index);
     (can.len() > 1).then(|| fields::setting(app, "Kind of Mac", &slow, None, false, list))
 }

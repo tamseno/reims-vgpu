@@ -253,6 +253,82 @@ fn keyed(s: &str) -> bool {
         })
 }
 
+/// The create's screen, in the window and in the terminal, says that an Apple silicon VM is emulated
+/// once QEMU has answered so, and not before. The terminal's question that is open then changes.
+#[test]
+fn a_new_vm_is_called_emulated_once_that_is_known() {
+    let env = Env::new("desktop-emulated");
+    for (names, check, slow) in [
+        ("swift", "exit 0", false),
+        ("swift", "echo no; exit 1", true),
+        ("tcg", "exit 1", true),
+    ] {
+        let says = format!("#!/bin/sh\n[ \"$2\" = help ] && {{ echo {names}; exit; }}\n{check}\n");
+        let qemu = env.root.join(format!("{names}-{slow}"));
+        env.set("REIMS_CTL_QEMU", crate::testenv::program(&qemu, &says));
+        let (mut desk, _rx) = session(linux());
+        let emulated = |desk: &Desk| desk.board().kinds.iter().any(|k| k.slow.is_some());
+        let asked = |desk: &Desk| match &desk.app.overlay {
+            Some(Overlay::Confirm { body, .. }) => body.clone(),
+            _ => panic!("no question"),
+        };
+        desk.app.open_create();
+        assert!(!emulated(&desk) && !asked(&desk).contains("TCG"));
+        crate::engine::installed(Profile::VmappleArm64, linux());
+        desk.app.message(Msg::Looked);
+        assert_eq!(emulated(&desk), slow, "{names}: {check}");
+        assert_eq!(asked(&desk).contains("several times slower"), slow);
+    }
+}
+
+/// The form of a new Apple silicon VM says of the macOS that is picked that it is emulated, where
+/// the accelerator runs others and not that one, once QEMU has answered for each.
+#[test]
+fn the_macos_that_is_picked_is_called_emulated_where_it_is() {
+    let env = Env::new("desktop-emulated-macos");
+    let says = "#!/bin/sh\n[ \"$2\" = help ] && { echo swift; exit; }\n\
+                case \"$*\" in *check=1[45].*) exit 2 ;; esac\n";
+    let qemu = crate::testenv::program(&env.root.join("qemu"), says);
+    env.set("REIMS_CTL_QEMU", &qemu);
+    let (mut desk, rx) = session(linux());
+    desk.app.open_create_form(Profile::VmappleArm64);
+    let said = |desk: &Desk| -> Vec<(String, String)> {
+        let Some(Overlay::Form(_, form)) = &desk.app.overlay else {
+            panic!("no form");
+        };
+        let field = form.fields.iter().find(|f| f.key == "source").unwrap();
+        let Value::Choice { options, .. } = &field.value else {
+            panic!("no choice");
+        };
+        let mut form = form.clone();
+        let mut note = |id: &str| {
+            form.choose("source", id);
+            let field = form.fields.iter().find(|f| f.key == "source").unwrap();
+            form.note_of(field)
+        };
+        (options
+            .iter()
+            .filter_map(|(id, label)| Some((label.clone(), note(id)?))))
+        .collect()
+    };
+    assert_eq!(said(&desk), []);
+    desk.app.ask_qemu(qemu);
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(20)) {
+        let last = matches!(event, Event::Msg(Msg::Qemu(_)));
+        told(&mut desk, event);
+        if last {
+            break;
+        }
+    }
+    let said = said(&desk);
+    assert_eq!(said.len(), 2, "{said:?}");
+    for ((label, note), major) in said.iter().zip(["15", "14"]) {
+        assert!(label.starts_with(&format!("macOS {major}.")), "{label}");
+        let is = format!("macOS {major} is emulated: several times slower.");
+        assert_eq!(*note, is);
+    }
+}
+
 /// The create form of each kind, and what it asks, filled in and submitted wrongly: the error
 /// shows in the same form, which stays as it was filled in.
 #[test]
@@ -443,7 +519,7 @@ fn what_doctor_finds_is_said_in_a_persons_words() {
             said(all)
         );
     };
-    has(&fine, "macOS", "Intel, Apple silicon (emulated)");
+    has(&fine, "macOS", "Intel, Apple silicon");
     has(&fine, "QEMU", "11.2.0");
     has(&fine, "Virtualization", "On");
     has(&fine, "Graphics", "AMD Radeon 780M Graphics");

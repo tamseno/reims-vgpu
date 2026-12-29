@@ -428,30 +428,33 @@ a file and a made-up microphone, and the Mac's part through macOS 26's sound ser
 devices, sample by sample. We haven't listened to it on speakers or headphones, nor spoken into a
 microphone.
 
-## An Apple silicon VM has no sound on an x86-64 host
+## An emulated Apple silicon VM has no sound
 
-Emulated on an x86-64 host, an Apple silicon VM has neither a speaker nor a microphone. On an arm64
-Linux host it has both, and we haven't tried to record there. `reims-ctl show` says what a VM has.
+Where QEMU emulates its CPU, as on Windows and for macOS 14 and 15 on x86-64 Linux, an Apple silicon
+VM has neither a speaker nor a microphone. On Rootstock and on an arm64 Linux host it has both, and
+we haven't tried to record there. Prebuilt releases before the nightly of 30 December 2026 and the
+weekly one of 4 January 2027 have no Rootstock, and emulate macOS 26 and 27 on x86-64 Linux too.
+`reims-ctl show` says what a VM has.
 
 ## An Apple silicon VM has no pointer authentication on an x86-64 host
 
 Apple silicon signs the addresses a program keeps in memory and checks them before it uses them, which
-makes some attacks on macOS harder. An x86-64 CPU has nothing like it. Emulated there, an Apple
-silicon VM runs the same macOS, but its CPU signs nothing and every check passes, because working
-out each signature made the VM slower. On an Apple silicon Mac, in macOS or Linux, a VM uses the
+makes some attacks on macOS harder. An x86-64 CPU has nothing like it. There an Apple silicon VM runs
+the same macOS, on Rootstock and emulated, but its CPU signs nothing and every check passes, because
+working out each signature makes a VM slower. On an Apple silicon Mac, in macOS or Linux, a VM uses the
 Mac's own pointer authentication.
 
-## Safari pages can hang in an Apple silicon VM on an x86-64 host
+## Safari pages can hang in an emulated Apple silicon VM
 
 Safari draws and plays media in a separate process, and stops that process when it hasn't answered
-for three seconds. An x86-64 host emulates an Apple silicon VM's CPU, and there the process can take
+for three seconds. Where an x86-64 host emulates an Apple silicon VM's CPU, the process can take
 longer than that to start. Safari then stops it, sometimes twice in a row, and the page stays empty
 or its video never plays.
 
 In one macOS 26 VM this happened on each of the four video pages we opened. On another computer,
 Safari played video to the end in such a VM. The time goes to macOS's own work, setting up sound and
 starting the process: our driver's part was at most a quarter of a second of the three. Safari has no
-setting for the limit. Loading the page again starts the process anew, but Safari can stop it again,
+setting for the limit. All of this was with QEMU's emulation; we haven't tried it on Rootstock. Loading the page again starts the process anew, but Safari can stop it again,
 and we haven't measured how often that helps. Keeping other heavy work off the host's CPU may help
 too.
 
@@ -492,14 +495,35 @@ scp -P 2222 notes.txt you@127.0.0.1:       # into the VM
 scp -P 2222 you@127.0.0.1:notes.txt .      # out of it
 ```
 
-A VM is behind your host, the way your computers are behind your router. It reaches the internet
-and the machines on your network, but they can't reach it, except at a port you forward to it. It
-also can't find them by itself, so printers and file servers don't show up in its lists, and names
-that end in `.local` don't work. Use their IP addresses instead. AirPlay over your
+Without [Bridge](using-reims-ctl.md#bridge-give-a-vm-its-own-address), which takes Linux and a
+network cable, a VM is behind your host, the way your computers are behind your router. It
+reaches the internet and the machines on your network, but they can't reach it, except at a port you
+forward to it. It also can't find them by itself, so printers and file servers don't show up in its
+lists, and names that end in `.local` don't work. Use their IP addresses instead. AirPlay over your
 network, Handoff, Sidecar and Continuity Camera don't work either, because they find your other
 devices the same way. [AirDrop](wireless.md#airdrop), and in macOS 26
 [AirPlay to the VM](wireless.md#airplay-to-the-vm), go straight from one device to the other and work
 only in some VMs with wireless on.
+
+## Bridge works only on Linux, with a cable
+
+[Bridge](using-reims-ctl.md#bridge-give-a-vm-its-own-address) (`--network bridged`) gives a VM its own
+address on your network, as if it were another computer there. It has limits:
+
+- **Not over Wi-Fi.** A Wi-Fi network delivers only to the device that joined it, so a VM with an
+  address of its own gets nothing there, and Linux refuses to put a Wi-Fi card on a bridge. A laptop
+  needs a network cable or a dock while its VMs with Bridge run.
+- **Not on a Mac.** macOS allows it only to root and to programs Apple has approved for it.
+- **Not on Windows.** QEMU can do it there only with another project's network driver, and reims-ctl
+  installs none.
+- **Not with `--wireless`.** reims-ctl refuses the two together. The VM's Wi-Fi card would put a second
+  address on your network, which we haven't tried.
+- Its SSH port and forwarded ports are kept and not used. The VM has an address of its own instead.
+- If you run Docker, its firewall rules can cut VMs with Bridge off your network. `reims-ctl doctor`
+  says so where this computer filters its bridges, with the command that lets them through.
+- If you change networks while the VM runs, turn its network off and on in System Settings, so that
+  macOS asks for a new address.
+- We haven't tried backing up an iPhone from a VM with Bridge.
 
 ## Apple's iPhone Mirroring doesn't work in a VM
 
@@ -788,20 +812,22 @@ longer while your computer is busy. Later renders of that scene start much soone
 quit Blender and open it again. If you stay on an affected build, render on the processor: in
 Blender's Render Properties, set "Device" to "CPU".
 
-## An app that computes on the GPU can show garbage or hang on an Intel or AMD GPU
+## An app that computes on the GPU could show garbage or hang on an Intel or AMD GPU
 
 On a Linux host with an Intel or AMD GPU, an app that uses the GPU to compute, and not only to draw,
-can hang in a VM, or show garbage or things in the wrong place, the same way each time. Some visual
-effects compute this way too. The cause is in some versions of Mesa, the host's graphics driver:
-26.2.0 to 26.2.6, and 26.3.0. They leave out some of the comparisons such a program makes, so it
-goes on with wrong numbers. NVIDIA GPUs aren't affected.
+could hang in a VM, or show garbage or things in the wrong place, the same way each time. The cause
+is in Mesa, the host's graphics driver, from 26.2.0 to 26.2.6 and in 26.3.0. Where a program
+multiplies numbers and the result can be too large for 32 bits, those versions can leave out a check
+the program makes on it. NVIDIA GPUs aren't affected.
+
+Builds from December 30 on write such a multiplication in a form that keeps the check. To get one
+before the next weekly release, run `reims-ctl update --channel nightly`, then shut the VM down and
+start it again. If you stay on an older build, update Mesa to 26.2.7 or a newer 26.2 version, or to
+26.3.1 or newer.
 
 We found this with small test programs on an Intel GPU, and for AMD GPUs by reading the code that
-Mesa makes of them. Nobody has reported it from a real app yet.
-
-`vulkaninfo --summary` shows your version, in the line `driverInfo`. Update Mesa from your
-Linux distribution, to 26.2.7 or a newer 26.2 version, or to 26.3.1 or newer. Then shut the VM down
-and start it again.
+Mesa makes of them. Nobody has reported it from a real app. If an app still does this with a newer
+build, please tell us.
 
 ## Some OpenGL games could run very slowly
 
@@ -1024,8 +1050,8 @@ switch to another window and back meanwhile.
 
 ## A very fast mouse can turn a game's camera further in an emulated VM
 
-When a game holds the pointer in a VM whose CPU is emulated, such as an Apple silicon VM on an x86-64
-host, macOS gets a very fast mouse's movement in at most about 250 steps a second. macOS moves the
+When a game holds the pointer in a VM whose CPU QEMU emulates, such as a macOS 15 Apple silicon VM on
+an x86-64 host, macOS gets a very fast mouse's movement in at most about 250 steps a second. macOS moves the
 pointer further for a larger step, so with a mouse that reports 1000 times a second the camera may
 turn up to about twice as far for the same movement. Without this, clicks in a game reached our test VM
 up to 18 seconds late. If the camera turns too far, lower the mouse sensitivity in the game.
@@ -1087,6 +1113,10 @@ when `reims-ctl` is updated, until you run the command with `--sip on`. While it
 longer protects its own files and processes from programs with administrator rights, malware among
 them. The command makes the VM a new OpenCore image, so other changes you made in the old one by
 hand are gone; a `csr-active-config` you put there yourself is kept unless you give `--sip`.
+
+The command is for an Apple silicon guest too, where it makes no image, only sets the VM's setting,
+and you needn't shut the VM down first. `csrutil status` in that guest still says `enabled` while the
+protection is off ([using-reims-ctl.md](using-reims-ctl.md) says how to check it).
 
 ## Text your host composes doesn't reach the guest
 
@@ -1253,7 +1283,7 @@ disk in the folder it deletes, and that disk would be lost.
 ## Some VMs can't be suspended
 
 `reims-ctl suspend` works on Linux with an AMD or Intel GPU: for Intel Mac guests with KVM, and for
-arm64 guests on an x86-64 computer, which emulates their CPU. Where it can't save a VM it says why,
+arm64 guests on an x86-64 computer. Where it can't save a VM it says why,
 and the VM runs on as it was. These are the usual cases:
 
 - **An NVIDIA GPU.** Its driver can't give a VM its graphics memory back where it was.

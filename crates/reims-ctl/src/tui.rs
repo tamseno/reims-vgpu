@@ -722,8 +722,16 @@ impl App {
                 let _ = crate::engine::installed_for(&vm, host);
             }
             // What runs an arm64 VM here, which the VM's details and the create's choice name.
-            let _ = crate::engine::installed(Profile::VmappleArm64, host);
+            let arm = Profile::VmappleArm64;
+            let runs = crate::engine::installed(arm, host).name;
             let _ = tx.send(Msg::Looked);
+            // And of each macOS that a create offers, which can be one it doesn't run.
+            if let (Some(_), Ok(qemu)) = (runs, install::qemu_binary(arm)) {
+                for v in ipsw_offers(None).into_iter().filter_map(|o| o.version) {
+                    let _ = crate::engine::found(arm, host, &qemu, Some(&v));
+                }
+                let _ = tx.send(Msg::Looked);
+            }
             let version = install::qemu_version(&qemu)
                 .map(|v| v.replace("QEMU emulator version ", "QEMU "))
                 .unwrap_or_else(|_| paths::tilde(&qemu));
@@ -1446,6 +1454,13 @@ impl App {
             Msg::Looked => {
                 self.asking_qemu = false;
                 self.read_problems();
+                // The question which VM to make says what runs each, which is known now.
+                if let Some(Overlay::Confirm { body, options, .. }) = &mut self.overlay
+                    && options.iter().any(|(_, a)| matches!(a, Action::Create(_)))
+                {
+                    *body = kinds_here(self.host);
+                }
+                self.say_of_ipsws();
             }
             Msg::Gpus(list) => {
                 let options = gpu_options(&list);
@@ -1463,6 +1478,7 @@ impl App {
                 {
                     f.set_options("source", options);
                 }
+                self.say_of_ipsws();
             }
         }
         self.open_waiting();
@@ -2787,7 +2803,7 @@ impl App {
         };
         self.spawn(&vm.config.name.clone(), doing, move |_| {
             let p = logs::bundle(&vm, host)?;
-            let mut s = format!("wrote {}", paths::tilde(&p));
+            let mut s = format!("wrote {}. {}", paths::tilde(&p), logs::still_private(&vm));
             if !logs_on {
                 s.push_str(
                     " · logs were off: turn them on (l), reproduce the problem, and report again",
@@ -2926,17 +2942,6 @@ impl App {
             [] => self.say(crate::host::UNSUPPORTED, Level::Error),
             [profile] => self.open_create_form(*profile),
             _ => {
-                let mut body = String::from("This host runs:");
-                let mut emulated = false;
-                for &p in profiles {
-                    let engine = crate::engine::known(p, host);
-                    body += &format!("\n- {}", p.describe_on(host, engine.as_deref()));
-                    emulated |= crate::engine::emulated(p, host, engine.as_deref());
-                }
-                if emulated {
-                    body += "\n\nTCG, QEMU's emulation, runs an arm64 guest several times slower \
-                             than an arm64 host does.";
-                }
                 let mut options: Vec<(&'static str, Action)> = profiles
                     .iter()
                     .map(|&p| (profile_label(p), Action::Create(p)))
@@ -2944,12 +2949,33 @@ impl App {
                 options.push(("Cancel", Action::None));
                 self.overlay = Some(Overlay::Confirm {
                     title: "New VM".into(),
-                    body,
+                    body: kinds_here(host),
                     options,
                     choice: 0,
                 });
             }
         }
+    }
+
+    /// Has the open form of a new arm64 VM say of each macOS that is known to run emulated here,
+    /// beside others that don't, that it does.
+    fn say_of_ipsws(&mut self) {
+        let Some(Overlay::Form(FormKind::Create(p), f)) = &mut self.overlay else {
+            return;
+        };
+        let (p, host) = (*p, self.host);
+        if p != Profile::VmappleArm64 || crate::engine::known(p, host).own().is_none() {
+            return;
+        }
+        let slow = |o: IpswOffer| {
+            let version = o.version?;
+            let runs = crate::engine::known_with(p, host, &version);
+            let major = version.split('.').next()?;
+            let said = format!("macOS {major} is emulated: several times slower.");
+            runs.emulates(p, host).then_some((o.id, said))
+        };
+        let says = ipsw_offers(self.ipsw_catalog.as_ref()).into_iter();
+        f.set_says("source", says.filter_map(slow).collect());
     }
 
     /// The form of a new VM of `profile`, one the host runs.
@@ -3012,6 +3038,7 @@ impl App {
             fields.extend(place_fields(profile));
             let form = Form::new("New arm64 VM", "create", fields);
             self.overlay = Some(Overlay::Form(FormKind::Create(profile), form));
+            self.say_of_ipsws();
             return;
         }
         let mut fields = vec![
@@ -3100,16 +3127,18 @@ impl App {
                  download of the release. Turn it on in the VM's edit form once macOS is set up.",
             )
             .tip(NETWORK_TIP),
-            Field::text(
-                "ssh_port",
-                "SSH port",
-                "",
-                "Optional: a port on 127.0.0.1 forwarded to the guest's SSH (Remote Login).",
-            )
-            .optional("none")
-            .tip(SSH_PORT_TIP)
-            .show_if("network", &["yes"]),
         ]);
+        fields.extend(bridged_field(false, self.host.os));
+        fields.extend([Field::text(
+            "ssh_port",
+            "SSH port",
+            "",
+            "Optional: a port on 127.0.0.1 forwarded to the guest's SSH (Remote Login).",
+        )
+        .optional("none")
+        .tip(SSH_PORT_TIP)
+        .hide_if("bridged", "yes")
+        .show_if("network", &["yes"])]);
         if crate::wireless::gives_wireless(profile, self.host.os) {
             fields.push(wireless_field(false, self.host.os));
         }
@@ -3314,6 +3343,9 @@ impl App {
                 "User-mode networking (NAT).",
             )
             .tip(NETWORK_TIP),
+        ]);
+        fields.extend(bridged_field(c.network.bridged, self.host.os));
+        fields.extend([
             Field::text(
                 "ssh_port",
                 "SSH port",
@@ -3325,6 +3357,7 @@ impl App {
             )
             .tip(SSH_PORT_TIP)
             .placeholder("none")
+            .hide_if("bridged", "yes")
             .show_if("network", &["yes"]),
             Field::text(
                 "forwards",
@@ -3336,6 +3369,7 @@ impl App {
                  network in, and udp: is for UDP.",
             )
             .placeholder("none")
+            .hide_if("bridged", "yes")
             .show_if("network", &["yes"]),
             Field::text(
                 "stop_timeout",
@@ -3634,8 +3668,14 @@ impl App {
                     .flatten()
                     .map(|n| format!("; {n}"))
                     .unwrap_or_default();
+                let bridge = (!was.config.network.is_bridged())
+                    .then(|| crate::bridge::notes(&vm, self.host))
+                    .into_iter()
+                    .flatten()
+                    .map(|n| format!("; {n}"))
+                    .collect::<String>();
                 self.say(
-                    &format!("{name}: saved{note}{webcam}{driver}{firewall}"),
+                    &format!("{name}: saved{note}{webcam}{driver}{firewall}{bridge}"),
                     Level::Ok,
                 );
                 self.reload()?;
@@ -3762,7 +3802,8 @@ impl App {
         }
         if f.is_shown("network") {
             s.network = f.toggle("network");
-            if s.network {
+            s.bridged = f.is_shown("bridged") && f.toggle("bridged");
+            if f.is_shown("ssh_port") {
                 s.ssh_port = ssh_port_field(f)?;
             }
         }
@@ -4499,6 +4540,15 @@ fn audio_stream_field(
     Field::choice(key, label, options, &current.to_string(), help).show_if("audio", &["on"])
 }
 
+/// Bridge, whether the VM is on the host's own network ([`crate::bridge`]): on a host whose VMs can
+/// be, and where a VM of such a host's came from there, to turn it off.
+fn bridged_field(on: bool, os: Os) -> Option<Field> {
+    let help = "Gives the VM its own address on your network.";
+    (on || os == Os::Linux).then(|| {
+        (Field::toggle("bridged", "Bridge", on, help).tip(help)).show_if("network", &["yes"])
+    })
+}
+
 /// Whether the VM has the host's Wi-Fi and Bluetooth ([`crate::wireless`]).
 fn wireless_field(on: bool, os: Os) -> Field {
     let help = match os {
@@ -4643,6 +4693,7 @@ fn layout_from(f: &Form) -> Result<create::CpuLayout> {
 /// A new VM's directory, CPUs and memory: the create forms' fields.
 fn place_fields(profile: Profile) -> Vec<Field> {
     let cpus = create::default_layout(profile);
+    let runs = crate::engine::known(profile, Host::current());
     let of_name = paths::tilde(&create::default_dir(create::NAME_PLACEHOLDER));
     let mut fields = vec![
         Field::path(
@@ -4662,7 +4713,7 @@ fn place_fields(profile: Profile) -> Vec<Field> {
         Field::text(
             "memory",
             "Memory",
-            &format_mib(create::default_memory_mib()),
+            &format_mib(create::default_memory_mib(profile, runs.own())),
             &format!(
                 "Such as 8 GB; this host has {}.",
                 format_mib(create::host_memory_mib() / 1024 * 1024)
@@ -4836,6 +4887,9 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
         c.logs.level = f.text("log_level");
     }
     c.network.enabled = f.toggle("network");
+    if f.is_shown("bridged") {
+        c.network.bridged = f.toggle("bridged");
+    }
     if f.is_shown("ssh_port") {
         c.network.ssh_port = ssh_port_field(f)?;
     }
@@ -5060,8 +5114,8 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               one, which reims-ctl downloads from Apple (15 to 26 GB) and keeps for the next,
               or an IPSW you have, restored onto its new disk, or as a copy of a VM you have in
               UTM or a similar app. On x86-64 Linux and Windows,
-              which run both, it asks which first; there an arm64 VM is emulated by TCG,
-              several times slower
+              which run both, it asks which first, and says where an arm64 VM is emulated, which
+              is several times slower
   s           start it. An x86-64 VM's About This Mac names this host's processor family,
               Core i3 to i9 or Xeon (a Core Ultra 7 or a Ryzen 7 as Core i7), its cores
               the VM's rounded up to a power of two (reims-ctl start --help says more).
@@ -5491,6 +5545,28 @@ fn profile_label(p: Profile) -> &'static str {
     }
 }
 
+/// What the question which VM to make says: what `host` runs and on what, as far as that is known
+/// now, and how slow it is where TCG runs one.
+fn kinds_here(host: Host) -> String {
+    let mut body = String::from("This host runs:");
+    let mut slow = false;
+    for &p in Profile::supported_on(host) {
+        let runs = crate::engine::known(p, host);
+        body += &format!("\n- {}", runs.describe(p, host));
+        slow |= runs.emulates(p, host);
+    }
+    if slow {
+        body += "\n\nTCG, QEMU's emulation, runs an arm64 guest several times slower than an arm64 \
+                 host does.";
+        for why in
+            (Profile::supported_on(host).iter()).filter_map(|p| crate::engine::why_slow(*p, host))
+        {
+            body += &format!(" {why}");
+        }
+    }
+    body
+}
+
 /// The arm64 form's choices of macOS: the newest that's supported (`latest`), by its name once
 /// Apple's catalog is read, first; then, newest first, the other releases to download
 /// (reims-restore's releases.rs), each by its build, and the IPSWs downloaded, each by its path;
@@ -5499,6 +5575,23 @@ fn profile_label(p: Profile) -> &'static str {
 fn ipsw_options(
     catalog: Option<&Result<Vec<reims_restore::catalog::Entry>, String>>,
 ) -> Vec<(String, String)> {
+    let offers = ipsw_offers(catalog).into_iter();
+    offers.map(|o| (o.id, o.label)).collect()
+}
+
+/// One of [`ipsw_options`].
+struct IpswOffer {
+    id: String,
+    label: String,
+    /// The macOS it is, where that is known.
+    version: Option<String>,
+}
+
+fn ipsw_offers(
+    catalog: Option<&Result<Vec<reims_restore::catalog::Entry>, String>>,
+) -> Vec<IpswOffer> {
+    let offer =
+        |id: String, label: String, version: Option<String>| IpswOffer { id, label, version };
     use reims_restore::{catalog, releases};
     let have = crate::ipsw::on_disk();
     let listed = catalog
@@ -5512,7 +5605,7 @@ fn ipsw_options(
     let mut latest = Vec::new();
     if newest.is_none() {
         let label = "The newest supported macOS, to download";
-        latest.push(("latest".into(), label.into()));
+        latest.push(offer("latest".into(), label.into(), None));
     }
     let mut rest = Vec::new();
     for e in offers {
@@ -5528,21 +5621,24 @@ fn ipsw_options(
                 false => "the newest supported",
             };
             let label = format!("macOS {}, {which}, to download{size}", e.release());
-            latest.push(("latest".into(), label));
+            latest.push(offer("latest".into(), label, Some(e.version)));
         } else {
             let label = format!("macOS {}, to download{size}", e.release());
-            rest.push((e.version, e.build.clone(), (e.build, label)));
+            let of = offer(e.build.clone(), label, Some(e.version.clone()));
+            rest.push((e.version, e.build, of));
         }
     }
     for o in have {
         let label = format!("macOS {} ({}), downloaded", o.version, o.build);
-        rest.push((o.version, o.build, (o.path.display().to_string(), label)));
+        let of = offer(o.path.display().to_string(), label, Some(o.version.clone()));
+        rest.push((o.version, o.build, of));
     }
     rest.sort_by(|a, b| catalog::newer(&b.0, &b.1, &a.0, &a.1));
-    let mut v: Vec<(String, String)> = latest;
+    let mut v = latest;
     v.extend(rest.into_iter().map(|r| r.2));
-    v.push(("path".into(), "An IPSW of my own".into()));
-    v.push(("vm".into(), "A VM I have in UTM or a similar app".into()));
+    v.push(offer("path".into(), "An IPSW of my own".into(), None));
+    let other = "A VM I have in UTM or a similar app";
+    v.push(offer("vm".into(), other.into(), None));
     v
 }
 
@@ -6161,7 +6257,7 @@ mod tests {
         let labels: Vec<_> = options.iter().map(|o| o.0).collect();
         assert_eq!(labels, ["x86-64 macOS", "arm64 macOS", "Cancel"]);
         assert!(
-            body.contains("arm64 macOS guest (vmapple and Ambrosia, emulated by TCG)"),
+            body.contains("\n- arm64 macOS guest (vmapple and Ambrosia)") && !body.contains("TCG"),
             "{body}"
         );
         press(&mut app, [KeyCode::Esc]);
@@ -6301,7 +6397,7 @@ mod tests {
     /// place.
     #[test]
     fn the_offer_to_restart_runs_the_reims_ctl_an_update_installed() {
-        let mut app = App::with(Host::current());
+        let mut app = App::with(LINUX);
         let exe = PathBuf::from("/opt/bin/reims-ctl");
         app.restart_offer(exe.clone());
         let Some(Overlay::Confirm {
@@ -6662,7 +6758,7 @@ mod tests {
     fn a_busy_form_closes_once_its_work_succeeds_and_opens_again_if_it_fails() {
         // The list each work's end reads again is of these VMs, not the user's.
         let _env = crate::testenv::Env::new("tui-busy");
-        let mut app = App::with(Host::current());
+        let mut app = App::with(LINUX);
         let busy = |app: &mut App, id| {
             let mut f = Form::new("t", "save", Vec::new());
             f.busy = Some((id, "working".into()));
@@ -6775,8 +6871,10 @@ mod tests {
         }
     }
 
+    /// The app of a Linux host, whatever host the test runs on, as the forms differ by it: a test of
+    /// another host sets `app.host`.
     fn test_app(rows: Vec<VmRow>) -> App {
-        let mut app = App::with(Host::current());
+        let mut app = App::with(LINUX);
         app.rows = rows;
         app.table.select(Some(0));
         app.gpus = Some(Vec::new());
@@ -8084,10 +8182,17 @@ mod tests {
                 (got, want) => panic!("{typed}: {got:?}, not {want:?}"),
             }
         }
+        // Bridged, a VM has no forwards of this computer's ports.
         press(&mut app, [KeyCode::Up, KeyCode::Up]);
+        assert_eq!(form(&app).focused_key(), "bridged");
+        press(&mut app, [KeyCode::Char('y')]);
+        assert!(!form(&app).is_shown("forwards") && !form(&app).is_shown("ssh_port"));
+        assert_eq!(saved(&app).unwrap(), [smb, mdns], "kept while bridged");
+        press(&mut app, [KeyCode::Char('n')]);
+        press(&mut app, [KeyCode::Up]);
         assert_eq!(form(&app).focused_key(), "network");
         press(&mut app, [KeyCode::Char('n')]);
-        assert!(!form(&app).is_shown("forwards"));
+        assert!(!form(&app).is_shown("forwards") && !form(&app).is_shown("bridged"));
         assert_eq!(
             saved(&app).unwrap(),
             [smb, mdns],
@@ -8310,6 +8415,7 @@ mod tests {
             aux: "aux.img".into(),
             ecid: 0x9e35_f01e_dc0c_5536,
             serial: None,
+            sip_off: false,
         });
         c.audio.enabled = true;
         c.network.ssh_port = Some(2222);
@@ -8342,6 +8448,7 @@ mod tests {
                 "logs",
                 "log_level",
                 "network",
+                "bridged",
                 "ssh_port",
                 "forwards",
                 "stop_timeout",
@@ -8354,7 +8461,7 @@ mod tests {
                 "gpu" => gpu,
                 "audio" | "audio_input" | "audio_output" => audio,
                 "wireless" => wireless,
-                "webcam" => host.os == Os::Linux,
+                "webcam" | "bridged" => host.os == Os::Linux,
                 _ => true,
             });
             assert_eq!(keys, want.collect::<Vec<_>>(), "{host:?}");
@@ -8976,7 +9083,7 @@ mod tests {
         let mut reg = Registry::default();
         reg.add("t", &dir).unwrap();
         reg.save().unwrap();
-        let mut app = App::with(Host::current());
+        let mut app = App::with(LINUX);
         app.reload().unwrap();
         let mut vm = Vm::load(&dir).unwrap();
         vm.config.memory_mib = 8192;

@@ -1014,6 +1014,7 @@ fn preflight_on(
     // it was given; so are its USB devices that hold one.
     crate::disks::check_start(vm, host)?;
     crate::usb::check_start(vm)?;
+    crate::bridge::preflight(vm, host)?;
     if c.profile == Profile::VmappleArm64
         && let Some(why) = crate::host::arm64_cpu_problem(host)
     {
@@ -1232,6 +1233,11 @@ pub fn most_mapped(
         .unwrap_or(new)
 }
 
+/// The groups an account can join to open `/dev/udmabuf` or a render node: those that distributions
+/// have for such devices. Another that owns one, as a container's own group of the host's number,
+/// can open far more (disk, kmem), so nothing here says to join it.
+const DEVICE_GROUPS: [&str; 3] = ["kvm", "render", "video"];
+
 /// What keeps the library from opening `/dev/udmabuf`, which every Linux host needs: the guest's
 /// memory reaches the GPU through it, and without it the library's views of that memory take a
 /// kernel mapping per 4 KiB page, past `vm.max_map_count` at 3840 x 2160 even at the guest's
@@ -1284,9 +1290,15 @@ pub fn udmabuf_message(e: &std::io::Error, group: Option<(u32, String)>, over_ss
     if e.kind() != std::io::ErrorKind::PermissionDenied {
         return format!("/dev/udmabuf doesn't open ({e}): {WHY}. {load}");
     }
-    if gid == 0 {
+    if !DEVICE_GROUPS.contains(&name.as_str()) {
+        let whose = match gid {
+            0 => format!("Only root can open /dev/udmabuf ({e})"),
+            _ => format!(
+                "You can't open /dev/udmabuf ({e}), and its group, {name}, is not one to join for it"
+            ),
+        };
         return format!(
-            "Only root can open /dev/udmabuf ({e}): {WHY}. Give it to the kvm group with a udev \
+            "{whose}: {WHY}. Give it to the kvm group with a udev \
              rule, a file in /etc/udev/rules.d holding KERNEL==\"udmabuf\", GROUP=\"kvm\", \
              MODE=\"0660\", add yourself to kvm (sudo usermod -aG kvm $USER), and restart"
         );
@@ -1344,9 +1356,16 @@ pub fn closed_render_node() -> Option<String> {
 /// whether reims-ctl runs over ssh.
 pub fn render_node_message(node: &Path, gid: u32, group: &str, over_ssh: bool) -> String {
     let node = node.display();
-    if gid == 0 {
+    if !DEVICE_GROUPS.contains(&group) {
+        let whose = match gid {
+            0 => format!("only root can open {node}, which your GPU's driver needs"),
+            _ => format!(
+                "you can't open {node}, which your GPU's driver needs, and its group, {group}, is \
+                 not one to join for it"
+            ),
+        };
         return format!(
-            "only root can open {node}, which your GPU's driver needs. Give it to the render group \
+            "{whose}. Give it to the render group \
              with a udev rule, a file in /etc/udev/rules.d holding SUBSYSTEM==\"drm\", \
              KERNEL==\"renderD*\", GROUP=\"render\", MODE=\"0660\", add yourself to render (sudo \
              usermod -aG render $USER), and restart"
@@ -1532,6 +1551,7 @@ pub fn problems(vm: &Vm, host: Host) -> Vec<String> {
 pub fn warnings(vm: &Vm, host: Host) -> Vec<String> {
     let mut w = warnings_on(vm, host, crate::host::host_aes());
     w.extend(crate::wireless::left_out(vm, host));
+    w.extend(crate::bridge::notes(vm, host));
     w
 }
 
@@ -2274,6 +2294,7 @@ fn context_of(
         disk_counts_lazily: crate::snapshot::counts_lazily(&vm.disk()),
         bluetooth_address: crate::wireless::address_file(vm, wireless.bluetooth, &qemu),
         webcam: crate::webcam::given(vm, host),
+        bridge: crate::bridge::named(),
         bluetooth_sets: wireless.bluetooth && crate::bluetooth_advertising::told(vm),
         wireless,
         starts: starts.join().unwrap_or_default(),
@@ -2788,7 +2809,8 @@ fn prepare_run(vm: &Vm) -> Result<std::path::PathBuf> {
     }
     std::fs::create_dir_all(vm.logs_dir())?;
     rotate(&vm.qemu_log());
-    if vm.config.logs.enabled {
+    // With logs off a report writes an arm64 VM's there ([`crate::logs`]).
+    if vm.config.logs.enabled || vm.config.profile == Profile::VmappleArm64 {
         rotate(&vm.serial_log());
     }
     if let Some(d) = sock.parent().filter(|d| *d != vm.dir) {
@@ -3667,6 +3689,7 @@ fn bring_back(
         );
     }
     let saved = crate::suspend::open(vm)?;
+    crate::bridge::goes_back(vm, host, &saved.args())?;
     if !extras.is_none() || (headless && !saved.headless()) {
         bail!(
             "{name} is suspended and comes back as it ran, so --headless, --extra-args and --env \
@@ -3777,8 +3800,10 @@ fn run_qemu(
     let free = crate::os::memory_free_mib();
     let saved = crate::suspend::saved(vm);
     let ram = vm.config.memory_mib;
+    let engine = crate::engine::of_args(&inv.args);
+    let beside = crate::engine::beside_ram_mib(vm.config.profile, host, engine.as_deref());
     let short = free
-        .and_then(|free| short_host_note(vm.name(), ram, free, saved))
+        .and_then(|free| short_host_note(vm.name(), ram, beside, free, saved))
         .or_else(|| {
             // A suspended VM's RAM can't change, and its start before the suspend said so.
             let note = crate::create::memory_note(ram, vm.config.profile).filter(|_| !saved)?;
@@ -3820,6 +3845,9 @@ fn run_qemu(
         }
         if let Some(n) = &short {
             writeln!(log, "warning: {n}")?;
+        }
+        if let Some(monitor) = crate::engine::monitor_line(&inv.program, &inv.args) {
+            writeln!(log, "{monitor}")?;
         }
         log.write_all(inv.shell_script("the command").as_bytes())?;
         writeln!(log, "----")?;
@@ -4153,6 +4181,9 @@ fn begin_script_log(vm: &Vm, headless: bool, command: &Invocation) -> Result<()>
         writeln!(log, "{HEADLESS_START}")?;
     }
     writeln!(log, "{SCRIPT_START}")?;
+    if let Some(monitor) = crate::engine::monitor_line(&command.program, &command.args) {
+        writeln!(log, "{monitor}")?;
+    }
     log.write_all(command.shell_script("the command").as_bytes())?;
     writeln!(log, "----")?;
     Ok(())
@@ -4891,26 +4922,34 @@ fn gib(mib: u64) -> String {
 /// guest out of it too, about 1 GiB in use on a Radeon 780M (measured).
 const HOST_KEEPS_MIB: u64 = 2048;
 
-/// What a start says where the VM's RAM, `memory_mib`, leaves the host less than
+/// What a start says where the VM's RAM, `memory_mib`, and the `beside_mib` that what runs it takes
+/// beside that, at most ([`crate::engine::beside_ram_mib`]), leave the host less than
 /// [`HOST_KEEPS_MIB`] of the memory it can give now, `free_mib` ([`crate::os::memory_free_mib`]),
 /// and what to do. The VM starts all the same: a host with swap gives it the RAM, and is slow for
 /// it. `reims-ctl set`, which gives a VM less, refuses a suspended one (`saved`). None where the
 /// host keeps enough.
-pub fn short_host_note(name: &str, memory_mib: u64, free_mib: u64, saved: bool) -> Option<String> {
-    let left = free_mib.saturating_sub(memory_mib);
+pub fn short_host_note(
+    name: &str,
+    memory_mib: u64,
+    beside_mib: u64,
+    free_mib: u64,
+    saved: bool,
+) -> Option<String> {
+    let left = free_mib.saturating_sub(memory_mib + beside_mib);
     if left >= HOST_KEEPS_MIB {
         return None;
     }
-    let ram = gib(memory_mib);
-    let short = match left {
-        0 => format!(
-            "takes {ram} of RAM, and this host has {} free",
-            gib(free_mib)
-        ),
+    let ram = match beside_mib {
+        0 => format!("{} of RAM", gib(memory_mib)),
         _ => format!(
-            "takes {ram} of RAM, which leaves this host {} free",
-            gib(left)
+            "{} of RAM and up to {} more as it runs",
+            gib(memory_mib),
+            gib(beside_mib)
         ),
+    };
+    let short = match left {
+        0 => format!("takes {ram}, and this host has {} free", gib(free_mib)),
+        _ => format!("takes {ram}, which leaves this host {} free", gib(left)),
     };
     let less = if saved {
         String::from("as its RAM can't change while it is suspended")
@@ -6950,9 +6989,9 @@ mod tests {
     /// for a suspended VM, which the command refuses; one that leaves 2 GiB says nothing.
     #[test]
     fn a_start_that_leaves_the_host_short_of_memory_says_so() {
-        assert_eq!(short_host_note("mac", 8192, 10240, false), None);
+        assert_eq!(short_host_note("mac", 8192, 0, 10240, false), None);
         assert_eq!(
-            short_host_note("mac", 8192, 9728, false).as_deref(),
+            short_host_note("mac", 8192, 0, 9728, false).as_deref(),
             Some(
                 "mac takes 8 GB of RAM, which leaves this host 1.5 GB free, so the whole \
                  computer may become slow or stop responding: close programs, or give the VM less \
@@ -6960,14 +6999,19 @@ mod tests {
             )
         );
         for free in [8192, 3584] {
-            let note = short_host_note("mac", 8192, free, false).unwrap();
+            let note = short_host_note("mac", 8192, 0, free, false).unwrap();
             let has = format!(
                 "mac takes 8 GB of RAM, and this host has {} free",
                 gib(free)
             );
             assert!(note.starts_with(&has), "{note}");
         }
-        let note = short_host_note("mac", 8192, 9728, true).unwrap();
+        // What runs the VM takes its own beside the RAM.
+        assert_eq!(short_host_note("mac", 8192, 4096, 14336, false), None);
+        let note = short_host_note("mac", 8192, 4096, 13312, false).unwrap();
+        let has = "mac takes 8 GB of RAM and up to 4 GB more as it runs, which leaves this host 1 GB free";
+        assert!(note.starts_with(has), "{note}");
+        let note = short_host_note("mac", 8192, 0, 9728, true).unwrap();
         let end = ": close programs, as its RAM can't change while it is suspended";
         assert!(note.ends_with(end), "{note}");
     }
@@ -7285,6 +7329,24 @@ mod tests {
             m.contains("Only root") && m.contains("GROUP=\"kvm\""),
             "{m}"
         );
+        // A group that opens more than such devices, or has no name, is not one to join.
+        for name in ["kmem", "disk", "wheel", "961"] {
+            let m = udmabuf_message(&denied, Some((961, name.into())), false);
+            assert!(m.contains(&format!("its group, {name}, is not one")), "{m}");
+            assert!(
+                m.contains("GROUP=\"kvm\"") && !m.contains(&format!("-aG {name}")),
+                "{m}"
+            );
+            let m = render_node_message(Path::new("/dev/dri/renderD128"), 961, name, false);
+            assert!(m.contains(&format!("its group, {name}, is not one")), "{m}");
+            assert!(
+                m.contains("GROUP=\"render\"") && !m.contains(&format!("-aG {name}")),
+                "{m}"
+            );
+        }
+        let script = include_str!("../../../scripts/install-ctl.sh");
+        let groups = format!("device_groups='^({})$'\n", DEVICE_GROUPS.join("|"));
+        assert!(script.contains(&groups), "{groups}");
         let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert!(udmabuf_message(&missing, None, false).contains("modprobe udmabuf"));
         #[cfg(unix)]

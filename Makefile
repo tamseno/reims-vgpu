@@ -26,7 +26,8 @@
 #               x86_64-w64-mingw32-gcc is not on the PATH. CTL_UNDER=COMMAND
 #               runs the tests under it
 #   make check-ctl-lints
-#               the lints of check-ctl alone, each run whatever failed before
+#               the lints of check-ctl alone, each run whatever failed before;
+#               CTL_RUSTDOC= leaves rustdoc out
 #   make clean  remove build/, QEMU's build included
 #
 # QEMU_CONFIGURE adds options to QEMU's configure and runs it again.
@@ -155,13 +156,17 @@ CTL_WORKSPACES := crates/reims-ctl crates/reims-ctl-gui crates/reims-restore
 CTL_WINDOWS := x86_64-pc-windows-gnullvm
 CTL_MINGW := x86_64-w64-mingw32
 # What the lints build for, and with which C compiler: on Windows its own host is that target.
+# Cargo's build.warnings denies the warnings of every crate of this tree. `-D warnings` reaches the
+# workspaces' members alone, and a crate under reims-ctl-gui's vendor/, which is none, would print its
+# own at each user's install.
 ifeq ($(OS),Windows_NT)
 CTL_TARGETS := host
-CTL_ENV := env
+CTL_ENV := env CARGO_BUILD_WARNINGS=deny
 else
 CTL_TARGETS := host $(CTL_WINDOWS)
-CTL_ENV := env CC_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-gcc AR_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-ar
+CTL_ENV := env CARGO_BUILD_WARNINGS=deny CC_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-gcc AR_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-ar
 endif
+CTL_RUSTDOC := yes
 CTL_DOC := --workspace --no-deps --document-private-items --all-features
 
 # Its lints, all of them, whatever one before found: the last line names each that failed.
@@ -183,7 +188,7 @@ endif
 		for w in $(CTL_WORKSPACES); do \
 			lint "clippy$$on in $$w" $(CTL_ENV) \
 				cargo clippy --manifest-path $$w/Cargo.toml --workspace --all-targets --keep-going "$$@" -- -D warnings; \
-			lint "rustdoc$$on in $$w" $(CTL_ENV) RUSTDOCFLAGS="-D warnings" \
+			[ -z "$(CTL_RUSTDOC)" ] || lint "rustdoc$$on in $$w" $(CTL_ENV) RUSTDOCFLAGS="-D warnings" \
 				cargo doc --manifest-path $$w/Cargo.toml $(CTL_DOC) --keep-going "$$@"; \
 		done; \
 	done; \

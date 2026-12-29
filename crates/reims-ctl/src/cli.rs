@@ -488,7 +488,8 @@ pub enum Cmd {
         size: u64,
     },
     /// Replace a VM's OpenCore image with one the installed reims-util makes, presenting
-    /// the same Mac
+    /// the same Mac; with --sip, turn System Integrity Protection off or on, in an Apple silicon
+    /// VM too
     #[command(name = "update-opencore", after_help = UPDATE_OPENCORE_HELP)]
     UpdateOpencore {
         name: String,
@@ -533,6 +534,21 @@ pub enum Cmd {
         /// What to do; how the service stands without it
         #[arg(value_enum)]
         action: Option<SharingAction>,
+    },
+    /// Show, set up or remove Bridge, a VM's own address on your network (Linux, with a cable)
+    ///
+    /// Show, set up or remove Bridge: what the VMs with --network bridged need of this host: QEMU's bridge
+    /// helper, and a bridge on this host's wired network card, which NetworkManager makes where
+    /// there is none. Both ask for sudo and say first what they change. This host keeps its address,
+    /// and NetworkManager undoes the change by itself unless you say that the network still works.
+    Bridge {
+        /// What to do; how it stands without it
+        #[arg(value_enum)]
+        action: Option<BridgeAction>,
+        /// With install, a bridge this host has already, with its network card on it (default: the
+        /// one it is on its network with)
+        #[arg(value_name = "BRIDGE")]
+        name: Option<String>,
     },
     /// List this host's disks, and give a VM whole ones or take them back (Linux)
     #[command(after_help = DISKS_HELP)]
@@ -678,6 +694,14 @@ pub enum OnOff {
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum BridgeAction {
+    /// Set it up, or set it up again on another bridge
+    Install,
+    /// Take it out again
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum SharingAction {
     /// Install it, or renew it after an update
     Install,
@@ -692,7 +716,7 @@ stops.
 
 An arm64 VM's first start runs its first boot, in which macOS makes its Data volume and then \
 resets the VM. The start waits for that reset, finishes the VM and starts it again on its own; \
-emulated, as on an x86-64 host, that boot takes far longer. Where the start ends first (Ctrl-C, \
+where TCG emulates the VM's CPU, that boot takes far longer. Where the start ends first (Ctrl-C, \
 a closed terminal, a stop), the VM's next start finishes it.
 
 On Linux, the VM's QEMU runs in a systemd user unit of its own, reims-ctl-NAME.scope, so it gets \
@@ -876,7 +900,8 @@ fn report_help() -> String {
          as the VM's disk names it, and on Linux, for a running VM, the flags its QEMU runs with that reims-ctl start would \
          not give it now and those start would add, the checksum of the VM's firmware, what the \
          PCI devices are that you gave it, and whether this computer asks a public, a private or \
-         its own name server, without the address; \
+         its own name server, without the address; for an arm64 VM on an x86-64 computer, what \
+         runs it and what that says of this computer; \
          vulkaninfo.txt, all vulkaninfo says about this host's \
          Vulkan drivers and GPUs, below a line that says how it ended: its exit status, that it \
          was stopped after {} s, or that vulkaninfo isn't installed (on Linux and on a Mac, the \
@@ -930,8 +955,8 @@ fn report_help() -> String {
          VM's MAC, Mac identity, USB and disk serials and environment values named TOKEN, \
          PASSWORD or SECRET. Its logs have stand-ins for every network and Bluetooth address too, \
          and on Linux for the names of the Wi-Fi networks and Bluetooth devices this computer \
-         knows, its own name and your full one. It still names the VM, and its logs hold whatever else was written \
-         to them, a MAC or a device the VM no longer has among it, so look through the zip before \
+         knows, its own name and your full one. It still names the VM and says what \
+         hardware this computer has, and its logs hold whatever else was written to them, a MAC or a device the VM no longer has among it, so look through the zip before \
          posting it.",
         logs::VULKANINFO_LIMIT.as_secs(),
         logs::GPU_CHECK_LIMIT.as_secs(),
@@ -1005,7 +1030,10 @@ macOS's startup disk at once. So is System Integrity Protection, unless --sip gi
 OpenCore sets it at each start, so csrutil in the VM's Recovery doesn't change it for good. With it \
 off, macOS no longer protects its own files and processes from programs with administrator rights, \
 malware among them. Whatever else was changed in the old image is not carried over. The \
-VM must be stopped.";
+VM must be stopped.
+
+An Apple silicon (arm64) VM boots without OpenCore, and takes --sip alone, from its next start: \
+the protection stays off until --sip on, though csrutil status in the VM still says enabled.";
 
 /// `webcams --help`'s account of what `set --webcam` gives a VM.
 const WEBCAMS_HELP: &str = "\
@@ -1175,8 +1203,9 @@ fn create_examples_on(host: Host) -> String {
 
     # Download the newest supported macOS's IPSW from Apple (about 25 GB, kept for the next
     # VM; a stopped download continues), restore it onto a new 128G disk, with tickets Apple
-    # signs for the VM, and start it. On x86-64 Linux or Windows the VM runs emulated
-    # (QEMU's TCG), far slower than on an arm64 host
+    # signs for the VM, and start it. On x86-64 Linux it runs on Rootstock where your
+    # computer can (reims-ctl doctor says), with macOS 26 and later. Elsewhere on x86-64
+    # it runs emulated (QEMU's TCG), far slower
     reims-ctl create mac --ipsw latest --start
 
     # An earlier macOS, downloaded the same way, by its version, or by its first number for
@@ -1615,11 +1644,14 @@ pub struct Settings {
     /// macOS asks whether the VM may use the microphone the first time one of its apps records
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub audio: Option<bool>,
-    /// Its network card, on user-mode NAT (default true); --network false gives it none, as an
-    /// offline installer's install is best done. An arm64 VM with networking off still has a
-    /// card, connected to nothing: macOS needs one to start its display
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub network: Option<bool>,
+    /// Its network: true, on this computer's connection (the default, user-mode NAT); bridged,
+    /// Bridge, which gives the VM its own address on your network, on a Linux host with a network
+    /// cable (reims-ctl bridge install sets that up once); or false, none, as an offline
+    /// installer's install is best done. An arm64 VM with networking off still has a card,
+    /// connected to nothing: macOS needs one to start its display
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "true|bridged|false",
+        value_parser = vm::NetworkSetting::parse)]
+    pub network: Option<vm::NetworkSetting>,
     /// This host's Wi-Fi and Bluetooth, which the host goes on using (default off). Linux hosts:
     /// Wi-Fi in macOS 11 to 15 and 26, or in an arm64 VM's 14.6.1, 15.6.1 and 26.6.2, where
     /// NetworkManager runs it; Bluetooth in x86-64 VMs, once the sharing service is installed
@@ -2184,6 +2216,16 @@ pub fn main(cli: Cli) -> Result<i32> {
                 Some(SharingAction::Remove) => bluetooth_sharing::remove(host)?,
             }
         ),
+        Cmd::Bridge { action, name } => println!(
+            "{}",
+            match (action, name.as_deref()) {
+                (Some(BridgeAction::Install), name) =>
+                    crate::bridge::install(host, name, &confirm)?,
+                (_, Some(name)) => bail!("{name} is given with install alone"),
+                (Some(BridgeAction::Remove), None) => crate::bridge::remove(host)?,
+                (None, None) => crate::bridge::status(host),
+            }
+        ),
         Cmd::Disks { name, add, remove } => disks(host, name.as_deref(), &add, &remove)?,
         Cmd::Logs {
             name,
@@ -2215,6 +2257,7 @@ pub fn main(cli: Cli) -> Result<i32> {
             );
             let p = logs::bundle(&vm, host)?;
             println!("wrote {}", p.display());
+            println!("{}", logs::still_private(&vm));
             if !vm.config.logs.enabled {
                 println!(
                     "logs were off for {name}: turn them on (reims-ctl set {name} --logs), reproduce, and report again for the library's log"
@@ -2722,7 +2765,9 @@ fn spec_given(a: &CreateArgs) -> Result<Spec> {
     }
     s.logs = given.logs.unwrap_or(false);
     s.audio = given.audio.unwrap_or(true);
-    s.network = given.network.unwrap_or(true);
+    let network = given.network.unwrap_or(vm::NetworkSetting::Shared);
+    s.network = network != vm::NetworkSetting::Off;
+    s.bridged = network == vm::NetworkSetting::Bridged;
     s.wireless = given.wireless.unwrap_or(false);
     s.ssh_port = given.ssh_port;
     s.forwards = given.forwards()?.unwrap_or_default();
@@ -2765,6 +2810,9 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
         && let Some(lacks) = crate::qemu::lacks_sound(vm.config.profile, host, engine.as_deref())
     {
         println!("{name} has {lacks}");
+    }
+    if vm.config.network.is_bridged() {
+        set_up_bridge(&vm, host);
     }
     if vm.config.wireless {
         set_up_wireless(&vm, host);
@@ -2900,6 +2948,25 @@ fn set_up_wireless(vm: &Vm, host: Host) {
         println!("{}: {w}", vm.name());
     }
     tell_left_out(vm, host);
+}
+
+/// What follows a VM given Bridge: on a terminal, where this host isn't set up for that, the
+/// offer to do it; then what keeps the VM off the network, and that its forwards are not made.
+fn set_up_bridge(vm: &Vm, host: Host) {
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if terminal && crate::bridge::ready(host).is_err() {
+        match crate::bridge::install(host, None, &confirm) {
+            Ok(said) => println!("{said}"),
+            Err(e) => eprintln!("warning: {e:#}"),
+        }
+    }
+    for n in crate::bridge::notes(vm, host) {
+        println!("{}: {n}", vm.name());
+    }
+    if let Some(n) = crate::bridge::forwards_note(&vm.config.network) {
+        println!("{}: {n}", vm.name());
+    }
 }
 
 /// Prints what `vm`, with wireless on, does without on `host`, a line each.
@@ -3354,6 +3421,9 @@ fn describe_with(
         "network",
         if !c.network.enabled {
             "off".into()
+        } else if c.network.bridged {
+            // Its forwards are kept, and unused.
+            format!("Bridge, mac {}", c.network.mac)
         } else {
             let mut line = format!("user, mac {}", c.network.mac);
             if let Some(p) = c.network.ssh_port {
@@ -3757,8 +3827,11 @@ fn apply_set(
             list_audio,
         )?;
     }
-    if let Some(b) = given.network {
-        c.network.enabled = b;
+    if let Some(n) = given.network {
+        if n == vm::NetworkSetting::Bridged {
+            crate::bridge::for_host(host)?;
+        }
+        c.network.set(n);
     }
     if let Some(p) = given.ssh_port {
         c.network.ssh_port = vm::ssh_port(p);
@@ -3854,6 +3927,9 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         && let Some(n) = firewall_note(&vm.config.network.forwards, windows)
     {
         println!("{}: {n}", vm.name());
+    }
+    if a.settings.network == Some(vm::NetworkSetting::Bridged) {
+        set_up_bridge(&vm, host);
     }
     if a.settings.wireless == Some(true) {
         set_up_wireless(&vm, host);
@@ -4602,6 +4678,10 @@ fn doctor_on(
     {
         line(true, "Bluetooth sharing", older);
     }
+    let bridged = vms.iter().any(|vm| vm.config.network.is_bridged());
+    if let Some((ok, detail)) = crate::bridge::doctor(host, bridged) {
+        line(ok, "Bridge", detail);
+    }
     let checked = || gpu::checked(&install::qemu_binary_or_default(profile));
     match host.os {
         crate::host::Os::Linux if profile.accel(host) == "kvm" && profile != Profile::Q35X86_64 => {
@@ -4623,7 +4703,7 @@ fn doctor_on(
                 // A speed-up only, on NVIDIA where udmabuf opens (runtime::max_map_count): for
                 // the VM that needs the most, or a new one.
                 let guests = (vms.iter()).map(|vm| (vm.config.memory_mib, vm.config.profile));
-                let new = (create::default_memory_mib(), profile);
+                let new = (create::default_memory_mib(profile, None), profile);
                 let (memory_mib, guest) = runtime::most_mapped(guests, new);
                 let note = (udmabuf && runtime::host_has_nvidia())
                     .then(|| runtime::map_count_note(n, memory_mib, guest))
@@ -4683,7 +4763,12 @@ fn doctor_on(
     // failure, as TCG runs it without.
     let found = crate::engine::installed(Profile::VmappleArm64, host);
     if let Some(name) = &found.name {
-        line(true, "accelerator", format!("{name}, for arm64 VMs"));
+        // Its sentence says where nobody has tried it on such a CPU.
+        let says = match found.says.is_empty() {
+            true => crate::engine::called(name).into(),
+            false => found.says.clone(),
+        };
+        line(true, "accelerator", format!("for arm64 VMs: {says}"));
     } else if let Some(note) = crate::engine::refused_note(&found, "arm64 VMs run") {
         line(true, "accelerator", note);
     }
@@ -6927,6 +7012,43 @@ mod tests {
             Vm::load(&dir).unwrap().config.extra_args,
             ["-qmp", r"unix:D:\vms\t\fe.sock"]
         );
+    }
+
+    /// `set --network bridged` saves it on Linux and says what this host still needs; a Mac and
+    /// Windows refuse it with why, saving nothing. `--network` alone is the shared one again.
+    #[test]
+    fn set_network_bridged_is_for_linux_hosts() {
+        use crate::host::{Arch, Os};
+        let env = Env::new("set-bridged");
+        crate::testenv::made_up_host(&env);
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let host = |os, arch| Host { os, arch };
+        let network = || Vm::load(&dir).unwrap().config.network;
+        let set_on = |given: &str, host| set(set_args(&["reims-ctl", "set", "t", given]), host);
+        for (os, says) in [
+            (Os::Mac, "programs Apple has approved"),
+            (Os::Windows, "another project's network driver"),
+        ] {
+            let e = set_on("--network=bridged", host(os, Arch::X86_64)).unwrap_err();
+            assert!(format!("{e:#}").contains(says), "{e:#}");
+            assert!(!network().bridged);
+        }
+        let linux = host(Os::Linux, Arch::X86_64);
+        set_on("--network=bridged", linux).unwrap();
+        assert!(network().is_bridged());
+        let vm = Vm::load(&dir).unwrap();
+        let shown = describe(&vm, linux, None);
+        let line = &shown.iter().find(|(k, _)| k == "network").unwrap().1;
+        assert!(line.starts_with("Bridge, mac "), "{line}");
+        assert_eq!(
+            crate::bridge::notes(&vm, linux),
+            ["Bridge isn't set up on this computer yet: reims-ctl bridge install does that once"]
+        );
+        set_on("--network", linux).unwrap();
+        assert!(network().enabled && !network().bridged);
+        set_on("--network=false", linux).unwrap();
+        assert!(!network().enabled);
     }
 
     /// `set --forward` replaces a VM's forwards with the ones given, which its summary's network

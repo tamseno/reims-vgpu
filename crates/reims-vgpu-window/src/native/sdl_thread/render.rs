@@ -389,6 +389,9 @@ fn run(window: &Window) {
         }
         let cursor = window.drawn_cursor();
         let overlay = surface.overlay();
+        if work.hidden {
+            presenting.hidden();
+        }
         let again = draw(
             &mut presenting,
             &work.layout,

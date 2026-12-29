@@ -80,10 +80,23 @@ For any other, give an IPSW you have. Apple decides which versions can still be 
 reims-ctl asks it before a download, and tells you if one no longer can. The download is kept
 for your next VM.
 
-The VM's first start makes macOS's Data volume (about two minutes on an Apple silicon Mac, far
-longer on an x86-64 host), then restarts the VM on its own to finish it. Keep
-`reims-ctl start` (or the interface) open until then; if it's closed first, `reims-ctl start`
-finishes the VM the next time.
+The VM's first start makes macOS's Data volume (about two minutes on an Apple silicon Mac, longer
+on an x86-64 host), then restarts the VM on its own to finish it. Keep `reims-ctl start` (or the
+interface) open until then; if it's closed first, `reims-ctl start` finishes the VM the next time.
+
+On an x86-64 Linux host, macOS 26 and 27 run on Rootstock, where it runs on your CPU. macOS 14 and
+15, and every version on Windows, are emulated there, several times slower. A prebuilt release has
+Rootstock from the nightly of 30 December 2026 or the weekly release of 4 January 2027 on, and
+`reims-ctl update --channel nightly` takes the nightly; an earlier one emulates macOS 26 and 27 too.
+[install.md](install.md) says more, and `reims-ctl show mac` says what runs a VM.
+
+Rootstock keeps what it translates of macOS in the VM's folder, in a file named `translated-code`,
+for the next starts. The file grows to 64 GiB at most, or to a tenth of what your disk has free as
+the VM starts, if that is less. Once it is full, the oldest part makes room for the new. `ls -l`
+shows that limit as its size, and `du -h` the space it takes: 850 MB after two starts of a macOS
+26.6.2 VM. It is in no snapshot or bug report, needs no clearing after a macOS update, and goes when
+you delete the VM with its files. You can delete it while the VM is shut down, not suspended; the next
+start then translates everything again.
 
 ### From a VM you have in UTM
 
@@ -127,9 +140,10 @@ has threads gets one for each thread.
 In an arm64 VM on a PC, more vCPUs help work that uses all of them, such as compiling, and fewer
 keep windows smooth.
 
-A new VM gets half your computer's memory, at most 16 GB. If you give it more and that leaves less
-than 16 GB for everything else, reims-ctl says so, and the VM runs all the same. Give it less if the
-computer gets slow or the VM stops for moments.
+A new VM gets half your computer's memory, at most 16 GB. An arm64 VM that runs on Rootstock takes
+up to 4 GB more beside its own, so a new one gets half of the rest. If you give it more and that
+leaves less than 16 GB for everything else, reims-ctl says so, and the VM runs all the same. Give it
+less if the computer gets slow or the VM stops for moments.
 
 Right-click a VM in the window's list to start or stop it, open its settings or delete it. **Create
 shortcut** there puts a shortcut with the VM's name on your desktop, which starts the VM without
@@ -166,6 +180,13 @@ starts gain from it. A macOS 26 VM on a laptop with an NVMe drive came to its lo
 `--sip on` turns it on again, each from the next start of a VM that is shut down. While it's off,
 macOS no longer protects its own files and processes from programs with administrator rights,
 malware among them. `reims-ctl show mac` says so while it's off.
+
+An Apple silicon VM takes the same two commands, while it runs too, each from its next start. With
+the protection off, `csrutil status` in the VM still says `enabled`: it goes by a setting of the
+macOS on the disk, which the command leaves alone. To see that it's off, run
+`sudo dtrace -n 'BEGIN { exit(0) }'` in the VM, which says `system integrity protection is on` only
+while it is. A script that `reims-ctl command` wrote starts the VM as it was then, so write it again
+after the change.
 
 On a Linux host, a VM can use your computer's Wi-Fi, and an x86-64 one its Bluetooth, and AirDrop
 and AirPlay to the VM where the Wi-Fi card can do them and, for now, your computer doesn't use that
@@ -251,6 +272,38 @@ grows only as macOS writes to it.
 
 We tried this with macOS 26.7.2, from 128 to 200 GB. The files on the disk were unchanged, and
 `diskutil verifyVolume` found nothing wrong.
+
+### Bridge: give a VM its own address
+
+A VM is normally behind your computer: it reaches the internet and your network, and nothing there
+finds it. Bridge gives it its own address on your network, like another computer's, on Linux with a
+network cable. Your other devices then find it and it finds them. Set your computer up for that
+once, then the VM:
+
+```sh
+reims-ctl bridge install               # once, in a terminal; it asks for sudo
+reims-ctl set mac --network bridged    # from the VM's next start
+reims-ctl set mac --network true       # behind your computer again
+```
+
+In the apps it is **Bridge** in a VM's settings.
+
+`bridge install` says what it changes before it does anything. It installs a small helper of QEMU's,
+which puts VMs on a bridge. If your computer has a bridge on its network card already, VMs go on that
+one, and nothing else changes. Otherwise NetworkManager makes one, `reimsbr0`. Your computer keeps its
+address and is offline for a few seconds. It then asks whether you are still online: type `Yes`. If you
+don't answer, for example because the change cut off your SSH session, NetworkManager undoes it by
+itself. If something other than NetworkManager runs your network card, make a bridge in its settings
+first.
+
+Others on your network can reach what a VM with Bridge shares, and your computer's firewall doesn't stand
+before it, so use Bridge on networks you trust. To reach the VM from your computer, use its name in System
+Settings > General > Sharing, such as `ssh you@mac.local`. `reims-ctl bridge` says how it stands, and
+`reims-ctl bridge remove` takes the helper and `reimsbr0` out again.
+
+We tried this with macOS 15.8.5: it found the iPhone we made up on that network, and the computer it ran
+on found the VM. It works with a cable only, not over Wi-Fi, and not on a Mac or on Windows
+([why](known-issues.md#bridge-works-only-on-linux-with-a-cable)).
 
 ## The window takes your keyboard shortcuts
 

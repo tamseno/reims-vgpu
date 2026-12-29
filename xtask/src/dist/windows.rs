@@ -509,6 +509,29 @@ pub mod tests {
         assert_eq!(rename_list(&strs(&["rvg_status_message"])), "");
     }
 
+    /// CRLF listings keep duplicate symbols and share the original member
+    /// name across entries. A non-symbol line does not change the member.
+    #[test]
+    fn member_names_and_symbols_borrow_the_listing() {
+        let nm =
+            "build.a[part.obj]:\r\nalpha T 0 4\r\n\r\nalpha T 4 4\r\nnext.obj:\r\nbeta D 0 4\r\n";
+        let found = member_globals(nm);
+        assert_eq!(
+            found,
+            [
+                ("part.obj", "alpha"),
+                ("part.obj", "alpha"),
+                ("next.obj", "beta")
+            ]
+        );
+        assert!(std::ptr::eq(found[0].0, found[1].0));
+        for (member, name) in found {
+            for token in [member, name] {
+                assert!(nm.as_bytes().as_ptr_range().contains(&token.as_ptr()));
+            }
+        }
+    }
+
     /// Each global goes with the member whose line heads it, in either form llvm-nm writes
     #[test]
     fn member_globals_reads_each_members_names() {

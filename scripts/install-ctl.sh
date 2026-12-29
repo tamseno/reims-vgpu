@@ -100,6 +100,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The PATH this ran with, which the user's shell has; the build's own puts rustup's first.
 START_PATH="$PATH"
+# A container or a service can start this with neither USER nor HOME, which cargo and rustup read
+# too. Without a HOME, bash's ~ is the user's home in the system's list of users.
+user=${USER:-$(id -un 2>/dev/null || id -u)}
+[[ -n ${HOME:-} ]] || { unset HOME; HOME=~; }
+export HOME
 YES=0 UPDATE=0 SKIP_QEMU=0 REMOVE_USB_RULE=0
 for arg in "$@"; do
   case "$arg" in
@@ -676,8 +681,8 @@ fi
 # On Windows, VMs run on the Windows Hypervisor Platform, an optional feature of
 # Windows: Win32_OptionalFeature's InstallState is 1 where it is on.
 if [[ $WINDOWS == 1 && $SKIP_HOST_CHECKS == 0 ]]; then
-  whp="$(powershell -NoProfile -Command "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\").InstallState" 2>/dev/null | tr -d '\r')"
-  [[ $whp == 1 ]] || warn "the Windows Hypervisor Platform is off, and VMs run on it: turn it on in Windows Features (run optionalfeatures, tick Windows Hypervisor Platform), then restart Windows"
+  whp="$(powershell -NoProfile -Command "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\").InstallState" 2>/dev/null | tr -d '\r')" || whp=
+  [[ $whp == 1 ]] || warn "the Windows Hypervisor Platform is off, or Windows did not say, and VMs run on it: turn it on in Windows Features (run optionalfeatures, tick Windows Hypervisor Platform), then restart Windows"
 fi
 # old_kernel_note RELEASE: where the running kernel, RELEASE as uname -r names it, is older than
 # the 7.2 a VM on reims-vgpu's GPU needs (reims-ctl's runtime::MIN_LINUX), what that means, before
@@ -715,7 +720,7 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
   if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
     vms="VMs will not start"
     [[ $ARCH == x86_64 ]] && vms="x86-64 VMs will not start (arm64 VMs, which TCG emulates here, start without it)"
-    warn "/dev/kvm is not usable by you: enable virtualization in the firmware and add yourself to the kvm group (sudo usermod -aG kvm \$USER; log in again), or $vms"
+    warn "/dev/kvm is not usable by you: enable virtualization in the firmware and add yourself to the kvm group (sudo usermod -aG kvm $user; log in again), or $vms"
   fi
   # The guest's memory reaches the GPU through /dev/udmabuf, on every GPU: without
   # it the library's views of that memory take a kernel mapping per 4 KiB page,
@@ -726,21 +731,30 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
   if [[ ! -e /dev/udmabuf ]]; then
     warn "there's no /dev/udmabuf: $why. Load it with sudo modprobe udmabuf, and put udmabuf in a file in /etc/modules-load.d to keep it"
   else
+    # The groups that are for such devices (reims-ctl's runtime::DEVICE_GROUPS), which the user can
+    # join. Any other can open far more, as disk and kmem do, and none is joined for this device: in
+    # a container, the host's group number is another group's or, UNKNOWN, none's.
+    device_groups='^(kvm|render|video)$'
     group="$(stat -c %G /dev/udmabuf)"
     if [[ -r /dev/udmabuf && -w /dev/udmabuf ]]; then
       udmabuf=1
-      if [[ $group != root ]] && ! id -nG | tr ' ' '\n' | grep -qx "$group"; then
-        say "You can open /dev/udmabuf in this session, but you're not in its $group group: over ssh, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG $group \$USER) to start VMs there"
+      if [[ $group =~ $device_groups ]] && ! id -nG | tr ' ' '\n' | grep -qx "$group"; then
+        say "You can open /dev/udmabuf in this session, but you're not in its $group group: over ssh, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG $group $user) to start VMs there"
       fi
-    elif [[ $group == root ]]; then
-      warn "only root can open /dev/udmabuf: $why. Give it to the kvm group with a udev rule, a file in /etc/udev/rules.d holding KERNEL==\"udmabuf\", GROUP=\"kvm\", MODE=\"0660\", add yourself to kvm (sudo usermod -aG kvm \$USER), and restart"
+    elif [[ ! $group =~ $device_groups ]]; then
+      whose="only root can open /dev/udmabuf"
+      [[ $group == root ]] || whose="you can't open /dev/udmabuf, and its group here, $group (number $(stat -c %g /dev/udmabuf)), is not one to join for it"
+      warn "$whose: $why. Give it to the kvm group with a udev rule, a file in /etc/udev/rules.d holding KERNEL==\"udmabuf\", GROUP=\"kvm\", MODE=\"0660\", add yourself to kvm (sudo usermod -aG kvm $user), and restart"
     else
       say "You can't open /dev/udmabuf: $why. You need its $group group"
       if ask "Add you to the $group group with sudo usermod?"; then
-        sudo usermod -aG "$group" "$USER"
-        say "Added you to $group: log in again for it to take effect"
+        if sudo usermod -aG "$group" "$user"; then
+          say "Added you to $group: log in again for it to take effect"
+        else
+          warn "usermod did not add you to the $group group: until you're in it, the guest can crash at higher resolutions"
+        fi
       else
-        warn "add yourself to the $group group (sudo usermod -aG $group \$USER) and log in again, or the guest can crash at higher resolutions"
+        warn "add yourself to the $group group (sudo usermod -aG $group $user) and log in again, or the guest can crash at higher resolutions"
       fi
     fi
   fi
@@ -804,18 +818,21 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
       without="without the rule, a VM can be given only the USB devices you may open; reims-ctl usb --help shows it"
     fi
     if ask "$question"; then
-      printf '%s\n%s\n%s\n' "$usb_rule_header" "$usb_rule" "$usb_hold_rule" |
-        sudo tee "$usb_rule_file" >/dev/null
-      # Applied to the devices plugged in now, as to those plugged in later.
-      sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb ||
-        warn "udev did not reload its rules: unplug a USB device and plug it in again, or restart, before giving it to a VM"
+      if printf '%s\n%s\n%s\n' "$usb_rule_header" "$usb_rule" "$usb_hold_rule" |
+        sudo tee "$usb_rule_file" >/dev/null; then
+        # Applied to the devices plugged in now, as to those plugged in later.
+        sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb ||
+          warn "udev did not reload its rules: unplug a USB device and plug it in again, or restart, before giving it to a VM"
+      else
+        warn "$usb_rule_file was not written: $without"
+      fi
     else
       warn "$without"
     fi
   fi
   # Unless /dev/udmabuf's group, kvm, was the one named above.
   if [[ ${group:-} != kvm ]] && getent group kvm >/dev/null && ! id -nG | tr ' ' '\n' | grep -qx kvm; then
-    say "You're not in the kvm group: over SSH, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG kvm \$USER) to give VMs USB devices there"
+    say "You're not in the kvm group: over SSH, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG kvm $user) to give VMs USB devices there"
   fi
 fi
 
