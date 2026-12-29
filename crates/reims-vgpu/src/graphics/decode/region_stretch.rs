@@ -60,7 +60,7 @@
 //! large blocks lie elsewhere, and so does a block that reaches into the next stretch: each is
 //! imported at its first create, as above.
 //! - **What it costs.** The start waits for the imports, and they pin 16 MiB of the host's memory
-//!   for the device's life. On Windows keep the host's memory reserve intact.
+//!   for the device's life. The host need not walk the guest's RAM to admit these four stretches.
 //! - **What does not change.** A block's memory is given out again only once the GPU's work in it
 //!   has ended: the release and the reset wait for that work itself, not for the import's end.
 //! - **What has none.** A stretch the platform refuses, and those after it: none is asked for
