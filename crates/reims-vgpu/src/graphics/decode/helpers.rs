@@ -93,23 +93,15 @@ impl Helpers {
         })
     }
 
-    /// Leave at least half the host's logical processors available for the
-    /// guest and submission. Only Windows has measurements for wider walks.
+    /// Unconfigured devices keep the ordinary two-thread walk.
     pub(crate) fn parallel_chunks(&self) -> usize {
-        *self.parallel.get_or_init(|| {
-            if !cfg!(windows) {
-                return 2;
-            }
-            let cores = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
-            (cores / 2).clamp(2, HELPERS_MOST)
-        })
+        self.parallel.get().copied().unwrap_or(2)
     }
 
-    /// Fix the width before the first dense walk, independently of the host.
-    #[cfg(test)]
+    /// Fix the width before the first walk, shared by all the device's queues.
     pub(crate) fn set_parallel_chunks(&self, width: usize) {
         assert!((2..=HELPERS_MOST).contains(&width));
-        self.parallel.set(width).unwrap();
+        let _ = self.parallel.set(width);
     }
 
     /// Hands `job` to a helper: one idle is woken for it, else one is started where fewer than

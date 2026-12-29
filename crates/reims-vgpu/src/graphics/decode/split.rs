@@ -327,9 +327,11 @@
 //! device caches told at the commit, in the chunks' order) is done once. A `cbpar` trace event
 //! gives each buffer's chunks and their walks, and a `cbdeal` event each chunk's.
 //!
-//! **Short streams with many passes.** On Windows, for 32 to 80 KiB of ops
-//! and at least 32 render and blit passes, a walk may use three or four
-//! threads. At 64 short encoders the seven ordinary chunks can cost more
+//! **Short streams with many passes.** On Windows a device reporting
+//! separate GPU memory can use three or four threads for 32 to 80 KiB of
+//! ops and at least 32 render and blit passes. A device reporting shared
+//! memory, or giving no answer, keeps the ordinary two-thread cuts.
+//! At 64 short encoders the seven ordinary chunks can cost more
 //! to record and submit than their early start saves. Here the lane keeps
 //! the first chunk, and the first helper can lend the last one or two to
 //! other helpers in the same pool. Use one chunk per thread even behind

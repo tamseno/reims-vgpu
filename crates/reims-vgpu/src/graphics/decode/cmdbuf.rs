@@ -18799,6 +18799,46 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_dense_walk_only_widens_on_known_separate_memory() {
+        let n = (3 * DEAL_MIN_BYTES).div_ceil(numbered(1).len());
+        let ops = numbered(n as u64);
+        assert!(dense_passes(ops.len(), n));
+        for (unified, cpus, width) in [
+            (None, 32, 2),
+            (Some(true), 32, 2),
+            (Some(false), 0, 2),
+            (Some(false), 5, 2),
+            (Some(false), 6, 3),
+            (Some(false), 8, 4),
+            (Some(false), 32, 4),
+        ] {
+            let Split {
+                p, mut dec, posted, ..
+            } = splitting();
+            let device = p.device();
+            assert_eq!(dec.shared.helpers.parallel_chunks(), 2);
+            dec.set_unified_memory(unified.unwrap_or(false));
+            dec.set_walk_device(unified, cpus);
+            assert_eq!(dec.shared.helpers.parallel_chunks(), width);
+            // Hold one real buffer outstanding so the two-thread policy
+            // takes only two chunks, independent of the idle cut heuristic.
+            dec.set_helper_first(true);
+            dec.set_cut_behind_work(false);
+            for (id, bytes) in [(510, numbered(1).as_slice()), (511, ops.as_slice())] {
+                assert_eq!(
+                    dec.decode(&device, &command_buffer_message(id, id, bytes))
+                        .unwrap(),
+                    Ok(())
+                );
+                assert_eq!(answered(&posted), [(RGFX_EVT_CB_SCHEDULED, RGFX_CB_OK)]);
+            }
+            assert_eq!(p.world().committed().len(), 1 + width);
+            p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(answered(&posted), [(RGFX_EVT_CB_COMPLETE, RGFX_CB_OK); 2]);
+        }
+    }
+
+    #[test]
     fn a_wide_deal_submits_distinct_parts_in_order_and_answers_once() {
         let n = (3 * DEAL_MIN_BYTES).div_ceil(numbered(1).len());
         let ops = numbered(n as u64);

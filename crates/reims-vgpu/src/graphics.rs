@@ -1018,7 +1018,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // `Managed` resources are one copy where the platform answers that the GPU shares the
             // CPU's memory, else two, which hold Metal's contract on any GPU: the guest's device
             // answers `hasUnifiedMemory` alike, from the blob.
-            let unified_memory = identity.flags.has_unified_memory.unwrap_or(false);
+            let shares_memory = identity.flags.has_unified_memory;
+            let unified_memory = shares_memory.unwrap_or(false);
             let meshes = device_info::makes_mesh_pipelines(&identity);
             let makes_rate_maps = device_info::makes_rate_maps(&identity);
             let mut info = device_info(&gpu_device.caps(), identity, config.guest_arch, guest_ram);
@@ -1027,6 +1028,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // among their live objects (`fault_walk`).
             fault_walk::watch::<P>(&gpu_device, decoder.table_walk());
             decoder.set_unified_memory(unified_memory);
+            if cfg!(windows) {
+                let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+                decoder.set_walk_device(shares_memory, cpus);
+            }
             // An x86-64 guest's Mac makes no Shared heap: the decoder refuses one unmade.
             if !device_info::makes_shared_heaps(config.guest_arch) {
                 decoder.set_refuses_shared_heaps();

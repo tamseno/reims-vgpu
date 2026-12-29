@@ -2593,6 +2593,17 @@ impl<P: Platform> GraphicsDecoder<P> {
         let _ = self.shared.private.set(ledger);
     }
 
+    /// Only widen a dense walk where the platform reports separate memory.
+    /// Use at most half the logical CPUs when going beyond two threads.
+    /// A missing CPU count or memory answer keeps the ordinary two-thread cuts.
+    pub(crate) fn set_walk_device(&self, unified: Option<bool>, cpus: usize) {
+        if unified == Some(false) {
+            self.shared
+                .helpers
+                .set_parallel_chunks((cpus / 2).clamp(2, helpers::HELPERS_MOST));
+        }
+    }
+
     /// Sets the device's `maxBufferLength`, the one its info blob answers the guest: set once, at
     /// the device's make. A buffer over a process's own pages longer than it is refused
     /// ([`Self::past_max_buffer_length`]); without it no length is refused for that.
