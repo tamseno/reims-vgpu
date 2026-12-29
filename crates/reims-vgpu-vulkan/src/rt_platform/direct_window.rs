@@ -1370,7 +1370,6 @@ mod tests {
             }
             drop(window);
         }
-        drop(platform);
     }
 
     /// At high refresh rates (`<= 9 ms`, e.g. 160 Hz = 6.25 ms), `DcompComposed` stays smoothly
@@ -1423,6 +1422,5 @@ mod tests {
         assert_eq!(seen.len(), 80 * 40);
         assert!(seen.iter().all(|p| *p == [blue, green, red, 255]));
         drop(window);
-        drop(platform);
     }
 }
