@@ -245,7 +245,7 @@ use super::commit_order::Until;
 use super::completions::{CompletionTurn, Completions};
 use super::early::{Early, Recording};
 use super::early_copy::EarlyCopy;
-use super::helpers::{Hand, Slots};
+use super::helpers::{Hand, Slots, WalkGuard};
 use super::lane::{Lane, Turn};
 use super::own_copy::Place;
 use super::prepass::{Ahead, state_named, states_named};
@@ -4265,6 +4265,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
         };
         let hand = self.shared.helpers.hand(Box::new(job));
+        let walking = WalkGuard(&hand, &slots);
         #[cfg(test)]
         if self.shared.helper_first.load(Ordering::Relaxed) {
             hand.wait_started();
@@ -4287,13 +4288,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             stats: DealStats::default(),
         };
         let walked = self.deal_here(ops, &mut deal, cb, events, split);
-        // The helper starts no chunk more, and its walk ends before this one's, which it is part
-        // of; one it never started is let go of here.
-        slots.stop_at(0);
-        match hand.take_back() {
-            Some(job) => drop(job),
-            None => hand.wait(),
-        }
+        // End the helper before accounting for the walk, also on an unwind through deal_here.
+        drop(walking);
         let s = &deal.stats;
         // Every chunk walked in its deal: what its queue's next buffer is cut by.
         if let Some(split) = split.as_ref().filter(|_| deal.next == n) {
@@ -4427,12 +4423,12 @@ impl<P: Platform> GraphicsDecoder<P> {
             return;
         };
         let bytes = Arc::new(bytes);
-        let mut hands = [const { None }; super::helpers::HELPERS_MOST - 2];
+        let mut siblings = super::helpers::Siblings::default();
         for (at, chunk) in chunks.enumerate() {
             let bytes = Arc::clone(&bytes);
             let slots = Arc::clone(slots);
             let twin = self.twin();
-            hands[at] = Some(self.shared.helpers.hand(Box::new(move || {
+            siblings.hands[at] = Some(self.shared.helpers.hand(Box::new(move || {
                 crate::entry::run_within(|| {
                     twin.walk_chunks(&bytes, [chunk], &slots, handed);
                     drop(twin);
@@ -4440,7 +4436,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             })));
         }
         self.walk_chunks(&bytes, [first], slots, handed);
-        Hand::join_siblings(hands);
+        siblings.join();
     }
 
     /// A helper's walk of its chunks of a buffer dealt to two threads ([`Self::walk_dealt`]), on
@@ -18825,6 +18821,52 @@ pub(super) mod tests {
             expected.dedup();
             assert_eq!(expected.len(), width);
             assert_eq!(p.world().committed(), expected);
+            assert_eq!(answered(&posted), [(RGFX_EVT_CB_SCHEDULED, RGFX_CB_OK)]);
+            p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(answered(&posted), [(RGFX_EVT_CB_COMPLETE, RGFX_CB_OK)]);
+        }
+    }
+
+    /// A part per chunk alone cannot tell how many helpers did the work.
+    /// Keep each thread inside its first op until all available ones arrive.
+    #[test]
+    fn a_dense_walk_overlaps_the_threads_it_has_and_finishes_when_saturated() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let n = (3 * DEAL_MIN_BYTES).div_ceil(numbered(1).len());
+        let ops = numbered(n as u64);
+        for (width, busy, expected) in [(3, 0, 3), (4, 0, 4), (4, 2, 3), (4, 3, 2), (4, 4, 1)] {
+            let Split {
+                p, mut dec, posted, ..
+            } = dealing();
+            let device = p.device();
+            let _held = dec.shared.helpers.hold(busy);
+            // With no spare worker the lane must reclaim the hand.
+            dec.set_helper_first(expected > 1);
+            dec.shared.helpers.set_parallel_chunks(width);
+            let seen = Arc::new(Mutex::new(HashSet::new()));
+            let entered = Arc::clone(&seen);
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let expired = Arc::clone(&timed_out);
+            dec.set_walk_hook(Some(Arc::new(move |index| {
+                if index != 0 || !entered.lock().insert(std::thread::current().id()) {
+                    return;
+                }
+                if !crate::graphics::tests::eventually(|| entered.lock().len() >= expected) {
+                    expired.store(true, Ordering::SeqCst);
+                }
+            })));
+            let mark = p.call_log().mark();
+            let msg = command_buffer_message(503, 99, &ops);
+            assert_eq!(dec.decode(&device, &msg).unwrap(), Ok(()));
+            assert!(!timed_out.load(Ordering::SeqCst), "{width}/{busy}");
+            assert_eq!(seen.lock().len(), expected, "{width}/{busy}");
+            let calls = walk_calls(&p, mark);
+            assert_eq!(calls.iter().filter(|c| c.2.is_some()).count(), n);
+            if expected == 1 {
+                assert!(calls.iter().all(|c| !c.0));
+            }
             assert_eq!(answered(&posted), [(RGFX_EVT_CB_SCHEDULED, RGFX_CB_OK)]);
             p.world().complete_all(CompleteOn::Caller);
             assert_eq!(answered(&posted), [(RGFX_EVT_CB_COMPLETE, RGFX_CB_OK)]);

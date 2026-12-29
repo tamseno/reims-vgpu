@@ -156,7 +156,7 @@ impl Helpers {
         loop {
             if let Some(hand) = state.hands.pop_front() {
                 drop(state);
-                hand.run();
+                hand.run(self);
                 state = self.state.lock();
                 continue;
             }
@@ -224,6 +224,20 @@ struct SlotsState<T> {
     stop_at: usize,
     /// The helper's walk ended: no slot is filled from now on.
     ended: bool,
+}
+
+/// The lane's entry must outlive all work it handed out through [`crate::entry::run_within`].
+/// The refusal scope around a commit may unwind across the lane's walk.
+pub(crate) struct WalkGuard<'a, T>(pub(crate) &'a Hand, pub(crate) &'a Slots<T>);
+
+impl<T> Drop for WalkGuard<'_, T> {
+    fn drop(&mut self) {
+        self.1.stop_at(0);
+        match self.0.take_back() {
+            Some(job) => drop(job),
+            None => self.0.wait(),
+        }
+    }
 }
 
 /// The end of a helper's walk of its chunks, which ends it as it drops ([`Slots::ending`]).
@@ -313,9 +327,62 @@ impl Drop for HeldAll {
     }
 }
 
+/// A worker owns this hand until the job and everything it owns has dropped.
+/// If the job unwinds, its worker also leaves the pool.
+struct Running<'a> {
+    hand: &'a Hand,
+    pool: &'a Helpers,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.pool.state.lock().threads -= 1;
+        }
+        *self.hand.state.lock() = HandState::Done;
+        self.hand.done.notify_all();
+    }
+}
+
+/// Kept until every leaf is joined, even during a primary helper's unwind.
+#[derive(Default)]
+pub(crate) struct Siblings {
+    pub(crate) hands: [Option<Arc<Hand>>; HELPERS_MOST - 2],
+}
+
+impl Siblings {
+    /// Run every pending leaf before waiting for a claimed one.
+    pub(crate) fn join(mut self) {
+        for hand in &mut self.hands {
+            if let Some(job) = hand.as_ref().and_then(|h| h.take_back()) {
+                *hand = None;
+                job();
+            }
+        }
+        for hand in &mut self.hands {
+            if let Some(claimed) = hand.take() {
+                claimed.wait();
+            }
+        }
+    }
+}
+
+impl Drop for Siblings {
+    fn drop(&mut self) {
+        // An early return or unwind must not let a leaf outlive the entry.
+        // No more work is needed. Cancel all pending leaves before joining.
+        for hand in self.hands.iter().flatten() {
+            drop(hand.take_back());
+        }
+        for hand in self.hands.iter().flatten() {
+            hand.wait();
+        }
+    }
+}
+
 impl Hand {
     /// Runs the job, where it was not taken back.
-    fn run(&self) {
+    fn run(&self, pool: &Helpers) {
         let job = {
             let mut state = self.state.lock();
             match std::mem::replace(&mut *state, HandState::Running) {
@@ -326,11 +393,10 @@ impl Hand {
                 }
             }
         };
+        let _running = Running { hand: self, pool };
         #[cfg(test)]
         self.done.notify_all();
         job();
-        *self.state.lock() = HandState::Done;
-        self.done.notify_all();
     }
 
     /// The job, where no helper has started it: it is the caller's from now on, and no helper
@@ -343,21 +409,6 @@ impl Hand {
                 *state = other;
                 None
             }
-        }
-    }
-
-    /// Only leaf jobs are handed out this way. Run pending ones before
-    /// waiting for a worker that may be preempted. Their slots are still
-    /// consumed by the lane in stream order.
-    pub(crate) fn join_siblings<const N: usize>(mut hands: [Option<Arc<Self>>; N]) {
-        for hand in &mut hands {
-            if let Some(job) = hand.as_ref().and_then(|h| h.take_back()) {
-                *hand = None;
-                job();
-            }
-        }
-        for hand in hands.into_iter().flatten() {
-            hand.wait();
         }
     }
 
@@ -390,6 +441,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unwinding_helper_finishes_its_hand_and_releases_its_place() {
+        let helpers = Helpers::new(None);
+        let _held = helpers.hold(HELPERS_MOST - 1);
+        let failed = helpers.hand(Box::new(|| {
+            std::panic::resume_unwind(Box::new("worker unwinds"));
+        }));
+        assert!(crate::graphics::tests::eventually(|| matches!(
+            *failed.state.lock(),
+            HandState::Done
+        )));
+        assert_eq!(helpers.threads(), HELPERS_MOST - 1);
+        let (signal, next) = std::sync::mpsc::channel();
+        let again = helpers.hand(Box::new(move || {
+            let _ = signal.send(());
+        }));
+        assert!(next.recv_timeout(Duration::from_secs(5)).is_ok());
+        again.wait();
+    }
+
+    #[test]
+    fn unwinding_through_a_taken_back_leaf_cancels_the_other_one() {
+        let helpers = Helpers::new(None);
+        let _held = helpers.hold_all();
+        let first = helpers.hand(Box::new(|| {
+            std::panic::resume_unwind(Box::new("inline leaf unwinds"));
+        }));
+        let second = helpers.hand(Box::new(|| {}));
+        let watch = Arc::clone(&second);
+        let siblings = Siblings {
+            hands: [Some(first), Some(second)],
+        };
+        let run = std::thread::Builder::new()
+            .spawn(move || siblings.join())
+            .unwrap();
+        assert!(run.join().is_err());
+        assert!(matches!(*watch.state.lock(), HandState::Done));
+    }
+
+    #[test]
     fn a_queued_sibling_runs_before_waiting_for_a_claimed_one() {
         let helpers = Helpers::new(None);
         let _held = helpers.hold(HELPERS_MOST - 1);
@@ -410,7 +500,10 @@ mod tests {
         let second = helpers.hand(Box::new(move || {
             let _ = signal.send(());
         }));
-        Hand::join_siblings([Some(first), Some(second)]);
+        Siblings {
+            hands: [Some(first), Some(second)],
+        }
+        .join();
         assert_eq!(before_timeout.load(Ordering::SeqCst), 1);
     }
 
@@ -451,6 +544,47 @@ mod tests {
             crate::graphics::tests::eventually(|| helpers.threads() == 0),
             "idle helpers go"
         );
+    }
+
+    #[test]
+    fn an_unwinding_lane_stops_and_joins_a_claimed_walk() {
+        let helpers = Helpers::new(None);
+        let slots = Slots::<()>::new(1);
+        let gate = Arc::clone(&slots);
+        let hand = helpers.hand(Box::new(move || {
+            if crate::graphics::tests::eventually(|| !gate.starts(0)) {
+                gate.fill(0, ());
+            }
+        }));
+        hand.wait_started();
+        let watch = Arc::clone(&hand);
+        let observed = Arc::clone(&slots);
+        let lane = std::thread::Builder::new()
+            .spawn(move || {
+                let _walking = WalkGuard(&hand, &slots);
+                std::panic::resume_unwind(Box::new("a part's commit unwinds"));
+            })
+            .unwrap();
+        assert!(lane.join().is_err());
+        assert!(matches!(*watch.state.lock(), HandState::Done));
+        assert!(observed.state.lock().items[0].is_some());
+    }
+
+    #[test]
+    fn an_unwinding_lane_cancels_an_unclaimed_walk() {
+        let helpers = Helpers::new(None);
+        let _held = helpers.hold_all();
+        let slots = Slots::<()>::new(1);
+        let hand = helpers.hand(Box::new(|| {}));
+        let watch = Arc::clone(&hand);
+        let lane = std::thread::Builder::new()
+            .spawn(move || {
+                let _walking = WalkGuard(&hand, &slots);
+                std::panic::resume_unwind(Box::new("before a helper starts"));
+            })
+            .unwrap();
+        assert!(lane.join().is_err());
+        assert!(matches!(*watch.state.lock(), HandState::Done));
     }
 
     /// A chunk's slot is taken once it is filled, whichever comes first, waiting only where it is
