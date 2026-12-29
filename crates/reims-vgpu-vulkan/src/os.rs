@@ -130,6 +130,10 @@ pub use host_os::keep_video_code_in_memory;
 /// The code stays pages of its files on this host.
 #[cfg(not(target_os = "linux"))]
 pub fn keep_video_code_in_memory(_functions: &[usize]) {}
+/// The calling thread, one on the guest's wake path, opts out of Windows EcoQoS execution-speed
+/// throttling without modifying scheduling priority or CPU affinity (`os/windows/hints.rs`).
+#[cfg(windows)]
+pub use host_os::ask_wake_slice;
 /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
 /// (`os/linux/thread_times.rs`).
 #[cfg(target_os = "linux")]
@@ -144,18 +148,6 @@ pub use host_os::make_ended;
 /// lives (`os/linux.rs`).
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::open_file_limit;
-/// The calling thread, one on the guest's wake path, asks the scheduler for the shortest CPU slice
-/// it grants, on Linux (`os/linux/hints.rs`, "The wake slice"); and the slice it asks.
-#[cfg(target_os = "linux")]
-pub use host_os::{WAKE_SLICE_NS, ask_wake_slice};
-/// The calling thread's CPU slice, and those of the process's threads of a name, for the tests of
-/// the threads that ask for the wake slice, on Linux (`os/linux/hints.rs`).
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use host_os::{own_slice, slices_of};
-/// The calling thread, one on the guest's wake path, opts out of Windows EcoQoS execution-speed
-/// throttling without modifying scheduling priority or CPU affinity (`os/windows/hints.rs`).
-#[cfg(windows)]
-pub use host_os::ask_wake_slice;
 /// The CPU time of the calling thread, in nanoseconds, by which `rt_platform::overlap` tells a
 /// slow make that waited from one that worked: `CLOCK_THREAD_CPUTIME_ID` on Linux and macOS
 /// (`os/<os>/clock.rs`), `GetThreadTimes` on Windows (`os/windows/thread_times.rs`).
@@ -165,6 +157,23 @@ pub(crate) use host_os::thread_cpu_ns;
 /// on macOS, and from a process thread snapshot and `GetThreadTimes` on Windows
 /// (`os/<os>/thread_times.rs`).
 pub(crate) use host_os::thread_times;
+/// How many milliseconds the host's CPU was throttled for heat since the call before, as Linux counts
+/// it for Intel's CPUs (`os/linux/throttle.rs`); 0 where it does not say.
+#[cfg(target_os = "linux")]
+pub use host_os::throttled_for_heat_ms;
+/// The calling thread, one on the guest's wake path, asks the scheduler for the shortest CPU slice
+/// it grants, on Linux (`os/linux/hints.rs`, "The wake slice"); and the slice it asks.
+#[cfg(target_os = "linux")]
+pub use host_os::{WAKE_SLICE_NS, ask_wake_slice};
+/// The calling thread's CPU slice, and those of the process's threads of a name, for the tests of
+/// the threads that ask for the wake slice, on Linux (`os/linux/hints.rs`).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use host_os::{own_slice, slices_of};
+/// This OS is not asked.
+#[cfg(not(target_os = "linux"))]
+pub fn throttled_for_heat_ms() -> u64 {
+    0
+}
 /// The views mapped from their files as more than one dma-buf holds, and the most runs of one, on
 /// Linux (`os/linux/import.rs`).
 #[cfg(target_os = "linux")]

@@ -435,7 +435,7 @@ index 6f126c5d0b275473a6d2b85e346dc961222aa6fa..5cd6c7c158233066e9ca40202e60cf17
  void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf);
 
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index 07ee964f1747134dc18b87b59555ebf4502b5b6e..e0ca08a7de7153680066060cc02cac88d51b1c60 100644
+index 463ec9833cb65dd1d6f07bb14cb0a7d1d4b3a40b..3d9f2fa4480bf508486ea4370f6b19e30b1929f3 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
 @@ -325,6 +325,7 @@ struct ReimsGraphicsPCIState {
@@ -616,7 +616,7 @@ index 07ee964f1747134dc18b87b59555ebf4502b5b6e..e0ca08a7de7153680066060cc02cac88
      }
      g_clear_pointer(&s->input_owed, g_free);
      for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
-@@ -3680,13 +3773,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3693,13 +3786,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
  {
      ERRP_GUARD();
      ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
@@ -640,7 +640,7 @@ index 07ee964f1747134dc18b87b59555ebf4502b5b6e..e0ca08a7de7153680066060cc02cac88
  #ifdef CONFIG_EVENTFD
          .route_doorbell = reims_graphics_route_doorbell_cb,
  #endif
-@@ -3699,7 +3799,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3712,7 +3812,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
      RvgWindowConfig window_configs[RVG_GRAPHICS_DISPLAYS_MAX];
      const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
@@ -648,7 +648,7 @@ index 07ee964f1747134dc18b87b59555ebf4502b5b6e..e0ca08a7de7153680066060cc02cac88
      /*
       * The guest's architecture is this QEMU's target: the device answers an
       * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
-@@ -3926,10 +4025,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3939,10 +4038,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
          goto fail;
      }
@@ -671,7 +671,7 @@ index 07ee964f1747134dc18b87b59555ebf4502b5b6e..e0ca08a7de7153680066060cc02cac88
 
      pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
                       PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
-@@ -4046,6 +4153,7 @@ static void reims_graphics_pci_finalize(Object *obj)
+@@ -4066,6 +4173,7 @@ static void reims_graphics_pci_finalize(Object *obj)
          QSIMPLEQ_REMOVE_HEAD(&s->events, next);
          reims_graphics_event_free(event);
      }
