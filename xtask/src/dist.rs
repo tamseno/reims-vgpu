@@ -41,6 +41,8 @@ mod linux;
 mod macos;
 pub mod order;
 #[cfg(windows)]
+mod pgo;
+#[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
 use linux as native;
@@ -274,6 +276,10 @@ pub fn install_license(root: &Path, out: &Path) -> Res<Vec<String>> {
 /// `cargo xtask dist`.
 pub fn cmd_dist(args: &[String]) -> Res<bool> {
     let target = target_dir(&mut System)?;
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg.starts_with("--pgo-")) {
+        return pgo::cmd(args, &target);
+    }
     let o = parse_args(args, &target)?;
     let header = repo_root().join("crates/reims-vgpu-c/include").join(HEADER);
     let out = dist(&mut System, &o, &target, &header)?;

@@ -28,7 +28,7 @@ PUBLIC_INPUTS = [
     "crates/reims-restore/keys/project-" + k + ".key" for k in ("root", "intermediate", "leaf")
 ] + ["crates/reims-restore/src/apple-root-ca.pem"]
 PEM = re.compile(rb"-----BEGIN ([A-Z0-9 ]+KEY|CERTIFICATE)-----\s+[a-zA-Z0-9+/=\r\n]{96,}-----END \1-----")
-RISK = re.compile(r"\.(pem|key|crt|cer|pfx|p12|der|keystore|p7b|pdb|dmp|debug|dmg|ipsw|mobileprovision|qcow2|vhdx|vmdk|iso)$", re.I)
+RISK = re.compile(r"\.(pem|key|crt|cer|pfx|p12|der|keystore|p7b|pdb|dmp|debug|profraw|profdata|dmg|ipsw|mobileprovision|qcow2|vhdx|vmdk|iso)$", re.I)
 PUBLISHER = "https://github.com/tamseno/reims-vgpu"
 MAX_COMPONENT = 128 << 20
 
@@ -124,8 +124,32 @@ def provenance(a):
     a.meta = dict(full_commit=full, commit=a.version, vendor_qemu_commit=qrev, util_commit=urev,
                   metal2vulkan_commit=mrev, keycodemapdb_commit=krev, qemu_patch_sha256=sha(patch),
                   source_package="reims-runtime-src-" + a.version + ".tar.zst")
+    if a.pgo_use is not None:
+        need(re.fullmatch("[0-9a-f]{64}", a.pgo_use), "expected a PGO digest")
+        a.meta["pgo_profile_sha256"] = a.pgo_use
     print("Validated revisions and", len(edits), "QEMU changes")
-    dump(a.audit / "origins.json", json.dumps(a.meta, indent=2) + "\n")
+    # Source staging can precede the build, when no training digest is known.
+    a.origins = a.audit / "origins.json"
+    a.listing = a.audit / "runtime-files.tsv"
+    a.previous = a.origins.read_bytes() if a.origins.exists() else None
+    need(a.previous is not None or not a.listing.exists(), "missing prior runtime provenance")
+    if a.previous is not None:
+        old = json.loads(a.previous)
+        if a.step == "source" and a.pgo_use is None:
+            old.pop("pgo_profile_sha256", None)
+        elif a.step != "source" and not a.listing.exists() and a.pgo_use is not None:
+            old.setdefault("pgo_profile_sha256", a.pgo_use)
+        need(old == a.meta, "staging revision or profile changed, use a fresh output directory")
+
+
+def record_origins(a):
+    # Never relabel an existing runtime or replace its metadata on a source retry.
+    if a.previous is not None and (a.step == "source" or a.listing.exists()):
+        return
+    with tempfile.TemporaryDirectory(dir=a.audit) as tmp:
+        pending = Path(tmp) / "origins.json"
+        dump(pending, json.dumps(a.meta, indent=2) + "\n")
+        pending.replace(a.origins)
 
 
 def inspect(a, name, data, allow_public=False, program=False):
@@ -172,6 +196,10 @@ Use scripts/windows/build-incremental.sh --release-lto --no-debug, then
 build the qemu-img.exe target in target/qemu-build-windows-x86_64. Build
 the pinned reims-util separately in release mode. The Metal workspace is
 also supplied at its pinned revision. Cargo.lock files pin Rust dependencies.
+The archive builds a regular ThinLTO runtime without a Git checkout. For
+profile-guided releases the paired manifest names the private training digest.
+The profile is excluded. See scripts/windows/PGO.md in a clean checkout to
+train a new profile and compare it with the regular build.
 Use the versions in MSYS2-PACKAGES.txt from the paired runtime for its DLLs.
 The distribution omits unrelated OS images and QEMU test key fixtures.
 The upstream reims-restore public project fixtures match {PUBLIC_BASE}.
@@ -299,7 +327,22 @@ def installed(msys, files):
 
 def runtime(a):
     need(a.portable and a.portable.is_dir(), "--portable is required")
-    need((ROOT/"target/.last-build-mode").read_text().strip() == "release-lto", "release LTO required")
+    mode = "release-lto" + ("-pgo-" + a.pgo_use if a.pgo_use else "")
+    need((ROOT/"target/.last-build-mode").read_text().strip() == mode, "matching LTO build required")
+    receipt = ROOT/"target/qemu-package-windows-x86_64/release-mode"
+    need(receipt.is_file() and not receipt.is_symlink(), "run build-package-qemu.sh first")
+    stamp = receipt.read_bytes()
+    parts = stamp.decode("ascii").split()
+    names = ("qemu/bin/qemu-system-x86_64.exe", "qemu/bin/qemu-img.exe",
+             "bin/reims-ctl.exe", "qemu/bin/reims-vgpu-compile.exe")
+    need(parts[:2] == [mode, a.meta["full_commit"]] and len(parts) == 2 + len(names)
+         and all(re.fullmatch("[0-9a-f]{64}", d) for d in parts[2:]), "invalid package receipt")
+    pins = dict(zip(names, parts[2:], strict=True))
+    if a.pgo_use:
+        need(not (a.compiler or a.qemu or a.img or a.ctl), "no program overrides for PGO")
+        use = ROOT/"target/windows-pgo/use"
+        need((use/"key").read_text().strip() == a.pgo_use, "PGO digest mismatch")
+        a.compiler = use/"dist-vulkan/bin/reims-vgpu-compile.exe"
     target = a.out / ("reims-runtime-win-x64-" + a.version)
     target.mkdir(parents=True,exist_ok=True)
     need(target.resolve().parent == a.out and not target.is_symlink(), "release directory link")
@@ -483,7 +526,7 @@ Distributed without warranty under the applicable licenses.
     built = ROOT/"target"
     qdir = built/"qemu-package-windows-x86_64"
     programs = {
-        "bin/reims-ctl.exe": a.ctl or built/"ctl-target/release/reims-ctl.exe",
+        "bin/reims-ctl.exe": a.ctl or built/"ctl-package-target/release/reims-ctl.exe",
         "bin/reims-util.exe": a.util or a.util_repo/"target/release/reims-util.exe",
         "bin/reims-win-bt-bridge.exe": a.bridge or ROOT/"tools/reims-win-bt-bridge/target/release/reims-win-bt-bridge.exe",
         "qemu/bin/reims-vgpu-compile.exe": a.compiler or built/"dist-vulkan/bin/reims-vgpu-compile.exe",
@@ -491,25 +534,28 @@ Distributed without warranty under the applicable licenses.
         "qemu/bin/qemu-img.exe": a.img or qdir/"qemu-img.exe",
     }
     programs_audit = {}
-    with tempfile.TemporaryDirectory(dir=a.audit) as tmp:
-        for name,path in programs.items():
-            if a.step=="prepare" and name.startswith("qemu/bin/qemu-"):
-                continue
-            dest = Path(tmp)/path.name
-            need(path.is_file() and not path.is_symlink(), "missing release input " + name)
-            subprocess.run([a.msys/"clang64/bin/llvm-strip.exe","--strip-all","-o",dest,path],check=True)
-            data = dest.read_bytes()
-            need(images(data) == images(path.read_bytes()), "changed mapped data " + name)
-            put(name,data,"release-lto" if "util.exe" not in name else "reims-util",True)
-            programs_audit[name] = {"input":sha(path.read_bytes()),"stripped":sha(data)}
-    dump(a.audit/"programs.json",json.dumps(programs_audit,indent=2)+"\n")
+    for name, path in programs.items():
+        if a.step == "prepare" and name.startswith("qemu/bin/qemu-"):
+            continue
+        need(path.is_file() and not path.is_symlink(), "missing release input " + name)
+        raw = path.read_bytes()
+        digest = sha(raw)
+        if name in pins:
+            need(digest == pins[name], "package input changed " + name)
+        data = stripped(a, path, raw)
+        put(name, data, "release-lto" if "util.exe" not in name else "reims-util", True)
+        programs_audit[name] = {"input": digest, "stripped": sha(data)}
     staged = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
     need(staged == set(files), ("unexpected files", sorted(staged ^ set(files))))
     rows = ["sha256\tbytes\torigin\tpath"]
     for name,(digest,size,owner) in sorted(files.items()):
         need(sha((target/name).read_bytes())==digest,name)
         rows.append(f"{digest}\t{size}\t{owner}\t{name}")
-    dump(a.audit/"runtime-files.tsv","\n".join(rows)+"\n")
+    need(receipt.read_bytes() == stamp and (ROOT/"target/.last-build-mode").read_text().strip() == mode,
+         "package changed during staging")
+    dump(a.audit/"programs.json", json.dumps(programs_audit, indent=2) + "\n")
+    record_origins(a)
+    dump(a.listing, "\n".join(rows) + "\n")
     print(a.step, len(files), "files,", sum(v[1]for v in files.values()),"bytes")
 
 
@@ -517,6 +563,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=["source", "prepare", "runtime"])
     parser.add_argument("--revision")
+    parser.add_argument("--pgo-use", metavar="SHA256")
     for name in ("out", "util-repo", "metal-repo", "portable", "ctl", "compiler", "bridge", "img", "util", "qemu"):
         parser.add_argument("--" + name, type=Path, required=name in ("out","util-repo"))
     parser.add_argument("--msys", type=Path, default=Path("C:/msys64"))
@@ -524,6 +571,7 @@ def main():
     provenance(a)
     if a.step == "source":
         sources(a)
+        record_origins(a)
     else:
         runtime(a)
 

@@ -7,6 +7,7 @@
 # Usage:
 #   bash scripts/windows/build-incremental.sh [--fast | --release-lto] [--dry-run] [--deploy]
 #                                             [--full-stage] [--portable DIR] [--no-debug] [--force]
+#                                             [--pgo-generate | --pgo-use SHA256]
 set -euo pipefail
 
 FAST_MODE=1
@@ -15,6 +16,8 @@ DEPLOY=0
 FULL_STAGE=0
 NO_DEBUG=0
 FORCE=0
+PGO_PHASE=
+PGO_KEY=
 PORTABLE="${REIMS_PORTABLE_DIR:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -26,6 +29,13 @@ while [[ $# -gt 0 ]]; do
     --full-stage)  FULL_STAGE=1; shift ;;
     --no-debug)    NO_DEBUG=1; shift ;;
     --force)       FORCE=1; shift ;;
+    --pgo-generate)
+      [[ -z "$PGO_PHASE" ]] || { echo "Choose one PGO phase" >&2; exit 2; }
+      PGO_PHASE=generate; shift ;;
+    --pgo-use)
+      [[ -z "$PGO_PHASE" && $# -ge 2 ]] ||
+        { echo "Choose one PGO phase and supply a SHA-256" >&2; exit 2; }
+      PGO_PHASE=use; PGO_KEY="$2"; shift 2 ;;
     --portable)
       if [[ $# -lt 2 ]]; then
         echo "ERROR: --portable requires a directory path" >&2
@@ -35,7 +45,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,10p' "$0"
+      sed -n '2,11p' "$0"
       exit 0
       ;;
     *)
@@ -112,6 +122,8 @@ else
   if [[ "$NO_DEBUG" -eq 1 ]]; then
     # Opt-in: 1-time dep rebuild, then ~5x smaller libreims_vgpu.a / qemu.exe & faster objcopy/lld.
     export CARGO_PROFILE_RELEASE_DEBUG=0
+  else
+    BUILD_MODE=release-lto-default
   fi
 fi
 
@@ -132,6 +144,12 @@ DIST="$TARGET/dist-vulkan"
 BUILD="$TARGET/qemu-build-windows-x86_64"
 STAGE="$TARGET/qemu-stage"
 MODE_STAMP="$TARGET/.last-build-mode"
+DIST_TARGET="$TARGET"
+DIST_ARGS=()
+if [[ -n "$PGO_PHASE" ]]; then
+  source "$SCRIPT_DIR/windows-pgo.sh"
+  pgo_config
+fi
 
 if [[ -n "$PORTABLE" ]]; then
   PORTABLE="$(cygpath -u "$PORTABLE" 2>/dev/null || echo "$PORTABLE")"
@@ -140,9 +158,18 @@ fi
 # If switching between --fast and --release-lto, force Rust targets to rebuild under the new profile.
 MODE_CHANGED=0
 PREV_MODE="$(cat "$MODE_STAMP" 2>/dev/null || true)"
-if [[ -n "$PREV_MODE" ]] && [[ "$PREV_MODE" != "$BUILD_MODE" ]]; then
+if [[ "$PREV_MODE" != "$BUILD_MODE" ]]; then
   MODE_CHANGED=1
   echo "=== Build profile changed ($PREV_MODE -> $BUILD_MODE); rebuilding Rust targets ==="
+fi
+
+if [[ "$BUILD_MODE" == release-lto ]]; then
+  source "$SCRIPT_DIR/windows-pgo.sh"
+  RELEASE_REV="$(release_revision "$ROOT" || echo unverified)"
+  # Never sign an archive left behind by another checkout or build mode.
+  if [[ "$FORCE" == 0 && "$MODE_CHANGED" == 0 ]] && ! release_matches "$ROOT" "$RELEASE_REV"; then
+    FORCE=1
+  fi
 fi
 
 echo "=== Build mode: $BUILD_MODE (jobs=$CARGO_BUILD_JOBS, -Zthreads=$RUSTC_THREADS, wrapper=${RUSTC_WRAPPER:-none}) ==="
@@ -159,7 +186,7 @@ needs_rebuild() {
   if [[ "$FORCE" -eq 1 ]] || [[ "$MODE_CHANGED" -eq 1 ]] || [[ ! -f "$ref" ]]; then
     return 0
   fi
-  local existing=()
+  local existing=("$ROOT/.cargo/config.toml" "$ROOT/rust-toolchain.toml")
   local p
   for p in "$@"; do
     if [[ -e "$p" ]]; then
@@ -196,6 +223,16 @@ if [[ -f "$QEMU_PATCH" ]] && [[ -d "$ROOT/vendor/qemu/.git" || -f "$ROOT/vendor/
   fi
 fi
 
+if [[ "$DRY_RUN" == 0 ]]; then
+  mkdir -p "$TARGET"
+  if [[ -n "$PGO_PHASE" ]]; then
+    pgo_begin
+  else
+    # Both fast and regular builds can overwrite the shared distribution.
+    printf '%s\n' build-incomplete >"$MODE_STAMP"
+  fi
+fi
+
 # =============================================================================
 # [1/5] reims-win-bt-bridge.exe (only if bt-bridge sources changed)
 # =============================================================================
@@ -224,8 +261,11 @@ echo "    [1/5 elapsed: $((SECONDS - T1))s]"
 DIST_LIB="$DIST/lib/libreims_vgpu.a"
 DIST_HELPER="$DIST/bin/reims-vgpu-compile.exe"
 T2=$SECONDS
+# An unchanged dist preserves file mtimes. Track the last successful check
+# separately so touching xtask without changing library bytes costs one check.
+DIST_CHECK="$DIST_TARGET/.dist-inputs-checked"
 DIST_WATCH=(
-  "$ROOT/Cargo.toml" "$ROOT/Cargo.lock"
+  "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/xtask/Cargo.toml" "$ROOT/xtask/src"
   "$ROOT/crates/reims-vgpu"
   "$ROOT/crates/reims-vgpu-c"
   "$ROOT/crates/reims-vgpu-vulkan"
@@ -244,8 +284,9 @@ if [[ -n "$M2V_ROOT" ]]; then
     "$M2V_ROOT/crates/metal2vulkan-runtime"
   )
 fi
-if needs_rebuild "$DIST_LIB" "${DIST_WATCH[@]}" || [[ ! -x "$DIST_HELPER" ]]; then
-  echo "=== [2/5] Building reims-vgpu static library ($BUILD_MODE, CARGO_INCREMENTAL=1 cargo xtask dist) ==="
+if [[ ! -f "$DIST_LIB" || ! -x "$DIST_HELPER" || ! -f "$DIST/lib/pkgconfig/reims-vgpu.pc" ]] ||
+   needs_rebuild "$DIST_CHECK" "${DIST_WATCH[@]}"; then
+  echo "=== [2/5] Building reims-vgpu static library ($BUILD_MODE, CARGO_INCREMENTAL=$CARGO_INCREMENTAL cargo xtask dist) ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
     # Optimise the symbol-list walks in the dependency-free host xtask only.
     # The helper and the static library still use their original release profile.
@@ -253,9 +294,12 @@ if needs_rebuild "$DIST_LIB" "${DIST_WATCH[@]}" || [[ ! -x "$DIST_HELPER" ]]; th
     if [[ "$FAST_MODE" -eq 1 ]]; then
       DIST_CONFIG=(--config 'profile.dev.package.xtask.opt-level=2')
     fi
-    (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET" nice -n 10 cargo "${DIST_CONFIG[@]}" xtask dist)
+    (cd "$ROOT" && CARGO_TARGET_DIR="$DIST_TARGET" nice -n 10 cargo "${DIST_CONFIG[@]}" xtask dist "${DIST_ARGS[@]}")
+    if [[ -n "$PGO_PHASE" ]]; then pgo_runtime; fi
+    test -s "$DIST_LIB"
     test -f "$DIST/lib/pkgconfig/reims-vgpu.pc"
     test -x "$DIST_HELPER"
+    touch -r "$MODE_STAMP" "$DIST_CHECK"
   else
     echo "  [dry-run] would run: CARGO_INCREMENTAL=1 cargo xtask dist ($BUILD_MODE)"
   fi
@@ -329,6 +373,11 @@ else
     echo "$NINJA_DRY" | head -n 10
   fi
 fi
+if [[ "$DRY_RUN" == 0 && ( -n "$PGO_PHASE" || "$PREV_MODE" == release-lto-pgo-* ||
+                           "$PREV_MODE" == release-lto-training || "$PREV_MODE" == *-incomplete ) ]]; then
+  [[ -n "$PGO_PHASE" ]] || source "$SCRIPT_DIR/windows-pgo.sh"
+  pgo_check_link "$BUILD" "$DIST_LIB"
+fi
 echo "    [3/5 elapsed: $((SECONDS - T3))s]"
 
 # =============================================================================
@@ -356,8 +405,11 @@ if [[ "$PIN_REQUIRED" -eq 1 || "$BUILD/qemu-system-x86_64.exe" -nt "$CTL_OUT" ]]
    needs_rebuild "$CTL_OUT" \
     "$ROOT/crates/reims-ctl" \
     "$ROOT/crates/reims-restore" \
-    "$ROOT/guest/prebuilt" \
-    "$ROOT/firmware/prebuilt"; then
+    "$ROOT/guest/prebuilt" "$ROOT/guest/prebuilt-arm64e" \
+    "$ROOT/guest/wlan/src/RwlnBuild.hpp" \
+    "$ROOT/firmware/prebuilt" "$ROOT/firmware/ambrosia/Makefile" \
+    "$ROOT/firmware/ambrosia/ReimsGraphicsModule.c" "$ROOT/firmware/ambrosia/AmbrosiaGraphics.h" \
+    "$ROOT/crates/reims-vgpu-graphics/include/reims_graphics_wire.h"; then
   echo "=== [4/5] Building reims-ctl.exe ($BUILD_MODE, --locked) ==="
   if [[ "$DRY_RUN" -eq 0 ]]; then
     python3 -B "$SCRIPT_DIR/qemu-properties.py" "$BUILD/qemu-system-x86_64.exe" "$HELP_JSON" "${PIN_ARGS[@]}"
@@ -373,7 +425,13 @@ fi
 echo "    [4/5 elapsed: $((SECONDS - T4))s]"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
-  mkdir -p "$TARGET"
+  if [[ -n "$PGO_PHASE" ]]; then
+    pgo_finish
+  elif [[ "$BUILD_MODE" == release-lto ]]; then
+    [[ "$(release_revision "$ROOT" || echo unverified)" == "$RELEASE_REV" ]] ||
+      { echo "Release sources changed during the build" >&2; exit 2; }
+    release_inputs "$ROOT" "$RELEASE_REV" >"$TARGET/.release-lto-inputs"
+  fi
   printf '%s\n' "$BUILD_MODE" >"$MODE_STAMP"
 fi
 
