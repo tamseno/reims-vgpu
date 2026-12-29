@@ -6,6 +6,9 @@
 //!   [`HELPERS_MOST`] across the device. Chunks no helper has started when the lane's thread first
 //!   needs one are taken back ([`Hand::take_back`]) and walked there, as a buffer walked whole is:
 //!   so a walk never waits for a helper to come free, and one with none spare is walked as it was.
+//!   For a dense walk the first helper may give each remaining chunk
+//!   to another helper. Those jobs have no children. The first helper
+//!   runs any unclaimed jobs itself before waiting for the ones taken.
 //! - **Chunks.** A helper publishes each chunk as it has walked it, to the chunk's slot
 //!   ([`Slots`]); the lane's thread takes them in the buffer's order, waiting for one only where
 //!   it is next to commit and not yet walked ([`Slots::wait_for`]), and may ask the helper to start
@@ -28,8 +31,8 @@ use reims_vgpu_graphics::keep::KEEP;
 use reims_vgpu_vulkan::core::platform::os::Threads;
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
 
-/// The most helpers the device runs at once: each walks one buffer's chunks, so as many buffers
-/// are walked on two threads at once, the rest of them walked as before.
+/// The most helpers running across the device, also the upper bound on
+/// chunks in a wide walk, so even that walk needs at most three helpers.
 pub(crate) const HELPERS_MOST: usize = 4;
 
 /// A walk of a buffer's chunks, for a helper.
@@ -38,6 +41,9 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 /// The device's helpers (the module doc).
 pub(crate) struct Helpers {
     state: Mutex<State>,
+    /// Maximum threads per dense walk, including the lane. Shared by
+    /// queues on this device. Ordinary walks use just one helper.
+    parallel: std::sync::OnceLock<usize>,
     work: Condvar,
     /// The platform's threads, whose walk hints each helper gives itself as it starts; none in
     /// the tests that make no platform.
@@ -80,10 +86,30 @@ impl Helpers {
     fn with_idle(hints: Option<Arc<dyn Threads>>, idle_for: Duration) -> Arc<Helpers> {
         Arc::new(Helpers {
             state: Mutex::new(State::default()),
+            parallel: std::sync::OnceLock::new(),
             work: Condvar::new(),
             hints,
             idle_for,
         })
+    }
+
+    /// Leave at least half the host's logical processors available for the
+    /// guest and submission. Only Windows has measurements for wider walks.
+    pub(crate) fn parallel_chunks(&self) -> usize {
+        *self.parallel.get_or_init(|| {
+            if !cfg!(windows) {
+                return 2;
+            }
+            let cores = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+            (cores / 2).clamp(2, HELPERS_MOST)
+        })
+    }
+
+    /// Fix the width before the first dense walk, independently of the host.
+    #[cfg(test)]
+    pub(crate) fn set_parallel_chunks(&self, width: usize) {
+        assert!((2..=HELPERS_MOST).contains(&width));
+        self.parallel.set(width).unwrap();
     }
 
     /// Hands `job` to a helper: one idle is woken for it, else one is started where fewer than
@@ -154,8 +180,15 @@ impl Helpers {
     /// tests).
     #[cfg(test)]
     pub(crate) fn hold_all(self: &Arc<Self>) -> HeldAll {
+        self.hold(HELPERS_MOST)
+    }
+
+    /// Holds n workers, leaving the other slots available (for the tests).
+    #[cfg(test)]
+    pub(crate) fn hold(self: &Arc<Self>, n: usize) -> HeldAll {
+        assert!(n <= HELPERS_MOST);
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let hands: Vec<_> = (0..HELPERS_MOST)
+        let hands: Vec<_> = (0..n)
             .map(|_| {
                 let gate = Arc::clone(&gate);
                 self.hand(Box::new(move || {
@@ -313,6 +346,21 @@ impl Hand {
         }
     }
 
+    /// Only leaf jobs are handed out this way. Run pending ones before
+    /// waiting for a worker that may be preempted. Their slots are still
+    /// consumed by the lane in stream order.
+    pub(crate) fn join_siblings<const N: usize>(mut hands: [Option<Arc<Self>>; N]) {
+        for hand in &mut hands {
+            if let Some(job) = hand.as_ref().and_then(|h| h.take_back()) {
+                *hand = None;
+                job();
+            }
+        }
+        for hand in hands.into_iter().flatten() {
+            hand.wait();
+        }
+    }
+
     /// Waits until a helper has started the job, or it was taken back (for the tests).
     #[cfg(test)]
     pub(crate) fn wait_started(&self) {
@@ -340,6 +388,31 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn a_queued_sibling_runs_before_waiting_for_a_claimed_one() {
+        let helpers = Helpers::new(None);
+        let _held = helpers.hold(HELPERS_MOST - 1);
+        let (signal, pending) = std::sync::mpsc::channel();
+        let before_timeout = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&before_timeout);
+        let first = helpers.hand(Box::new(move || {
+            if pending.recv_timeout(Duration::from_secs(2)).is_ok() {
+                observed.store(1, Ordering::SeqCst);
+            }
+        }));
+        assert!(crate::graphics::tests::eventually(|| matches!(
+            *first.state.lock(),
+            HandState::Running
+        )));
+        // The pool is now full. Waiting for first before taking back
+        // second would leave it blocked until the timeout.
+        let second = helpers.hand(Box::new(move || {
+            let _ = signal.send(());
+        }));
+        Hand::join_siblings([Some(first), Some(second)]);
+        assert_eq!(before_timeout.load(Ordering::SeqCst), 1);
+    }
 
     /// A hand runs on a helper, once, and its wait returns after it ran; one taken back before a
     /// helper took it never runs there.
