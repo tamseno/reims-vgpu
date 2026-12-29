@@ -450,13 +450,20 @@ fn probe_imports_write_pages(platform: &RtPlatform) -> bool {
     *PROBED.get_or_init(|| report.writes_pages)
 }
 
+/// The writer publishes a count after each sweep. The first sweep observed could have
+/// started before the import, so require a second to cover every page during the call.
+#[cfg(windows)]
+fn import_saw_a_sweep(before: u64, after: u64, pages: u64) -> bool {
+    after.wrapping_sub(before) >= 2 * pages
+}
+
 /// Executes the three-stage Windows host-memory import probe on `device`:
 /// 1. `MEM_WRITE_WATCH` dirty-page tracking across an `import_host_memory` round (detects even a
 ///    same-value `*p = *p` kernel write-back in ~5 ms).
 /// 2. Full 64 KiB non-zero sentinel verification after import + release.
-/// 3. Concurrent CPU writer hammering byte 0 of all 16 pages with continuous per-page expected
-///    value verification (zero blind window — catches any non-atomic read-modify-write clobber
-///    directly). Skipped in production if stage 1/2 already proved `writes_pages == true` so VM
+/// 3. A CPU writer checks the first word of every page while the imports run. A failed
+///    writer or a run with no full sweep inside an import is inconclusive, so keep the
+///    protection. Skipped in production if stage 1/2 already proved `writes_pages == true` so VM
 ///    startup stays fast (~5 ms); always executed when `force_concurrent` is set or stage 1/2 is
 ///    clean.
 #[cfg(windows)]
@@ -645,8 +652,7 @@ fn run_windows_import_probe(
     }
 
     // Stage 3: concurrent byte-0 writer check across `CONCURRENT_ROUNDS` back-to-back imports.
-    // Tracks the exact expected value per page across iterations so there is zero blind window
-    // if the kernel performs a non-atomic `*p = *p` read-modify-write back at any point.
+    // Keep the expected values across iterations to detect a stale write-back.
     let stop = Arc::new(AtomicBool::new(false));
     let lost_writes = Arc::new(AtomicU64::new(0));
     let total_writes = Arc::new(AtomicU64::new(0));
@@ -681,6 +687,7 @@ fn run_windows_import_probe(
                     *slot = next;
                     writes = writes.wrapping_add(1);
                 }
+                writer_total.store(writes, Ordering::Release);
             }
             for (page, &slot) in expected.iter().enumerate() {
                 let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
@@ -690,8 +697,8 @@ fn run_windows_import_probe(
                     writer_lost.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            writer_total.store(writes, Ordering::Relaxed);
         });
+    let mut sampled = false;
     let mut import_failed = false;
     if let Ok(handle) = writer {
         for _ in 0..CONCURRENT_ROUNDS {
@@ -701,12 +708,15 @@ fn run_windows_import_probe(
                 *signal.0.lock() = true;
                 signal.1.notify_all();
             });
+            let before = total_writes.load(Ordering::Acquire);
             // SAFETY: `mem.ptr` stays live until after `done` fires (or `mem` is forgotten).
             let res = unsafe {
                 device
                     .rt()
                     .import_host_memory(mem.ptr, PROBE_LEN as u64, Some(cb))
             };
+            let after = total_writes.load(Ordering::Acquire);
+            sampled |= import_saw_a_sweep(before, after, PAGES as u64);
             match res {
                 Ok((blk, _)) => {
                     drop(blk);
@@ -722,7 +732,8 @@ fn run_windows_import_probe(
             }
         }
         stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
+        // Join even after an import failure. The worker still has a pointer into mem.
+        import_failed |= handle.join().is_err() || !sampled;
     } else {
         import_failed = true;
     }
@@ -764,6 +775,15 @@ fn run_windows_import_probe(
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_complete_sweep_during_import_counts_as_concurrent() {
+        assert!(!import_saw_a_sweep(0, 0, 16));
+        assert!(!import_saw_a_sweep(640, 640, 16));
+        assert!(!import_saw_a_sweep(640, 656, 16));
+        assert!(import_saw_a_sweep(640, 672, 16));
+        assert!(import_saw_a_sweep(u64::MAX - 15, 16, 16));
+    }
+
     /// Runs the empirical Windows host-memory import probe against the live Vulkan device (when
     /// present) and verifies conservative fallback on devices lacking `VK_EXT_external_memory_host`
     /// as well as consistent caching across repeated calls.
@@ -785,12 +805,17 @@ mod tests {
             );
         } else {
             assert!(report.sentinel_ok, "sentinel bytes corrupted");
+            assert!(report.concurrent_writes > 0);
         }
         drop(device);
         let first = platform.imports_write_pages();
         let second = platform.imports_write_pages();
         assert_eq!(first, second, "probe result must be cached consistently");
-        assert_eq!(first, report.writes_pages);
+        // The two independent probes can see different scheduling or a transient failure.
+        // A write-watch hit is still conclusive even when the forced writer could not run.
+        if report.dirty_pages > 0 || !report.import_failed {
+            assert_eq!(first, report.writes_pages);
+        }
         let _ = platform.let_go_of_devices(std::time::Duration::from_secs(5));
     }
 }
