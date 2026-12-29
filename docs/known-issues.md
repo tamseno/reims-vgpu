@@ -729,9 +729,9 @@ RAM. An app that asks for more can take more, so leave your host at least that m
 give the VM.
 
 The VM's own RAM isn't given back while the VM runs, even when macOS frees it. On a Linux host QEMU
-holds all of it from the start. On a Windows host it takes up to 8 GiB of it within seconds of the
-start, and beyond that what macOS has used so far; on a Mac it holds all that macOS has used so
-far. Shut the VM down to get it back.
+holds all of it from the start. On a Windows host it takes all of it within seconds of the start, or,
+once only a quarter of the computer's memory is free, what macOS has used so far; on a Mac it holds
+all that macOS has used so far. Shut the VM down to get it back.
 
 ## An app can pause when it asks for a lot of graphics memory at once
 
@@ -1197,8 +1197,8 @@ read under it during the copy may see other bytes. We have seen no app do any of
 |---|---|
 | A Mac | each such texture |
 | Windows, with an integrated GPU | each such texture |
-| Linux, with an Intel integrated GPU | where it takes the memory by its address |
-| Linux, with an AMD integrated GPU | none we have seen: it takes the memory as a dma-buf |
+| Linux, with an Intel integrated GPU | few: those over memory in more than 1,024 pieces, and all of them where you have no access to `/dev/udmabuf` |
+| Linux, with an AMD integrated GPU | none we have seen |
 | A discrete GPU | none |
 
 ## A shader can still reach memory an app freed, for a few seconds

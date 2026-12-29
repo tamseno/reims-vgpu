@@ -666,40 +666,36 @@ impl<T: Send + Sync + 'static, V: ImportVariant> DeviceImports<T, V> {
         let compact = self
             .allocation_size
             .is_some_and(|size| (1..=(768 * 1024)).contains(&size(&import)));
-        let (watch, evicted, legacy_victim) = {
+        let (watch, evicted) = {
             let mut state = self.shared.state.lock();
             state.uses += 1;
             let used = state.uses;
-            // A one-tier consumer keeps the previous evict-before-insert
-            // rule even when another make published this key meanwhile.
-            let legacy_victim = if self.extra == 0 && state.entries.len() == self.capacity {
-                state.dropped += 1;
-                oldest(&mut state.entries).map(|(_, entry)| entry.import)
-            } else {
-                None
-            };
+            // A racing make of the same key replaces it in place. No unrelated
+            // entry is evicted and no driver object is dropped under this lock.
             let evicted = if let Some(entry) = state.entries.get_mut(&key) {
-                // A concurrent make in the primary is replaced in place.
                 entry.used = used;
                 entry.compact = compact;
                 Some(std::mem::replace(&mut entry.import, Arc::clone(&import)))
+            } else if let Some(entry) = state.secondary.get_mut(&key) {
+                // It may already have been demoted. Leave it in this tier until
+                // a normal hit promotes it. If the allocation size disagrees,
+                // keep the small import and give only this caller the new one.
+                entry.used = used;
+                compact.then(|| std::mem::replace(&mut entry.import, Arc::clone(&import)))
             } else {
-                // Another make may even have been demoted before we finished.
-                // Promote that winner. This caller owns its own fresh import,
-                // so this operation never destroys two driver objects.
-                let entry = state.secondary.remove(&key).unwrap_or_else(|| Cached {
+                let entry = Cached {
                     import: Arc::clone(&import),
                     used,
                     compact,
-                });
+                };
                 self.admit(&mut state, key, entry)
             };
             let watch = state.watched.insert(key.0).then(|| self.reaper(&mut state));
-            (watch, evicted, legacy_victim)
+            (watch, evicted)
         };
         // Dropped here, outside the lock: an evicted import's drop may call
         // its driver.
-        drop((legacy_victim, evicted));
+        drop(evicted);
         if let Some(Some(reaper)) = watch {
             identity.when_gone(move || {
                 // An Err is a reaper that has stopped: nothing is kept.

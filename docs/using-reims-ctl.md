@@ -47,6 +47,10 @@ again. Downloads are kept for your next VM, in `~/.local/share/reims-ctl/install
 (delete them there to get the space back, once your VMs' installers are ejected), and an
 interrupted one picks up where it stopped.
 
+An x86-64 VM's installer downloads over four connections, and goes on with the others where your
+network refuses some of them. On Windows it uses the proxy set in Windows, if that is one address
+for all protocols; a setup script is not read.
+
 ### From a disk that has macOS
 
 `--disk` uses a disk that already has macOS on it, copied or in place. The copy is instant where the
@@ -119,6 +123,13 @@ edit its CPU cores and their threads, memory, displays (up to four), resolution,
 GPU, audio and logs, change its installer, print the exact QEMU command it runs, and zip its logs
 with the host's details into Downloads for a bug report. A VM asking for more vCPUs than the host
 has threads gets one for each thread.
+
+In an arm64 VM on a PC, more vCPUs help work that uses all of them, such as compiling, and fewer
+keep windows smooth.
+
+A new VM gets half your computer's memory, at most 16 GB. If you give it more and that leaves less
+than 16 GB for everything else, reims-ctl says so, and the VM runs all the same. Give it less if the
+computer gets slow or the VM stops for moments.
 
 Right-click a VM in the window's list to start or stop it, open its settings or delete it. **Create
 shortcut** there puts a shortcut with the VM's name on your desktop, which starts the VM without

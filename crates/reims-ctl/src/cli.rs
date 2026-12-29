@@ -2750,6 +2750,12 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
         }
     })?;
     println!("created {name} in {}", paths::tilde(&vm.dir));
+    // A start says it itself.
+    if !a.start
+        && let Some(n) = create::memory_note(vm.config.memory_mib, vm.config.profile)
+    {
+        println!("{name}: {n}");
+    }
     let windows = host.os == crate::host::Os::Windows;
     if let Some(n) = firewall_note(&vm.config.network.forwards, windows) {
         println!("{name}: {n}");
@@ -3830,6 +3836,11 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         ""
     };
     println!("{}: saved{note}", vm.name());
+    if a.settings.memory.is_some()
+        && let Some(n) = create::memory_note(vm.config.memory_mib, vm.config.profile)
+    {
+        println!("{}: {n}", vm.name());
+    }
     if a.webcam.is_some() {
         for s in crate::webcam::follow(&vm, host)? {
             println!("{s}");

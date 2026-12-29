@@ -11738,7 +11738,8 @@ fn a_release_of_a_block_the_display_showed_before_is_answered_with_no_frame_draw
 /// no linear image of render-target usage over host memory, and refuses this texture's
 /// descriptor, of `ShaderRead | RenderTarget`, over the pages' pointer as `host-memory`. Measured
 /// there: the test makes no shape in place, counts that refusal alone, once, and counts the
-/// release as the own image's
+/// release as the own image's. The pages' address is taken first here, as where the host makes no
+/// dma-buf of them, so how they were imported says whether the GPU takes it
 #[test]
 fn on_vulkan_a_shown_cached_block_s_release_is_answered_with_no_present_after_it() {
     use crate::graphics::decode::surface_pages::guest_ram;
@@ -11750,6 +11751,7 @@ fn on_vulkan_a_shown_cached_block_s_release_is_answered_with_no_present_after_it
     const HOLD_NO_WORD: &str = "rt-shape-hold-no-word";
     // The block: its header, its hold page, whose first word is its hold word, and its runs.
     const BLOCK_SIZE: u64 = 4 * RGFX_SURFACE_HOLD_ROOM;
+    reims_vgpu_vulkan::rt_platform::buffer::take_pointers_first();
     let platform = <DefaultPlatform as ApiPlatform>::process();
     let gpu = platform.metal_device(None).expect("a GPU device");
     let in_place = platform.shapes_in_place(&gpu);
@@ -15484,7 +15486,8 @@ fn a_pages_block_is_answered_before_its_view_s_import_where_the_guest_took_impor
 
 /// View imports, as metal2vulkan-runtime's make a pages block's view's
 /// (`ApiPlatform::view_imports`), each at an address of its own, that wait while held: what a
-/// test gives [`surface_device_importing`]. Its drop lets them go on.
+/// test gives [`surface_device_importing`]. Its drop lets them go on. A stretch of the region, which
+/// the device's own make asks for (`decode::region_stretch`), is refused at once.
 struct HeldImports {
     /// Shut while it holds true.
     gate: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
@@ -15500,7 +15503,10 @@ impl HeldImports {
         let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (held, counted) = (Arc::clone(&gate), Arc::clone(&begun));
         let imports: crate::platform::ViewImports<FakePlatform> =
-            Arc::new(move |_, _, _, _, then| {
+            Arc::new(move |_, _, length, _, then| {
+                if length == 4 << 20 {
+                    return None;
+                }
                 let n = counted.fetch_add(1, Ordering::SeqCst) as u64;
                 let (shut, opened) = &*held;
                 let mut shut = shut.lock();
@@ -15526,6 +15532,53 @@ impl HeldImports {
     fn begun(&self) -> usize {
         self.begun.load(Ordering::SeqCst)
     }
+}
+
+/// Where an import may write bytes of its pages back as it found them (a Windows host's), a device's
+/// make imports the first 16 MiB of the kext's blocks, 4 MiB at a time, before it returns, and lets
+/// go of them with the device. A platform whose imports write nothing imports none ahead, and
+/// neither does a device made to load a VM's state (`decode::region_stretch`, "Ahead of the guest")
+#[test]
+fn a_device_imports_the_first_blocks_ahead_where_imports_write() {
+    const FIRST: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    let made = |loads_snapshot| {
+        let platform = Arc::new(FakePlatform::new());
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let freed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (asks, frees) = (Arc::clone(&asked), Arc::clone(&freed));
+        crate::platform::fake_view_imports(
+            &platform,
+            Arc::new(move |_, at, length, _, then| {
+                asks.lock().push((at.as_ptr::<u8>().addr() as u64, length));
+                let frees = Arc::clone(&frees);
+                let forget: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    frees.fetch_add(1, Ordering::SeqCst);
+                    then();
+                });
+                let at = 0x6_0000_0000 + ((asks.lock().len() as u64) << 24);
+                Some((at, forget, crate::platform::fake_known_switch()))
+            }),
+        );
+        let config = GraphicsConfig {
+            loads_snapshot,
+            ..GraphicsConfig::default()
+        };
+        let device = GraphicsDevice::with_platform(platform, config).unwrap();
+        let base = device.region_base().addr() as u64;
+        let asked: Vec<(u64, u64)> = (asked.lock().iter())
+            .map(|&(at, length)| (at - base, length))
+            .collect();
+        assert_eq!(freed.load(Ordering::SeqCst), 0);
+        drop(device);
+        let all = asked.len();
+        assert!(eventually(|| freed.load(Ordering::SeqCst) == all));
+        asked
+    };
+    assert_eq!(made(false), []);
+    crate::platform::fake_imports_write_pages();
+    let ahead: Vec<_> = (0..4).map(|n| (FIRST + (n << 22), 4 << 20)).collect();
+    assert_eq!(made(false), ahead);
+    assert_eq!(made(true), []);
 }
 
 impl Drop for HeldImports {

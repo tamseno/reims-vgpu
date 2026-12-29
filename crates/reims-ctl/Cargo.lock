@@ -1980,6 +1980,7 @@ dependencies = [
 name = "reims-ctl"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anstream",
  "anyhow",
  "ash",

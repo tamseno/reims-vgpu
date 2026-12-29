@@ -39,12 +39,13 @@ use crate::qemu::{self, Ctx, Invocation};
 use crate::qmp;
 use crate::vm::{DEFAULT_STOP_TIMEOUT, DiskController, Graphics, ImageFormat, Q35, Vm};
 use crate::work::until;
+use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// QEMU's pid, while it runs.
@@ -1680,36 +1681,51 @@ pub struct GuestDrivers {
     pub clock: Option<bool>,
 }
 
+/// The line a start writes before QEMU's own.
+const RUN: &str = "----";
+
+/// Sets what a line says, from what follows its mark.
+type Set = fn(&mut GuestDrivers, &str);
+
+/// What marks a line in QEMU's log, and what [`GuestDrivers`] takes from the rest of that line. A
+/// line that holds several is the first's here. [`LogRead::scan`] searches the log for these and
+/// for [`RUN`], and [`GuestDrivers::take`] knows no others, so none is read that is not searched
+/// for.
+const MARKS: [(&str, Set); 12] = [
+    (DRIVERS_LEFT, |d, _| d.left = true),
+    (WINDOW_STOPPED, |d, _| d.window_stopped = true),
+    (DESKTOP_ENDED, |d, _| d.window_stopped = true),
+    (GPU_LOST, |d, _| d.gpu_lost = true),
+    (DRIVER_UPDATED, |d, _| d.driver_updated = true),
+    (NOT_ASKED_FOR, |d, said| {
+        let gpus = said.split_once(RUNS_ON);
+        d.other_gpu = gpus.map(|(asked, on)| (asked.into(), on.into()));
+    }),
+    (DRAWS_ON_CPU, |d, said| {
+        d.on_cpu = said.strip_prefix(CPU_RUNS_ON).map(Into::into);
+    }),
+    (GPU_IS, |d, said| {
+        let gpu = said.split_once(", ").and_then(|(_, g)| g.split_once(": "));
+        let gpu = gpu.filter(|(_, why)| !why.contains(NAMED));
+        d.picked = gpu.map(|(name, _)| name.into());
+    }),
+    (BUNDLE_NOT_USED, |d, said| d.bundle = Some(said.into())),
+    (BUNDLE_USED, |d, _| d.bundle = None),
+    (CLOCK_SET, |d, _| d.clock = Some(true)),
+    (CLOCK_NOT_SET, |d, _| d.clock = Some(false)),
+];
+
 impl GuestDrivers {
-    /// Takes one line of QEMU's log: a start's `----` begins a new run.
+    /// Takes one line of QEMU's log: a start's [`RUN`] begins a new run.
     fn take(&mut self, line: &str) {
-        if line.trim() == "----" {
+        if line.trim() == RUN {
             *self = GuestDrivers::default();
-        } else if line.contains(DRIVERS_LEFT) {
-            self.left = true;
-        } else if line.contains(WINDOW_STOPPED) || line.contains(DESKTOP_ENDED) {
-            self.window_stopped = true;
-        } else if line.contains(GPU_LOST) {
-            self.gpu_lost = true;
-        } else if line.contains(DRIVER_UPDATED) {
-            self.driver_updated = true;
-        } else if let Some((_, said)) = line.split_once(NOT_ASKED_FOR) {
-            let gpus = said.trim_end().split_once(RUNS_ON);
-            self.other_gpu = gpus.map(|(asked, on)| (asked.into(), on.into()));
-        } else if let Some((_, said)) = line.split_once(DRAWS_ON_CPU) {
-            self.on_cpu = said.trim_end().strip_prefix(CPU_RUNS_ON).map(Into::into);
-        } else if let Some((_, said)) = line.split_once(GPU_IS) {
-            let gpu = said.split_once(", ").and_then(|(_, g)| g.split_once(": "));
-            let gpu = gpu.filter(|(_, why)| !why.contains(NAMED));
-            self.picked = gpu.map(|(name, _)| name.into());
-        } else if let Some(i) = line.find(BUNDLE_NOT_USED) {
-            self.bundle = Some(line[i + BUNDLE_NOT_USED.len()..].trim_end().to_string());
-        } else if line.contains(BUNDLE_USED) {
-            self.bundle = None;
-        } else if line.contains(CLOCK_SET) {
-            self.clock = Some(true);
-        } else if line.contains(CLOCK_NOT_SET) {
-            self.clock = Some(false);
+            return;
+        }
+        for (mark, set) in MARKS {
+            if let Some((_, said)) = line.split_once(mark) {
+                return set(self, said.trim_end());
+            }
         }
     }
 }
@@ -1723,37 +1739,17 @@ struct LogRead {
     said: GuestDrivers,
 }
 
-// Only lines with one of these ASCII strings can change GuestDrivers. Lossy UTF-8
-// decoding can neither create nor remove one. Keep take's priority within a line.
-const DRIVER_TAGS: [&str; 11] = [
-    "----",
-    DRIVERS_LEFT,
-    WINDOW_STOPPED,
-    DESKTOP_ENDED,
-    GPU_LOST,
-    DRIVER_UPDATED,
-    NOT_ASKED_FOR,
-    DRAWS_ON_CPU,
-    GPU_IS,
-    BUNDLE_NOT_USED,
-    BUNDLE_USED,
-];
-
 impl LogRead {
     // Stop at the last complete line. Even after a short read or an error, a
     // subsequent read starts at the first byte of any unfinished line.
     fn scan(&mut self, mut source: impl Read, buf: &mut [u8]) {
-        use memchr::{memchr, memmem::Finder, memrchr};
+        use memchr::{memchr, memrchr};
 
-        static TAGS: std::sync::OnceLock<Vec<Finder<'static>>> = std::sync::OnceLock::new();
-        let tags = TAGS.get_or_init(|| {
-            DRIVER_TAGS
-                .iter()
-                .map(|s| Finder::new(s.as_bytes()))
-                .collect()
+        static SEARCH: LazyLock<AhoCorasick> = LazyLock::new(|| {
+            let marks = MARKS.iter().map(|(mark, _)| *mark);
+            AhoCorasick::new(marks.chain([RUN])).expect("a dozen short marks")
         });
         let mut at = self.at;
-        let mut hits = Vec::new();
         let mut pending = Vec::new();
         let mut tagged = false;
         loop {
@@ -1777,13 +1773,9 @@ impl LogRead {
                 }
                 // A handful of hits even in a large block of tracing. Look for
                 // them on bytes, then visit each matching line once, in order.
-                hits.clear();
-                for tag in tags {
-                    hits.extend(tag.find_iter(lines));
-                }
-                hits.sort_unstable();
                 let mut next = 0;
-                for &hit in &hits {
+                for found in SEARCH.find_iter(lines) {
+                    let hit = found.start();
                     if hit < next {
                         continue;
                     }
@@ -1797,7 +1789,7 @@ impl LogRead {
             at += n as u64;
             pending.extend_from_slice(tail);
             if pending.len() > 64 * 1024 && !tagged {
-                tagged = tags.iter().any(|tag| tag.find(&pending).is_some());
+                tagged = SEARCH.is_match(&pending);
                 if !tagged {
                     shorten_untagged(&mut pending);
                 }
@@ -1817,7 +1809,12 @@ impl LogRead {
 // straddle reads. Remember whether the discarded prefix was all whitespace
 // for the trimmed run separator. Never cut inside a valid UTF-8 character.
 fn shorten_untagged(bytes: &mut Vec<u8>) {
-    let longest = DRIVER_TAGS.iter().map(|s| s.len()).max().unwrap();
+    let longest = MARKS
+        .iter()
+        .map(|(mark, _)| mark.len())
+        .chain([RUN.len()])
+        .max()
+        .unwrap_or(RUN.len());
     let mut cut = bytes.len() - longest;
     for _ in 0..3 {
         if bytes[cut] & 0xc0 != 0x80 {
@@ -3389,8 +3386,9 @@ pub struct Started {
     pub pid: i32,
     /// The warning of how QEMU runs ([`launch_note`]), for the start's output.
     pub launch_note: Option<String>,
-    /// Those about the memory its VM leaves the host ([`short_host_note`]) and sound nobody hears
-    /// ([`qemu::unheard_note`]), which follow it.
+    /// Those about the memory its VM leaves the host ([`short_host_note`], else
+    /// [`crate::create::memory_note`]) and sound nobody hears ([`qemu::unheard_note`]), which
+    /// follow it.
     pub notes: Vec<String>,
     /// Whether a window shows the VM's screen on the host ([`start_window`]).
     pub window: StartWindow,
@@ -3754,7 +3752,14 @@ fn run_qemu(
     // Read before QEMU takes the VM's RAM.
     let free = crate::os::memory_free_mib();
     let saved = crate::suspend::saved(vm);
-    let short = free.and_then(|free| short_host_note(vm.name(), vm.config.memory_mib, free, saved));
+    let ram = vm.config.memory_mib;
+    let short = free
+        .and_then(|free| short_host_note(vm.name(), ram, free, saved))
+        .or_else(|| {
+            // A suspended VM's RAM can't change, and its start before the suspend said so.
+            let note = crate::create::memory_note(ram, vm.config.profile).filter(|_| !saved)?;
+            Some(format!("{}: {note}", vm.name()))
+        });
     let sock = prepare_run(vm)?;
     // The markers that keep the host's usbmuxd off the VM's iOS devices, before QEMU takes them.
     crate::usb::hold_ios(Some(vm), &[]);
@@ -5859,6 +5864,19 @@ mod tests {
         assert_eq!(guest_drivers_said(&format!("{behind}----\n")).clock, None);
     }
 
+    /// The clock's lines are found in the log's file too, which is searched before it is read.
+    #[test]
+    fn the_clock_s_lines_are_found_in_the_log() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (line, clock) in [(CLOCK_SET, true), (CLOCK_NOT_SET, false)] {
+            let log = d.join(format!("{clock}.log"));
+            std::fs::write(&log, format!("----\n{line}why\n")).unwrap();
+            assert_eq!(guest_drivers_in(&log).clock, Some(clock));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// What the library's guest drivers' lines in `log`, QEMU's log, say since the start's `----`.
     fn guest_drivers_said(log: &str) -> GuestDrivers {
         let mut said = GuestDrivers::default();
@@ -6147,6 +6165,8 @@ mod tests {
             "\u{2003}----\u{a0}".into(),
             format!("{BUNDLE_NOT_USED}ignored {DESKTOP_ENDED}"),
             format!("{GPU_LOST} precedes {DRIVERS_LEFT}"),
+            format!("{CLOCK_SET}as asleep"),
+            format!("{CLOCK_NOT_SET}no driver"),
         ] {
             log.extend_from_slice(line.as_bytes());
             log.extend_from_slice(b"\r\n");

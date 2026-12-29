@@ -52,14 +52,22 @@
 //!   on a UHD 630, without the guest's own round trip). Each is counted with its time
 //!   ([`BLOCK_IMPORTS`]), and so are the objects the guest asks about ([`ASKED`]).
 //!
-//! **Before a guest can write.** On Windows a fresh region has a brief exception to the
-//! constraint on importing a stretch. Only its device constructor has the mapping. It can
-//! import a bounded number of stretches in the context allocation area once, before the
-//! mapping is published. These are device-owned, never replicated and never replenished.
-//! Every use still needs the caller's live grant. A block must fit in one such stretch in
-//! full. A missing stretch, a crossing block and a read-only request keep the usual path.
-//! A reset drains the guest's work as before. The initial mapping and its imports stay
-//! together until device teardown. No replay-capable device takes this path.
+//! **Ahead of the guest.** Until the device's make returns, no one else has the region, so nothing
+//! writes it, and a stretch can be imported where a later one could not. The make imports the first
+//! [`AHEAD`] stretches of the kext's blocks ([`GraphicsDecoder::prepare_region_imports`]), where the
+//! kext lays most of a boot's small blocks: a block that lies whole in one of them is a range of its
+//! import from its first create on, which then waits for no import. The kext's reserve and other
+//! large blocks lie elsewhere, and so does a block that reaches into the next stretch: each is
+//! imported at its first create, as above.
+//! - **What it costs.** The start waits for the imports, and they pin 16 MiB of the host's memory
+//!   for the device's life. On Windows keep the host's memory reserve intact.
+//! - **What does not change.** A block's memory is given out again only once the GPU's work in it
+//!   has ended: the release and the reset wait for that work itself, not for the import's end.
+//! - **What has none.** A stretch the platform refuses, and those after it: none is asked for
+//!   again. A device made to load a VM's state, or whose GPU memory another process could take
+//!   again, whose blocks' imports are saved with their objects.
+//! - **Counted**: the stretches imported so, their time and the longest ([`AHEAD_IMPORTS`]), and the
+//!   objects that found one ([`AHEAD_USES`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -80,6 +88,20 @@ use crate::platform::ViewImports;
 
 /// The bytes of a stretch, each at a multiple of them in the region, whose last may be shorter.
 const STRETCH: u64 = 4 << 20;
+
+/// How many stretches a device's make imports ahead of the guest (the module doc).
+const AHEAD: u64 = 4;
+
+/// The stretches a device's make asked for ahead of the guest, the nanoseconds they took in all, and
+/// the longest.
+static AHEAD_IMPORTS: Timed = Timed::new(
+    "region-ahead-imports",
+    "region-ahead-import-ns",
+    "region-ahead-import-max-ns",
+);
+
+/// The objects over a block that lies in a stretch imported ahead of the guest.
+const AHEAD_USES: &str = "region-ahead-uses";
 
 /// The blocks of the region imported, each once while held, the nanoseconds their imports took in
 /// all, and the longest: none where an import writes nothing.
@@ -146,7 +168,8 @@ pub(super) struct Stretches<P: Platform> {
     /// The buffer over the whole of each stretch, which holds its import, by its offset in the
     /// region.
     live: BTreeMap<u64, Weak<P::Buffer>>,
-    /// Direct imports made before the region was published. Keys are whole stretch offsets.
+    /// The buffer over the whole of each stretch imported ahead of the guest, by its offset in the
+    /// region: the device's, to its end.
     prepared: BTreeMap<u64, Arc<P::Buffer>>,
     /// The blocks, each until no one holds it.
     blocks: Vec<Imported<P>>,
@@ -197,7 +220,6 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// here. Memory is bounded even when the full region is large. Refusal costs no retry
     /// until a real request for an individual block.
     pub(in crate::graphics) fn prepare_region_imports(&self, device: &P::Device) {
-        const COUNT: u64 = 4;
         let imports = {
             let state = self.shared.region_stretches.lock();
             let Some((imports, Unit::Block)) = &state.imports else {
@@ -209,7 +231,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             Arc::clone(imports)
         };
         let clock = self.platform.clock();
-        for i in 0..COUNT {
+        for i in 0..AHEAD {
             let first = RGFX_CONTEXT_ALLOCATIONS_OFFSET + i * STRETCH;
             if first + STRETCH > self.region.size() || self.region.any_held_in(first, STRETCH) {
                 break;
@@ -222,7 +244,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                 "region-prepare-ns",
                 "region-prepare-max-ns",
             );
-            PREPARED.took(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
+            let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            AHEAD_IMPORTS.took(nanos);
+            PREPARED.took(nanos);
             // A private copy would need synchronization over unrelated live blocks.
             let Some(buffer) = made.filter(|b| b.escaped_copy().is_none() && b.gpu_address() != 0)
             else {
@@ -275,6 +299,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             && let Some(buffer) = stretches.prepared.get(&first)
         {
             reims_vgpu_vulkan::answer::count_measure("region-prepared-hits");
+            reims_vgpu_vulkan::answer::count_measure(AHEAD_USES);
             return Ok(Some(Placed {
                 at: (over != Over::CpuCopy).then(|| buffer.gpu_address() + (span.0 - first)),
                 _whole: Arc::clone(buffer),
@@ -438,9 +463,10 @@ mod tests {
         use super::super::{GraphicsDecoder, Unit};
         use crate::platform::ApiPlatform as _;
 
-        /// A device's initial mapping lives through block reuse, but confers no grant.
-        /// Refused or crossing blocks still take an import limited to their own pages.
-        #[cfg(windows)]
+        /// A stretch imported ahead of the guest serves each block that lies whole in it, whoever
+        /// holds it and however often its memory is given out, and no write to a page's first byte
+        /// is lost while objects are made over it. A block no one holds has no object, and one that
+        /// reaches past the stretch or lies past the last takes an import of its own pages alone
         #[test]
         fn on_vulkan_the_first_region_imports_serve_whole_grants_only() {
             use super::super::{Over, READ_ONLY_OPTION, STRETCH};
@@ -500,8 +526,8 @@ mod tests {
             }
         }
 
-        /// An unavailable preparation does not turn into a later broad import.
-        #[cfg(windows)]
+        /// Where the platform refuses the first stretch ahead of the guest, no other is asked for, and
+        /// a block over it is imported alone at its first create
         #[test]
         fn on_vulkan_a_refused_region_preparation_falls_back_to_the_exact_block() {
             use super::super::{Over, STRETCH};

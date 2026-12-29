@@ -351,7 +351,9 @@ pub fn host_memory_mib() -> u64 {
 ///   at least 2; an arm64 VM, which TCG emulates there, and any VM on a Windows host get one for
 ///   each core;
 /// - on an x86-64 host that lists efficiency cores beside others (a hybrid Intel CPU), its
-///   performance cores and half its efficiency cores, at least 2 and at most 16;
+///   performance cores and half its efficiency cores, at least 2 and at most 16; an arm64 VM, which
+///   TCG emulates there, one for each performance core, but 6 where there are fewer of those, and
+///   never more than an x86-64 VM ([`emulated_cores_for`]);
 /// - on any other host, half its logical CPUs, at least 2 and at most 8: a Mac, an arm64 Linux
 ///   host, and one whose cores cannot be read.
 ///
@@ -388,7 +390,7 @@ pub fn default_layout(profile: Profile) -> CpuLayout {
     match profile {
         Profile::Q35X86_64 => cpus_for(logical, cores, on_windows()),
         Profile::VmappleArm64 => CpuLayout {
-            cores: cores_for(logical, cores),
+            cores: emulated_cores_for(logical, cores),
             threads: 1,
         },
     }
@@ -432,6 +434,26 @@ fn cores_for(logical: u32, cores: Option<HostCores>) -> u32 {
             n.min(logical).clamp(2, 16)
         }
         None => (logical / 2).clamp(2, 8),
+    }
+}
+
+/// The cores of a new arm64 VM. On a host with two kinds of cores, which only an x86-64 one is known
+/// to have ([`host_cores`]), so that the VM is emulated, they are as many as its performance cores,
+/// but 6 where those are fewer, and never more than [`cores_for`]'s; on any other host, that count.
+///
+/// Fewer vCPUs than an x86-64 VM gets keep the windows smoother, and cost work that is spread over
+/// all of them. Measured with an emulated arm64 macOS 27.3 on one laptop CPU of 6 performance and 8
+/// efficiency cores, one or two starts at each count (docs/qemu.md, "x86-64 macOS guests: the
+/// default vCPU count"): a window dragged for 12 s showed 7.5 gaps over 25 ms between its frames
+/// with 6 vCPUs, 31 with 10 and 27.5 with 14 (medians), and 280 short programs side by side took
+/// 3.15 s with 6 and 2.44 with 10. Under QEMU's TCG itself it was not measured, and the count is
+/// extrapolated there, as every other shape's is. The 6 below which it does not go is a choice, not
+/// measured.
+fn emulated_cores_for(logical: u32, cores: Option<HostCores>) -> u32 {
+    let most = cores_for(logical, cores);
+    match cores {
+        Some(c) if c.performance > 0 && c.efficiency > 0 => c.performance.max(6).min(most),
+        _ => most,
     }
 }
 
@@ -702,7 +724,60 @@ fn cpu_list(text: &str) -> Option<Vec<u32>> {
 }
 
 pub fn default_memory_mib() -> u64 {
-    ((host_memory_mib() / 2) / 1024 * 1024).clamp(4096, 16384)
+    default_memory_of(host_memory_mib())
+}
+
+/// [`default_memory_mib`] on a host of `host_mib`.
+fn default_memory_of(host_mib: u64) -> u64 {
+    ((host_mib / 2) / 1024 * 1024).clamp(4096, 16384)
+}
+
+/// What is to be left of a computer's memory beside a VM's RAM, below which a VM given more than a
+/// new one gets is said to leave too little ([`memory_left`]). It is for the computer's other
+/// programs and for what the VM takes beyond its RAM, up to 2.5 GiB of it for the graphics
+/// (measured, docs/known-issues.md). On a computer sold with 32 GB, a VM of 16 GiB left some 15:
+/// it swapped, and the VM's CPUs stood still for up to 1.1 s at a time (a user's report). A Mac is
+/// no different: macOS in the VM soon touches nearly all its RAM, and none of it comes back while
+/// the VM runs.
+const LEAVE_MIB: u64 = 16 << 10;
+
+/// What QEMU keeps of the code it translates for an emulated VM, at most (its default `tb-size`).
+const TRANSLATED_MIB: u64 = 1024;
+
+/// What `memory_mib` for a VM leaves of a computer's `host_mib`, where that is too little. `emulated`
+/// is a VM that QEMU emulates. What a new VM gets by itself never is, whatever the computer has.
+fn memory_left_of(memory_mib: u64, host_mib: u64, emulated: bool) -> Option<u64> {
+    let left = host_mib.saturating_sub(memory_mib);
+    let leave = LEAVE_MIB + if emulated { TRANSLATED_MIB } else { 0 };
+    (memory_mib > default_memory_of(host_mib) && left < leave).then_some(left)
+}
+
+/// What `memory_mib` for a VM of `profile` leaves for all else on this computer, "15 GB", where that
+/// is too little ([`memory_left_of`]). It goes by the memory that is installed, not by what is free
+/// now, which a start looks at ([`crate::runtime::short_host_note`]).
+fn memory_left(memory_mib: u64, profile: Profile) -> Option<String> {
+    let emulated = profile.accel(Host::current()) == "tcg";
+    let left = memory_left_of(memory_mib, host_memory_mib(), emulated)?;
+    Some(match left / 1024 {
+        0 => "nothing".into(),
+        gb => format!("{gb} GB"),
+    })
+}
+
+/// What a form notes of a VM's memory that leaves this computer too little ([`memory_left`]).
+pub fn memory_short(memory_mib: u64, profile: Profile) -> Option<String> {
+    let left = memory_left(memory_mib, profile)?;
+    Some(format!("That leaves {left} for everything else."))
+}
+
+/// What a create, a `set` and a start say of it, in a line: with what to do.
+pub fn memory_note(memory_mib: u64, profile: Profile) -> Option<String> {
+    let left = memory_left(memory_mib, profile)?;
+    Some(format!(
+        "{} for this VM leaves {left} for everything else on this computer. If it gets slow, \
+         give the VM less.",
+        crate::vm::format_mib(memory_mib)
+    ))
 }
 
 pub fn default_dir(name: &str) -> PathBuf {
@@ -3245,6 +3320,44 @@ pub(crate) mod tests {
         assert_eq!(asked_of(X86, laid(8, 1)).unwrap(), (8, None));
     }
 
+    /// On a host with two kinds of cores a new arm64 VM, which is emulated there, gets as many vCPUs
+    /// as there are performance cores, but 6 where those are fewer, and never more than an x86-64 VM,
+    /// whose count stays the performance cores and half the others; nor more than this process may
+    /// run on. A count someone names is kept. With cores of one kind, or unknown, it has a vCPU for
+    /// each core of an x86-64 VM's.
+    #[test]
+    fn a_new_emulated_vm_gets_the_performance_cores() {
+        use Profile::{Q35X86_64 as X86, VmappleArm64 as Arm};
+        // Performance and efficiency cores, the CPUs to run on, an x86-64 VM's vCPUs, an arm64's.
+        for (performance, efficiency, logical, x86, arm) in [
+            (6, 8, 20, 10, 6),
+            (8, 16, 24, 16, 8),
+            (2, 8, 12, 6, 6),
+            (4, 8, 16, 8, 6),
+            (6, 10, 16, 11, 6),
+            (2, 4, 8, 4, 4),
+            (1, 4, 5, 3, 3),
+            (18, 8, 26, 16, 16),
+            (8, 16, 4, 4, 4),
+            (0, 8, 8, 8, 8),
+            (6, 0, 6, 6, 6),
+        ] {
+            let cores = HostCores {
+                performance,
+                efficiency,
+            };
+            on_a_host_of(cores, logical, 65536);
+            let got = (cpus_of(X86, None, None), cpus_of(Arm, None, None));
+            assert_eq!(got, ((x86, None), (arm, None)), "{cores:?} on {logical}");
+            assert_eq!(cpus_of(Arm, Some(10), None), (10, None));
+            let said = cores_help(Arm);
+            assert!(said.ends_with(&format!("we recommend {arm}.")), "{said}");
+        }
+        assert_eq!(emulated_cores_for(16, Some(one_kind_of(8))), 8);
+        assert_eq!(emulated_cores_for(16, None), 8);
+        assert_eq!(emulated_cores_for(8, None), 4);
+    }
+
     /// A form's layout changes a VM's settings only where it is another than the one they give it:
     /// its threads twice as many keep the cores and double the vCPUs, and back. They are named
     /// where they were changed, or where the new count alone would be laid out in another way.
@@ -3363,6 +3476,70 @@ pub(crate) mod tests {
         assert_eq!(cores_unit(), "up to 14");
         let said = cores_help(Profile::Q35X86_64);
         assert!(said.ends_with("we recommend 10."), "{said}");
+    }
+
+    /// What a new VM gets is never too much, whatever the computer has. More than that is where it
+    /// leaves under 16 GiB, 17 beside a VM that QEMU emulates.
+    #[test]
+    fn a_vms_memory_leaves_the_computer_enough_or_a_note_says_what() {
+        let gib = |n: u64| n << 10;
+        for n in 4..=512 {
+            let host = gib(n) - 700;
+            for emulated in [false, true] {
+                assert_eq!(
+                    memory_left_of(default_memory_of(host), host, emulated),
+                    None
+                );
+            }
+        }
+        // The computer's memory as its system counts it, the VM's, and what is said to be left.
+        for (host, vm, left) in [
+            (gib(8), 4, None),
+            (gib(8), 6, Some(2)),
+            (gib(16), 8, None),
+            (gib(16), 10, Some(6)),
+            (gib(16), 16, Some(0)),
+            (gib(16), 32, Some(0)),
+            // Linux on 32 GB, some of which the firmware keeps: a user's VM of 16 GB made it swap.
+            (31_950, 15, None),
+            (31_950, 16, Some(15)),
+            // A Mac's 32 GB are all counted.
+            (gib(32), 16, None),
+            (gib(32), 18, Some(14)),
+            (gib(64), 48, None),
+            (gib(64), 50, Some(14)),
+            (gib(128), 96, None),
+            (gib(128), 120, Some(8)),
+        ] {
+            let said = memory_left_of(gib(vm), host, false).map(|m| m / 1024);
+            assert_eq!(said, left, "{vm} GB of {host} MiB");
+        }
+        assert_eq!(memory_left_of(gib(48), gib(64), true), Some(gib(16)));
+        assert_eq!(memory_left_of(gib(47), gib(64), true), None);
+    }
+
+    /// The line a create, a `set` and a start say, and the form's few words.
+    #[test]
+    fn memory_that_leaves_too_little_is_told_in_a_line() {
+        let eight = HostCores {
+            performance: 8,
+            efficiency: 0,
+        };
+        on_a_host_of(eight, 16, 31_950);
+        let told = |gb: u64| memory_note(gb << 10, Profile::Q35X86_64);
+        assert_eq!(told(15), None);
+        assert_eq!(
+            told(16).as_deref(),
+            Some(
+                "16 GB for this VM leaves 15 GB for everything else on this computer. If it gets \
+                 slow, give the VM less."
+            )
+        );
+        assert!(told(32).is_some_and(|n| n.starts_with("32 GB for this VM leaves nothing for ")));
+        assert_eq!(
+            memory_short(16 << 10, Profile::Q35X86_64).as_deref(),
+            Some("That leaves 15 GB for everything else.")
+        );
     }
 
     /// Cores that are not known give half the logical CPUs, at least 2 and at most 8.

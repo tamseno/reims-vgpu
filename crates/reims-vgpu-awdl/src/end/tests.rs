@@ -4,6 +4,7 @@ use crate::sequence::{Sequence, Slots};
 
 const ME: Address = Address([2, 0, 0, 0, 0, 1]);
 const PEER: Address = Address([2, 0, 0, 0, 0, 2]);
+const GROUP: Address = Address([0x33, 0x33, 0, 0, 0, 0xfb]);
 const ALL: Served = Served {
     channel: 6,
     slots: Slots::ALL,
@@ -11,6 +12,10 @@ const ALL: Served = Served {
 
 /// A frame of the peer's, whose window 0 started at `zero`, there in `slots` of channel 6.
 fn peer_says(slots: Slots, zero: u64, now: u64) -> Vec<u8> {
+    node_says(PEER, slots, zero, now)
+}
+
+fn node_says(node: Address, slots: Slots, zero: u64, now: u64) -> Vec<u8> {
     let served = Served { channel: 6, slots };
     let mut elements = Vec::new();
     element::add(
@@ -21,8 +26,8 @@ fn peer_says(slots: Slots, zero: u64, now: u64) -> Vec<u8> {
     let t = Template::whole(PERIODIC, &elements, served).unwrap();
     frame::write_action(
         Address::ALL,
-        PEER,
-        &t.at(now, &Clock::new(zero), &Standing::alone(PEER)),
+        node,
+        &t.at(now, &Clock::new(zero), &Standing::alone(node)),
     )
 }
 
@@ -66,6 +71,124 @@ fn a_packet_waits_until_its_node_is_here() {
         "{at}"
     );
     assert_eq!(sent[0].1.one, Some(PEER));
+}
+
+#[test]
+fn a_silent_node_cannot_hold_up_multicast() {
+    let mut end = End::new(ME, ALL, 0);
+    end.heard(&peer_says(Slots::ALL, 0, 0), 0, true, None);
+    let start = crate::peers::SILENT;
+    end.packet(PEER, &[0x60; 100], start).unwrap();
+    end.packet(GROUP, &[0x60; 100], start).unwrap();
+    let mut now = start;
+    let sent = sends(&mut end, &mut now, start + DATA_WAITS + 100);
+    assert_eq!((sent.len(), end.counts().late), (1, 1));
+    assert_eq!((sent[0].0, sent[0].1.one), (start, None));
+}
+
+#[test]
+fn multicast_that_never_went_out_gets_one_turn_with_a_listener() {
+    // Five rounds leave the silent peer in the table. Both the first attempt and the
+    // retry on its return must work just as they do with an initially empty table.
+    for stale in [false, true] {
+        let mut end = End::new(ME, ALL, 0);
+        if stale {
+            end.heard(&peer_says(Slots::ALL, 0, 0), 0, true, None);
+        }
+        let start = 5 * ROUND;
+        let packet = [0x60; 100];
+        end.packet(GROUP, &packet, start).unwrap();
+        let first = end.next_frame(start).unwrap();
+        assert_eq!(first.one, None);
+        // The service had no node to give a copy to.
+        end.sent(first.number, false, start);
+        assert!(end.next_frame(start).is_none());
+        assert!(end.next_frame(start + SLOT).is_none());
+        let now = start + 2 * SLOT;
+        end.heard(&peer_says(Slots(1 << 3), 0, now), now, true, None);
+        let open = now + SLOT + GUARD;
+        assert!(end.next_frame(open - 1).is_none());
+        let copy = end.next_frame(open).unwrap();
+        assert_eq!(copy.one, None);
+        assert!(copy.bytes.ends_with(&packet));
+        end.sent(copy.number, false, open);
+        assert_eq!(end.held(), 0);
+        assert!(end.tried().iter().all(|slot| slot.frames == 0));
+    }
+}
+
+#[test]
+fn multicast_that_went_out_or_had_a_listener_does_not_go_again() {
+    for known in [false, true] {
+        let mut end = End::new(ME, ALL, 0);
+        let here = peer_says(Slots::ALL, 0, GUARD);
+        if known {
+            end.heard(&here, GUARD, true, None);
+        }
+        end.packet(GROUP, &[0x60; 100], GUARD).unwrap();
+        let first = end.next_frame(GUARD).unwrap();
+        end.sent(first.number, !known, GUARD);
+        end.heard(&here, GUARD, true, None);
+        assert!(end.next_frame(GUARD).is_none());
+        assert_eq!(end.held(), 0);
+    }
+}
+
+#[test]
+fn multicast_waiting_for_a_listener_has_a_limit_and_its_original_deadline() {
+    let mut end = End::new(ME, ALL, 0);
+    for _ in 0..MOST_WAITING {
+        end.packet(GROUP, &[0x60; 100], 0).unwrap();
+        let frame = end.next_frame(0).unwrap();
+        end.sent(frame.number, false, 0);
+    }
+    assert_eq!(end.held(), MOST_WITH_RADIO);
+    end.packet(PEER, &[0x60; 100], 100).unwrap();
+    assert!(end.next_frame(DATA_WAITS).is_none());
+    assert_eq!(end.held(), 1);
+    assert_eq!(end.counts().late, MOST_WITH_RADIO as u64);
+
+    let mut end = End::new(ME, ALL, 0);
+    end.packet(GROUP, &[0x60; 100], 0).unwrap();
+    let first = end.next_frame(0).unwrap();
+    end.sent(first.number, false, SLOT);
+    end.heard(
+        &peer_says(Slots::ALL, 0, DATA_WAITS),
+        DATA_WAITS,
+        true,
+        None,
+    );
+    assert!(end.next_frame(DATA_WAITS).is_none());
+    assert_eq!(end.counts().late, 1);
+}
+
+#[test]
+fn a_group_waits_for_an_absent_node_until_it_falls_silent() {
+    let mut end = End::new(ME, ALL, 0);
+    let other = Address([2, 0, 0, 0, 0, 3]);
+    end.heard(&node_says(other, Slots::ALL, 0, 0), 0, true, None);
+    end.heard(&peer_says(Slots(1 << 8), 0, SLOT), SLOT, true, None);
+    // Only PEER is still known. Its next visit would be after it falls silent.
+    let now = SLOT + crate::peers::SILENT - 1;
+    let _ = events(&mut end, now);
+    end.packet(GROUP, &[0x60; 100], now).unwrap();
+    assert!(end.next_frame(now).is_none());
+    assert_eq!(end.wakes_at(now), now + 1);
+    assert_eq!(end.next_frame(now + 1).unwrap().one, None);
+}
+
+#[test]
+fn a_group_can_reach_one_node_while_another_is_changing_channel() {
+    let mut end = End::new(ME, ALL, 0);
+    let other = Address([2, 0, 0, 0, 0, 3]);
+    end.heard(&peer_says(Slots(0b11), 0, 0), 0, true, None);
+    end.heard(&node_says(other, Slots(0b1110), 0, 0), 0, true, None);
+    // The first node stays through slot one. The second stays longer but is just arriving.
+    end.packet(other, &[0x60; 100], SLOT).unwrap();
+    end.packet(GROUP, &[0x60; 100], SLOT).unwrap();
+    assert_eq!(end.next_frame(SLOT).unwrap().one, None);
+    assert!(end.next_frame(SLOT).is_none());
+    assert_eq!(end.next_frame(SLOT + GUARD).unwrap().one, Some(other));
 }
 
 #[test]
@@ -250,8 +373,7 @@ fn a_full_queue_takes_no_packet_until_there_is_room() {
         end.packet(PEER, &[0x60; 100], 0).unwrap();
     }
     assert_eq!(end.packet(PEER, &[0x60; 100], 0), Err(Full));
-    let group = Address([0x33, 0x33, 0, 0, 0, 0xfb]);
-    assert_eq!(end.packet(group, &[0x60; 100], 0), Err(Full));
+    assert_eq!(end.packet(GROUP, &[0x60; 100], 0), Err(Full));
     // One that would not go out anyway needs no room.
     assert_eq!(end.packet(PEER, &[], 0), Ok(()));
     let mut ask = |id| end.action(id, PEER, FULL, &[], When::WithPeer, 0, 0);
@@ -264,7 +386,7 @@ fn a_full_queue_takes_no_packet_until_there_is_room() {
     assert_eq!(end.next_frame(DATA_WAITS), None);
     assert_eq!(end.counts().late, MOST_WAITING as u64);
     assert_eq!(events(&mut end, DATA_WAITS).len(), FOR_ACTIONS);
-    assert_eq!(end.packet(group, &[0x60; 100], DATA_WAITS), Ok(()));
+    assert_eq!(end.packet(GROUP, &[0x60; 100], DATA_WAITS), Ok(()));
 }
 
 #[test]
@@ -974,7 +1096,6 @@ fn a_thousand_connections_neither_grow_the_queue_nor_hold_up_another() {
 fn what_is_for_all_and_the_links_own_frames_keep_their_place() {
     let mut end = End::new(ME, ALL, 0);
     end.heard(&peer_says(Slots::ALL, 0, 0), 0, true, None);
-    let group = Address([0x33, 0x33, 0, 0, 0, 0xfb]);
     let now = GUARD;
     let both = |end: &mut End, n| {
         for port in [1, 1, 1, 1, 1, 1, 2] {
@@ -983,7 +1104,7 @@ fn what_is_for_all_and_the_links_own_frames_keep_their_place() {
         }
     };
     both(&mut end, 0);
-    end.packet(group, &packet_of(UDP, 3, 200, 0), now).unwrap();
+    end.packet(GROUP, &packet_of(UDP, 3, 200, 0), now).unwrap();
     both(&mut end, 1);
     end.action(7, PEER, FULL, &[], When::Now, 0, now)
         .unwrap()

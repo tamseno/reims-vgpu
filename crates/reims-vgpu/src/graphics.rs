@@ -1409,17 +1409,17 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             if private_blocks.replays() {
                 decoder.keep_records();
                 vt.keep_for_save();
-            } else if cfg!(windows)
-                && P::PINS_IN_BLOCKS
-                && P::is_process(&platform)
-                && !config.loads_snapshot
+            } else if !config.loads_snapshot
                 && !reims_vgpu_vulkan::recorder::on()
-                && reims_vgpu_vulkan::os::free_memory_beside_guest().is_some_and(|free| {
-                    free > reims_vgpu_vulkan::os::kept_for_host(host) + (16 << 20)
-                })
+                && (!cfg!(windows)
+                    || (P::PINS_IN_BLOCKS
+                        && P::is_process(&platform)
+                        && reims_vgpu_vulkan::os::free_memory_beside_guest().is_some_and(|free| {
+                            free > reims_vgpu_vulkan::os::kept_for_host(host) + (16 << 20)
+                        })))
             {
-                // A fresh region still private to this constructor. Never on a platform that
-                // saves GPU addresses, nor where restoring a VM may need its old imports.
+                // Only the device constructor has the region. Replay and snapshot loads
+                // must retain the original import addresses.
                 decoder.prepare_region_imports(&gpu_device);
             }
             let control = Arc::new(GraphicsControl {
@@ -2848,6 +2848,19 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 return Err(Refused::load(
                     Error::HostResources,
                     "a number of one of the guest's sampler states is taken".to_owned(),
+                ));
+            }
+            let states: Vec<(u64, u64)> = (snap.live_records.iter())
+                .filter_map(|record| match record.number() {
+                    Some(Number::UniqueIdentifier(id)) => Some((id, record.numbers[1])),
+                    _ => None,
+                })
+                .filter(|&(_, resource_id)| resource_id != 0)
+                .collect();
+            if !control.device.hold_pipeline_ids(&states) {
+                return Err(Refused::load(
+                    Error::HostResources,
+                    "a number of one of the guest's pipeline states is taken".to_owned(),
                 ));
             }
             (control.device).unique_identifiers_from(snap.next_identifier);

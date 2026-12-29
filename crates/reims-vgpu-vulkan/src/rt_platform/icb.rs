@@ -1,6 +1,6 @@
 //! The rt platform's indirect command buffers ([`RtIcb`]): rt's, of draw commands of one kind or
 //! several (plain, indexed, patch and indexed patch draws) that draw with the executing encoder's
-//! pipeline state (`inheritPipelineState`) or each with the one the CPU set on it, and bind their
+//! pipeline state (`inheritPipelineState`) or each with the one it was given, and bind their
 //! own buffers or draw with the encoder's (`inheritBuffers`), which a kernel or a vertex function
 //! encodes on the GPU through the buffer's `gpuResourceID`, or the CPU through its commands
 //! ([`RtIndirectRenderCommand`]); or of dispatches, which are encoded the same two ways
@@ -33,18 +33,19 @@
 //!   ([`length`]), so that a later process takes them again at their address, and in rt's own
 //!   elsewhere. A command's words name buffers by their addresses, and a slot no encode bound by
 //!   the address of the device's zeros, which the host has rt take again too.
-//! - **What no record holds** of a command rt keeps on the CPU: its own pipeline state, its
-//!   barrier and, beside the record's own word of it, the primitive type its draw names (with a
-//!   strip's index type). A save reads them, and its vertex buffers' strides, with a copy of the
-//!   records ([`kept`]), each state by the guest's id
-//!   it is tagged with (`super::fault`), and a load sets them again ([`keep_again`]) ahead of the
+//! - **What no record holds** of a command rt keeps on the CPU: its own pipeline state, whose
+//!   number alone the record has, its barrier and, beside the record's own word of it, the
+//!   primitive type its draw names (with a strip's index type). A save reads them, and its vertex
+//!   buffers' strides, with a copy of the records ([`kept`]), each state by the guest's id it is
+//!   tagged with (`super::fault`), and a load sets them again ([`keep_again`]) ahead of the
 //!   records' bytes, whose copy is of a command buffer committed after those calls and so replaces
 //!   what they wrote of the records. A command may hold a state its guest let go of, which nothing
-//!   makes again: that save is refused. Of a dispatch it is the pipeline state, the buffers'
-//!   strides, the threadgroup memory lengths, the imageblock's size, the barrier and the dispatch
-//!   itself, of which rt keeps the threadgroup's size and whether its grid ends in a partial one. A
-//!   save is refused too where a kernel gave a command a threadgroup memory length it found as it
-//!   ran, which rt can't read back (`IndirectCommandBuffers-EncodedSizes`).
+//!   makes again, or the number of one, given by a function: that save is refused. Of a dispatch it
+//!   is the pipeline state, the buffers' strides, the threadgroup memory lengths, the imageblock's
+//!   size, the barrier and the dispatch itself, of which rt keeps the threadgroup's size and
+//!   whether its grid ends in a partial one. A save is refused too where a kernel gave a command a
+//!   threadgroup memory length it found as it ran, which rt can't read back
+//!   (`IndirectCommandBuffers-EncodedSizes`).
 //! - **Its answers.** `gpuResourceID` is rt's, the device address of the records' header: the
 //!   guest's argument encoder writes it into an argument buffer's `command_buffer` member, and a
 //!   shader's encodes reach the records through it. `size` is rt's, the command count asked;
@@ -101,22 +102,45 @@
 //!   them to every buffer the function's encoder declares written (`useResource:usage:`), and runs
 //!   the commands once under each it was given, where Metal runs one execution. A function that
 //!   encodes dispatches, or draws of another type than triangles, runs in no encoder that declares
-//!   no such buffer (`IndirectCommandBuffers-UndeclaredCommands`), so not where a residency set
-//!   alone holds the buffer, as the guest tells the host of no member of a set but a surface's
-//!   texture. It is refused too where it brings a type or a size the buffer was never given while an
+//!   no such buffer (`IndirectCommandBuffers-UndeclaredCommands`), but as the next item says. It is
+//!   refused too where it brings a type or a size the buffer was never given while an
 //!   execution without it may still run (`IndirectCommandBuffers-StateAfterExecution`), and a
 //!   threadgroup size a kernel finds as it runs is refused at the execution, for a kernel that
 //!   observes its threadgroups (`IndirectCommandBuffers-EncodedSizes`).
+//! - **A buffer nothing declares.** Metal takes a buffer that a residency set of the command buffer
+//!   or its queue holds as declared, and the guest tells the host of no such buffer. So where rt
+//!   refuses a dispatch or draw as its encoder declares none (`UndeclaredCommands`), the encoder
+//!   declares each one the guest's process holds then, for writes ([`ProcessCommands`]), and sends
+//!   the command again, once. Each may then hold what the function encodes, as if the app had
+//!   declared them all. An encoder that declares one buffer and leaves another to a set isn't
+//!   refused: the other isn't told of the sizes and types the function encodes, and a command of
+//!   one that is new to it runs nothing, or draws as the type it was given.
 //! - **Its commands' own pipeline states.** An execution of a buffer made without
 //!   `inheritPipelineState` needs no state of the encoder's and leaves it the one it has. rt runs
 //!   it as one execution for each run of neighbouring commands of one state, where Metal runs one.
-//!   Where a function copies render commands (`copy_command`), rt gives the buffers its encoder
-//!   declares written what the commands of every buffer it declares hold: their states, barriers and
-//!   primitive types. An execution of commands that may so be of several pipeline states, or of a
-//!   copied draw of an indexed strip, is rt's gap (`IndirectCommandBuffers-CommandCopies`), and so
-//!   is the function's draw or dispatch where its encoder declares no buffer of draws written while
-//!   a buffer lives whose commands set their states or ever held a barrier or a draw of another type
-//!   than triangles (`IndirectCommandBuffers-UndeclaredCommands`); nothing is encoded of either.
+//! - **The states functions give.** A function gives a command its state by the state's
+//!   `gpuResourceID` (`set_render_pipeline_state`, `set_compute_pipeline_state`), whose number the
+//!   command's record then holds. rt runs an execution of dispatches so given once under each state
+//!   they may have. It draws one of draws once it knows which state each has: it parts the pass
+//!   there, waits until the GPU has run what comes before, reads the numbers and records the
+//!   execution, with one wait for all executions that no write of their commands parts. Metal draws
+//!   on. A command whose number no live state has draws nothing. The execution is refused at its
+//!   call in a pass rt doesn't part (`IndirectCommandBuffers-ChosenStates`): where one of its draws
+//!   read an attachment through a texture, or an attachment has two planes. What rt refuses of a
+//!   state it refuses as it records the execution, all of it: a state of other attachment formats
+//!   or another sample count than the pass, whose command alone Metal leaves undefined, or one of
+//!   more buffer slots than a command carries ("The commands' slots"). The rest of the command
+//!   buffer runs, and it ends in error, as for a dispatch refused at the commit. A function that
+//!   gives draws their states runs in no encoder that declares no buffer of draws written
+//!   (`IndirectCommandBuffers-UndeclaredCommands`), but as "A buffer nothing declares" says.
+//! - **The commands functions copy** (`copy_command`). rt gives the buffers a function's encoder
+//!   declares written what the commands of every buffer it declares hold beside their records:
+//!   their barriers and primitive types. A copy draws with the state its record names, as a command
+//!   the function gave it. An execution of a copied draw of an indexed strip is rt's gap
+//!   (`IndirectCommandBuffers-CommandCopies`), and so is the function's draw or dispatch where its
+//!   encoder declares no buffer of draws written while a buffer lives whose commands set their
+//!   states or ever held a barrier or a draw of another type than triangles
+//!   (`IndirectCommandBuffers-UndeclaredCommands`); nothing is encoded of either.
 //! - **The commands' slots.** Where the device generates the commands
 //!   (`VK_EXT_device_generated_commands`), an execution of a pipeline state carries each buffer
 //!   slot its vertex and fragment functions read below the buffer's bind counts as a slot word of
@@ -140,6 +164,7 @@
 //!   which answer 0 or nil, rt reading no command back.
 
 use std::ops::Range;
+use std::sync::{Arc, OnceLock, Weak};
 
 use metal2vulkan::metal::PrimitiveType;
 use metal2vulkan_runtime as rt;
@@ -147,7 +172,8 @@ use metal2vulkan_runtime as rt;
 use crate::core::platform::Platform;
 use crate::core::platform::icb::{
     IcbComputeCmd, IcbRenderCmd, IndirectCommandBuffer, IndirectComputeCommand,
-    IndirectRenderCommand, KeptCommands, KeptCompute, KeptDispatch, KeptDraw, LiveStates,
+    IndirectRenderCommand, KeptCommands, KeptCompute, KeptDispatch, KeptDraw, LiveCommands,
+    LiveStates,
 };
 use crate::core::platform::made_again::take_place;
 use crate::core::platform::resource::Buffer as _;
@@ -175,6 +201,62 @@ pub struct RtIcb {
     inherits_state: bool,
     /// Whether its commands are dispatches.
     dispatches: bool,
+}
+
+/// The code of the commands sent again once their encoder declared the buffers of the guest's
+/// process ([`ProcessCommands::declared`]).
+pub(super) const DECLARED_CODE: &str = "rt-undeclared-commands-declared";
+
+/// The indirect command buffers of the guest process a queue runs for, as its encoders ask for
+/// them (the module's docs, "A buffer nothing declares"): none where the queue is the host's own,
+/// and once the process went.
+#[derive(Clone, Default)]
+pub struct ProcessCommands(Arc<OnceLock<Weak<dyn LiveCommands<RtPlatform>>>>);
+
+/// Whether rt refused a dispatch or draw, `stop`, as its encoder declares no buffer its functions
+/// may encode commands into.
+pub(super) fn undeclared(stop: &Stop) -> bool {
+    matches!(
+        stop,
+        Stop::Rt(rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
+            kind: rt::IndirectCommandsKind::UndeclaredCommands,
+        }))
+    )
+}
+
+impl ProcessCommands {
+    /// The queue's process is the one that holds `commands`; the first alone is kept.
+    pub(super) fn set(&self, commands: Weak<dyn LiveCommands<RtPlatform>>) {
+        let _ = self.0.set(commands);
+    }
+
+    /// `declare`s, for writes, each buffer the process holds, after rt refused `sel` as
+    /// [`undeclared`]: whether there is one, so the command is to be sent again. Err: rt's refusal
+    /// of a declaration, which would leave that buffer without what the command encodes into it.
+    #[cold]
+    pub(super) fn declared(
+        &self,
+        sel: &'static str,
+        mut declare: impl FnMut(rt::Resource<'_>, rt::ResourceUsage) -> Result<(), rt::Error>,
+    ) -> Result<bool, Stop> {
+        let process = self.0.get().and_then(Weak::upgrade);
+        let held = process.map_or_else(Vec::new, |process| process.live_commands());
+        for icb in &held {
+            let resource = rt::Resource::IndirectCommandBuffer(icb.rt());
+            declare(resource, rt::ResourceUsage::WRITE)?;
+        }
+        if held.is_empty() {
+            return Ok(false);
+        }
+        crate::counted_warn!(
+            DECLARED_CODE,
+            "{sel}: an app's GPU function encodes commands into an indirect command buffer its \
+             encoder does not name, as one a residency set holds: each of the app's {} is taken as \
+             named",
+            held.len()
+        );
+        Ok(true)
+    }
 }
 
 /// Whether a buffer of `types` holds dispatches (`MTLIndirectCommandTypeConcurrentDispatch`,
@@ -488,14 +570,17 @@ fn state_id(id: Option<u64>, lives: impl FnOnce(u64) -> bool) -> Result<u64, Str
         return Ok(0);
     };
     if !lives(id) {
-        return Err(
-            "An app holds recorded GPU commands that run with a pipeline it has let go of, which \
-             a resumed VM could not make again. Quit the app that runs them, such as a game, and \
-             suspend the VM again"
-                .to_owned(),
-        );
+        return Err(let_go());
     }
     Ok(id)
+}
+
+/// Why a save is refused that has a command of a pipeline state the guest let go of.
+fn let_go() -> String {
+    "An app holds recorded GPU commands that run with a pipeline it has let go of, which a \
+     resumed VM could not make again. Quit the app that runs them, such as a game, and suspend \
+     the VM again"
+        .to_owned()
 }
 
 /// `values`, or none where each is 0.
@@ -513,6 +598,11 @@ fn kept_of(
     live: &LiveStates<'_, RtPlatform>,
 ) -> Result<KeptCommands, String> {
     let state = record.render_pipeline_state.as_ref();
+    // A function gave it the number of a state that is gone. It draws nothing, but in the resumed VM
+    // another state could have the number.
+    if state.is_none() && record.render_pipeline_state_id != 0 {
+        return Err(let_go());
+    }
     let id = state_id(state.map(rt::RenderPipelineState::tag), |id| {
         (live.render)(id).is_some_and(|live| state.is_some_and(|state| live.rt().is(state)))
     })?;
@@ -571,6 +661,11 @@ fn kept_of_dispatch(
     live: &LiveStates<'_, RtPlatform>,
 ) -> Result<KeptCommands, String> {
     let state = record.compute_pipeline_state.as_ref();
+    // A kernel gave it the number of a state that is gone. It runs nothing, but in the resumed VM
+    // another state could have the number.
+    if state.is_none() && record.compute_pipeline_state_id != 0 {
+        return Err(let_go());
+    }
     let id = state_id(state.map(rt::ComputePipelineState::tag), |id| {
         (live.compute)(id).is_some_and(|live| state.is_some_and(|state| live.rt().is(state)))
     })?;

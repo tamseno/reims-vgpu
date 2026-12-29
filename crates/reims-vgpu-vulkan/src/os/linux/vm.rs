@@ -92,6 +92,16 @@
 //! mappings would come within the headroom of the views' budget (`super::budget`'s `claim`), a
 //! view is mapped through dma-bufs there too, and no view ends the process.
 //!
+//! **No huge page made of them.** The kernel can lose bytes of a file as khugepaged collapses its
+//! pages into a huge one: 7.3.5 mends three such faults (`1f54708f40b8`, `6ac69b444b85`,
+//! `8c4adb787f77`) and 7.3.9 a fourth (`5cac0245ebe6`), so no kernel is trusted with it. QEMU
+//! keeps it off its own mapping of the guest's RAM, and the advice belongs to one mapping, so
+//! [`file()`] gives it to each mapping of a huge page's length or more ([`keep_from_khugepaged`]).
+//! With `shmem_enabled` at `advise` khugepaged takes none of them anyway, as nothing advises them;
+//! at `always` and `within_size` it takes them unadvised too. It never takes a `VM_PFNMAP` mapping,
+//! so none of a dma-buf's (read from the `mm/huge_memory.c` and `mm/khugepaged.c` of v7.2, v7.3,
+//! v7.3.4, v7.3.5 and v7.3.8).
+//!
 //! **Folding back.** At the views' budget, before anything is refused, the views' runs mapped
 //! from their files that no import a device may pin holds (`super::import`'s `Pinned`) are mapped
 //! through dma-bufs of their pages instead, a mapping per 4 MiB ([`fold_idle`]), where udmabuf is
@@ -515,7 +525,25 @@ pub(super) fn file(
     if mapped == libc::MAP_FAILED {
         return Err(refused("a view of guest pages", false));
     }
-    Ok(mapped.addr().to_u64())
+    let at = mapped.addr().to_u64();
+    keep_from_khugepaged(at, length);
+    Ok(at)
+}
+
+/// The bytes of the huge page khugepaged makes on the hosts' 4 KiB pages: a shorter mapping holds
+/// none.
+const HUGE_PAGE: u64 = 2 << 20;
+
+/// Keeps khugepaged off the shared mapping of `length` bytes from `at`, which [`file()`] made
+/// (module docs, "No huge page made of them"). Huge pages the file has stay, and the mapping still
+/// shows them as such.
+fn keep_from_khugepaged(at: u64, length: u64) {
+    if length < HUGE_PAGE {
+        return;
+    }
+    // SAFETY: advice about a mapping just made, which changes none of its bytes. A kernel without
+    // huge pages refuses it, and makes none.
+    unsafe { libc::madvise(ptr(at), length.to_usize(), libc::MADV_NOHUGEPAGE) };
 }
 
 /// A fresh range of `len` bytes, rounded up to whole pages, of zeros, that a view can be made of:
@@ -1293,6 +1321,40 @@ pub(crate) mod tests {
     fn write(a: HostAddr, off: u64, v: u8) {
         // SAFETY: test memory this test mapped writable.
         unsafe { a.wrapping_add(off).as_ptr::<u8>().write_volatile(v) }
+    }
+
+    /// Whether the kernel holds the mapping that starts at `at` as one khugepaged leaves alone, as
+    /// `/proc/self/smaps` lists its flags (`nh`)
+    fn kept_from_khugepaged(at: u64) -> bool {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let head = format!("{at:08x}-");
+        let flags = (smaps.lines().skip_while(|line| !line.starts_with(&head)))
+            .find_map(|line| line.strip_prefix("VmFlags:"))
+            .unwrap();
+        flags.split_whitespace().any(|flag| flag == "nh")
+    }
+
+    /// Every mapping of a file long enough for a huge page is kept from khugepaged, whatever the
+    /// kernel; a shorter one, which holds none, is given no advice
+    #[test]
+    fn a_files_mapping_long_enough_for_a_huge_page_is_kept_from_khugepaged() {
+        if !std::path::Path::new("/sys/kernel/mm/transparent_hugepage").exists() {
+            return; // A kernel that makes no huge pages takes no advice about them.
+        }
+        let length = 2 * HUGE_PAGE;
+        let rw = VmProt::READ | VmProt::WRITE;
+        let backing = Backing {
+            file: memfd(length).unwrap(),
+            offset: 0,
+        };
+        let map = |length| file(None, length, &backing, rw).unwrap();
+        let (long, short) = (map(length), map(HUGE_PAGE - page()));
+        assert!(kept_from_khugepaged(long));
+        assert!(!kept_from_khugepaged(short));
+        for (at, length) in [(long, length), (short, HUGE_PAGE - page())] {
+            // SAFETY: the mappings made above, used no more.
+            assert_eq!(unsafe { libc::munmap(ptr(at), length.to_usize()) }, 0);
+        }
     }
 
     /// A thread's nested read of the views' lock passes a queued fold, which its first read holds

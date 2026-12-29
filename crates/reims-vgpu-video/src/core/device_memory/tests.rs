@@ -164,6 +164,79 @@ fn imports_past_the_capacity_drop_the_oldest() -> Result<(), ()> {
     Ok(())
 }
 
+fn numbered(imports: &DeviceImports<u64>, memory: &Memory, variant: u64) -> Result<Arc<u64>, ()> {
+    imports.get_or_make(&memory.identity(), variant, || Ok(variant), || ())
+}
+
+/// The imports a backend asks to be dropped go at once, a user's own hold but for them, and one
+/// made again for a mapping already watched goes with it; the rest go with the imports.
+#[test]
+fn imports_dropped_by_name_and_made_again_go_with_their_mapping() -> Result<(), ()> {
+    let imports = DeviceImports::new(&StdRuntime::shared(), "test", 8);
+    let (a, b) = (Memory::new(64), Memory::new(64));
+    let held = numbered(&imports, &a, 0)?;
+    numbered(&imports, &a, 1)?;
+    let other = numbered(&imports, &b, 3)?;
+    imports.drop_where(|&n| n < 2);
+    assert_eq!((imports.len(), imports.dropped()), (1, 2));
+    assert_eq!(Arc::strong_count(&held), 1);
+    let again = numbered(&imports, &a, 0)?;
+    assert!(!Arc::ptr_eq(&again, &held));
+    a.unmap();
+    assert!(eventually(|| Arc::strong_count(&again) == 1));
+    assert_eq!((imports.len(), imports.dropped()), (1, 3));
+    drop(imports);
+    assert_eq!(Arc::strong_count(&other), 1);
+    Ok(())
+}
+
+/// Two callers that make the import of one mapping at once each get their own; one is kept, and
+/// no other's goes for it.
+#[test]
+fn a_second_make_of_an_import_takes_the_first_ones_place() -> Result<(), ()> {
+    let imports = DeviceImports::new(&StdRuntime::shared(), "test", 2);
+    let memory = Memory::new(64);
+    let other = numbered(&imports, &memory, 7)?;
+    let mut first = None;
+    let second = imports.get_or_make(
+        &memory.identity(),
+        0,
+        || {
+            first = Some(numbered(&imports, &memory, 0)?);
+            Ok(0)
+        },
+        || (),
+    )?;
+    let first = first.ok_or(())?;
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(Arc::strong_count(&first), 1);
+    assert!(Arc::ptr_eq(&numbered(&imports, &memory, 0)?, &second));
+    assert!(Arc::ptr_eq(&numbered(&imports, &memory, 7)?, &other));
+    assert_eq!((imports.len(), imports.dropped()), (2, 0));
+    memory.unmap();
+    assert!(eventually(|| imports.is_empty()));
+    Ok(())
+}
+
+/// A mapping that goes while its import is made leaves none kept, and the caller has its own.
+#[test]
+fn a_mapping_gone_while_its_import_is_made_keeps_none() -> Result<(), ()> {
+    let imports = DeviceImports::new(&StdRuntime::shared(), "test", 2);
+    let memory = Memory::new(64);
+    let import = imports.get_or_make(
+        &memory.identity(),
+        0,
+        || {
+            memory.unmap();
+            Ok(1)
+        },
+        || (),
+    )?;
+    assert!(eventually(|| Arc::strong_count(&import) == 1));
+    assert_eq!((imports.len(), imports.dropped()), (0, 1));
+    Ok(())
+}
+
 fn compact_imports(primary: usize) -> DeviceImports<u64> {
     DeviceImports::with_compact_lru(&StdRuntime::shared(), "test", primary, |bytes| *bytes)
 }
@@ -289,9 +362,12 @@ fn compact_imports_survive_a_second_make_and_a_demotion_before_publication() -> 
         },
         || (),
     )?;
-    let winner = raced.ok_or(())?;
-    assert!(!Arc::ptr_eq(&made, &winner));
-    assert!(Arc::ptr_eq(&sized(&imports, &memory, 0, 0)?, &winner));
+    let first = raced.ok_or(())?;
+    assert!(!Arc::ptr_eq(&made, &first));
+    assert_eq!(Arc::strong_count(&first), 1);
+    assert_eq!((imports.len(), imports.dropped()), (2, 0));
+    // Only a normal hit on the new import promotes it and evicts the large one.
+    assert!(Arc::ptr_eq(&sized(&imports, &memory, 0, 0)?, &made));
     assert_eq!((imports.len(), imports.dropped()), (1, 1));
     assert_eq!(imports.shared.state.lock().watched.len(), 1);
     let nested = imports.get_or_make(
@@ -308,6 +384,29 @@ fn compact_imports_survive_a_second_make_and_a_demotion_before_publication() -> 
     memory.unmap();
     assert!(eventually(|| imports.is_empty()));
     assert_eq!(imports.dropped(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_racing_large_import_does_not_enter_the_compact_tier() -> Result<(), ()> {
+    let imports = compact_imports(1);
+    let memory = Memory::new(64);
+    let fresh = imports.get_or_make(
+        &memory.identity(),
+        0,
+        || {
+            sized(&imports, &memory, 0, 24)?;
+            sized(&imports, &memory, 1, u64::MAX)?;
+            Ok(u64::MAX)
+        },
+        || (),
+    )?;
+    assert_eq!(*fresh, u64::MAX);
+    assert_eq!(Arc::strong_count(&fresh), 1);
+    assert_eq!((imports.len(), imports.dropped()), (2, 0));
+    assert_eq!(*sized(&imports, &memory, 1, 0)?, u64::MAX);
+    assert_eq!(*sized(&imports, &memory, 0, 0)?, 24);
+    assert_eq!((imports.len(), imports.dropped()), (1, 1));
     Ok(())
 }
 

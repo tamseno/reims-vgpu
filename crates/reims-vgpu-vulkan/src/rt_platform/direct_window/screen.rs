@@ -414,6 +414,11 @@ fn show_all(
                         return Ok(None);
                     }
                 }
+                // No frame is shown beside the process's exit. This thread goes on, as the window's
+                // end waits for it.
+                let Some(_step) = crate::exit_gate::step() else {
+                    return Ok(None);
+                };
                 let draw_wait_ns = drew.saturating_sub(drawing);
                 screen.show(&frame.shared, drawing, draw_wait_ns).map(Some)
             })

@@ -18,6 +18,8 @@ description = "Create, boot and manage macOS VMs on QEMU with reims-vgpu"
 samples = []
 
 [dependencies]
+# Searches QEMU's log for the library's lines, without decoding the others (runtime.rs).
+aho-corasick = "1.1.5"
 # Prints clap's help as clap does, without its styles where stdout is no terminal (cli.rs, parse).
 anstream = "1.0.0"
 anyhow = "1.0.104"

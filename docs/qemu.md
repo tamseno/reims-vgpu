@@ -463,9 +463,13 @@ is its transport:
   (`monitor_cleanup`), and a read that ends after the console closed updates
   nothing. Where the library answers that QEMU may not call `exit`, QEMU runs
   its exit notifiers, gives the terminal back and flushes its streams itself
-  before `_exit` (`reims_graphics_pci_end`), and an `exit` that skips the
-  cleanup (a refused realize of a later device, a failed incoming migration)
-  ends the same way, in a handler registered as the device is made. The trace
+  before `_exit` (`reims_graphics_pci_end`). A realize that fails once the
+  library was asked for its device ends QEMU, and quiesces the library first
+  (`reims_graphics_pci_realize_failed`): the exit goes on where the library
+  holds no GPU device, and ends that way, the error said, where it holds one, a
+  refused create's among them. An `exit` that skips both (a failed incoming
+  migration, another device's refused realize) ends that way too, in a handler
+  registered as the device is made. The trace
   event `reims_graphics_end` names each end through `_exit`. The release itself
   runs with the BQL let go, and nothing else of the teardown does:
   `route_doorbell`, which the library calls on its threads as a command queue
@@ -663,12 +667,123 @@ and asks for it once more (`qemu_prealloc_mem_collapse`,
 are on huge pages, how long the longest band's collapse took, the number of
 threads, how long they took in all, and the first failure.
 
+QEMU takes that advice back once the RAM is filled, on every kernel
+(`qemu_ram_settle_shared_file`, `util/oslib-posix.c`). With it, khugepaged may
+collapse the memfd's pages into huge ones for as long as the VM runs, and
+kernels lose bytes of a file in use as they do it, by one fault after another:
+- `1f54708f40b8`: the collapse drops the dirty bit of pages a huge page was
+  split into, so reclaim can throw their new bytes away (on a host with swap);
+- `6ac69b444b85`: udmabuf can pin the page a collapse has just replaced, so the
+  GPU reads old bytes and what it writes is lost;
+- `8c4adb787f77`: a collapse that fails can leave a CPU a mapping of a page
+  already freed;
+- `5cac0245ebe6` (mainline `ca13678be3c2`), on a host that swaps: reclaim takes
+  a written page out of the page tables, puts the TLB flush off, decides to keep
+  the page and unlocks it. A collapse then finds it unmapped, has nothing to
+  flush, and copies it while other CPUs still write to the old page.
+
+7.3.5 has the first three fixes, 7.3.9 the fourth; no 7.2 release has any of
+them. The fourth fault is read from the sources of 7.3.8, whose own collapse
+flushes the TLB before it copies on every path.
+**Measured** with a test on Linux 7.3.1, whose pages move by `MADV_COLLAPSE`:
+of 159,386 dma-bufs made over a block of a memfd just being collapsed, 1,323
+did not show the memfd's bytes, and never did again until they were freed. Of
+5,414 made anywhere in the file while its blocks moved, 34 did not. A page
+first touched by a read, then written and collapsed, lost its write each time;
+one first touched by a write, as the prealloc touches the RAM, lost none.
+
+khugepaged does both without any `MADV_COLLAPSE`. **Measured** with tests on
+Linux 7.3.1 in small VMs, with khugepaged's scan at its fastest:
+- dma-bufs, on an AMD host, over 64 MiB of shared memory: 6 of 27,477 no longer
+  showed the memory, while khugepaged moved 246 blocks;
+- a process's writes, on an Intel host, in a VM that swapped to compressed
+  memory: 86 lost, once, all in one 2 MiB block at one time, in 58 million
+  rounds with 775 blocks collapsed beside them. The pages showed what had stood
+  there 2 to 8 writes earlier. Three more such runs lost none, one on the Intel
+  host (49 million rounds) and two on the AMD one (164 and 186 million);
+- a vCPU's writes: none lost, in any run.
+
+The small VM lost the process's writes itself, by none of the four faults. A
+VM's kernel leaves the TLB flush of a vCPU that is put off to KVM
+(`kvm-pv-tlb-flush`), and here the vCPU had run a VM of its own. **Measured** on
+Linux 7.3.1, on one Intel CPU: 10 losses in 97,908 merges with both; none in
+116,087 with that flush off, where 12 were expected; and none in 87,590 with no
+inner VM, where 9 were. A computer that isn't itself a VM was not seen to lose a
+write.
+
+So our runs show the first two of the four faults. The other two are read from
+the sources and seen in no run. By them, the fourth would need a host that
+swaps, and guest memory that QEMU writes itself, such as what a disk read
+brings, could turn old again. These are stress loops, and say nothing of how
+often it happens in use. No loss in a macOS VM is traced to any of it.
+
+The RAM, the region and the displays' scanouts take `MADV_NOHUGEPAGE`,
+which refuses khugepaged whatever `shmem_enabled` says (without either advice
+it still takes a memfd's pages at `always` and `within_size`). The advice
+belongs to one mapping, so the library gives it to its own mappings of those
+files (`crates/reims-vgpu-vulkan/src/os/linux/vm.rs`, "No huge page made of
+them"). The Shared pool's pieces need none: they are the GPU driver's memory,
+which khugepaged can't take. The prealloc's own collapse stays, as no vCPU or
+device uses the RAM yet.
+
+**What it doesn't cover**, before 7.3.9 on a host that swaps: the fourth fault
+needs no khugepaged. Where another reclaimer writes such a page to swap before
+the first one's flush, what QEMU or another program writes to it in that moment
+is lost, a vCPU's writes again excepted. That is read from the sources too, and
+seen in no run.
+
+QEMU gives the advice to every block it maps from a shared file as it makes it
+(`qemu_ram_kept_from_khugepaged`, `system/physmem.c`): any memory backend's,
+the machine's other memory with `aux-ram-share=on`, and what another process
+shares with it. A postcopy's destination leaves such blocks alone when it turns
+huge pages on again. `reims-ctl` starts no VM of the last two kinds.
+
+**Measured** on Linux 7.3.1 (64 MiB of a memfd, `shmem_enabled` `advise`):
+after the advice every huge page is still there, KVM maps all of them at 2 MiB,
+and khugepaged may no longer take the mapping. Three things are lost: a huge
+page whose mapping goes, as a swapped one's does, comes back as 4 KiB pages; a
+block the prealloc got no huge page for stays on 4 KiB pages (the share it gets
+is below); and the region and the scanouts, which nothing fills first, are on
+4 KiB pages from the start.
+
+**Measured** on a Radeon 780M (macOS 26.7.2, 6 GiB, 3840 by 2160, one boot each
+of one build on Linux 7.3.8, the second with the guard): the RAM was
+on huge pages whole in both. Of the region, 44 to 46 MiB were ever touched, 44
+MiB of them on huge pages in the first boot and none in the second. While a
+Safari window was dragged at 60 frames a second, the 4 KiB pages cost nothing
+that showed: 27.8 ms of vCPU time a frame against 29.6, and 3.53 ms of GPU time
+against 3.56 (the means of five and six drags of 12 s; single drags of one boot
+are up to 20 % apart in vCPU time and 4 % in GPU time).
+
 The share depends on the host's free memory as the VM starts. **Measured** with
 8 GiB of guest RAM and the host's memory full of cached files, twenty starts:
 96.8 % of the RAM on huge pages at the median and 96.1 % in the worst start,
 filled in 782 ms at the median. Filling with small pages first and collapsing
-after gave 89.9 % and 78.5 %, in 1173 ms. A host with no free block of 2 MiB is
-not measured.
+after gave 89.9 % and 78.5 %, in 1173 ms.
+
+What decides the share is how much of the free memory still lies in blocks of
+2 MiB. **Measured** in 88 starts on five hosts in one day (2026-12-28, Linux
+7.2.8 to 7.3.8, 5 to 8 GiB of guest RAM): on four of them the median start put
+all of the RAM on huge pages, and the worst 60, 67, 69 and 99.9 %. The fifth,
+up for twelve days, runs builds all day: 63 % at the median, 0.6 % in the worst
+start. A start with the whole RAM on huge pages took 0.2 to 0.5 s to fill it,
+and one below 95 % 0.7 to 1.4 s (medians by host), spent on the kernel's
+compaction.
+
+A longer search does not help. **Measured** on that fifth host with 6 GiB of a
+memfd, filled as the prealloc does it: 21 GB were free, 1,288 blocks of 2 MiB
+among them, and 1,843 of 3,072 units got one. The refused units, asked for
+again and again by one thread, gained none in 0.4 s and 37 in 3 s, though the
+kernel looked through 279 million pages. In a second run 7 of 1,121 came in
+1 s. `MADV_COLLAPSE` compacts and reclaims by itself, so there is nothing
+stronger to ask for without root.
+
+khugepaged would add little to such a start. At its defaults it takes at most 8
+blocks (16 MiB) every 10 s, for all processes together, and after a refusal it
+sleeps 60 s (read from the source; its counter rose by 0 to 13 in 10 s on five
+hosts, with blocks that were huge already and only mapped anew in it). The
+2.4 GiB a start at 60 % lacks would take it 26 minutes at best, with a free
+block for each.
 
 Measured on an RTX 5080 Laptop host (macos-26, 16 GiB, a drag and a UFO test, 2026-10-27),
 with the RAM on huge pages from the THP settings at a fault: KVM mapped about
@@ -781,10 +896,14 @@ mapping, which no kernel pin takes:
   listed, device-local, host-visible and host-coherent, type 1 on the Iris
   Xe of RPL-P (offered 0x7f, type 0 device-local only; before d122da6ae3 rt tried
   type 0 alone and refused, as NVIDIA's above). It imports a pointer to a
-  file's pages too, so a view of one run goes by its pointer, held as
-  below. It binds no several dma-bufs behind one buffer either, so a view
-  more than one dma-buf holds is mapped from its files from the first and
-  imported by its pointer (`vm.rs`, `past_one_dma_buf`), counted as above.
+  file's pages too, but a texture over such an import is made by copying its
+  bytes out and back, so on an integrated GPU a view of one run, whose pages
+  are mapped from their file, goes as a dma-buf as well (`buffer.rs`,
+  "Dma-bufs of the pages"), and by its pointer, held as below, only where the
+  host makes no dma-buf of it. It binds no several dma-bufs behind one buffer
+  either, so a view more than one dma-buf holds is mapped from its files from
+  the first and imported by its pointer (`vm.rs`, `past_one_dma_buf`), counted
+  as above.
 - **An import whose pages cannot be mapped so**, within 8,192 mappings of
   the budget, or whose pointer and dma-buf rt both refuse, is made over a
   copy: a Shared block of rt's own that holds the pages' bytes, synced by
@@ -1812,8 +1931,15 @@ idle host:
   and as much soon after: its working set was 8.8 and 8.9 GiB as the Dock
   showed, against 7.0 and 7.6 GiB without, and 30 s later 9.4 GiB against 9.3
   and 9.5 GiB.
-- **What it leaves.** It takes 8 GiB at most, nothing below 1 MiB, and nothing
-  once less than a quarter of the host's memory is available. The firmware's
+- **All of a larger guest's too.** macOS starts with its RAM's top and goes on
+  to pages it has not used yet. With 8 of its 16 GiB taken ahead, a macOS
+  26.7.2 guest had touched 2.5 GiB of the rest as it took its first
+  connection, 5.1 as its Dock started, 7.3 GiB 30 s later and 7.7 with
+  Safari's first start, and no more after it (measured 2026-12-28, one boot,
+  by which of the RAM's pages were in QEMU's working set). It had 9 GiB free
+  by its own count. So no size of RAM is left to the guest's touch.
+- **What it leaves.** Nothing below 1 MiB is taken, and nothing once less than
+  a quarter of the host's memory is available. The firmware's
   writes of the chipset's memory attributes have QEMU unmap the low RAM and
   map it again, which drops what was backed, so a range that is mapped again
   is taken anew. The `reims_graphics_prefault_ram` trace says how much was
@@ -3070,7 +3196,9 @@ as given.
 - **An x86-64 host that lists efficiency cores beside others**, a hybrid
   Intel CPU: its performance cores plus half its efficiency cores, at least 2
   and at most 16. Linux and Windows both list them; the count was measured on
-  Linux alone.
+  Linux alone. An arm64 VM, which TCG emulates there, has one for each
+  performance core, but 6 where those are fewer, and never more than an
+  x86-64 VM: 6 on 6 and 8 cores, 8 on 8 and 16, and 6 on 4 and 8.
 - **Every other host**: half its logical CPUs, at least 2 and at most 8.
   That is a Mac, an arm64 Linux host, and one whose cores do not read.
 
@@ -3167,6 +3295,26 @@ efficiency cores, no SMT), macOS 26.7.2, two cold boots at each of 8, 12 and
 workers piping to `md5` ran 8,080, 6,340 and 4,740 MiB/s at 16, 12 and 8.
 Unigine Heaven's present intervals were no worse at 16. What ran slower at
 16, and which counts are extrapolated, is in `default_layout`'s comment.
+
+The arm64 VM's count was measured on one laptop CPU of the 13th generation,
+of 6 performance and 8 efficiency cores, with its Iris Xe: an emulated arm64
+macOS 27.3, one or two starts at each count. A late frame is a gap over 25 ms:
+
+| | 6 vCPUs | 10 vCPUs | 14 vCPUs |
+|---|---|---|---|
+| a window dragged for 12 s, late frames, median | 7.5 | 31 | 27.5 |
+| a page scrolled while another loads, late frames | 37 | 75 | |
+| its longest gap, ms | 41 | 55 | |
+| five pages, until drawn, s | 17.8 | 18.4 | |
+| four programs, each opened twice, s | 43.1 | 48.6 | |
+| 280 short programs side by side, s | 3.15 | 2.44 | |
+| the same on a host with every CPU busy, s | 13.9 | 9.2 | |
+
+In the drags the performance cores ran at 3.40 GHz with 6 vCPUs and at 3.13
+with 10. So 10 did work spread over all its vCPUs in 0.66 to 0.77 of the time,
+and 6 kept the windows smoother. Under QEMU's TCG itself it was not measured,
+and the count is extrapolated there, as every other shape's is. The 6 below
+which it does not go is a choice, not measured.
 
 ### x86-64 macOS guests: About This Mac
 

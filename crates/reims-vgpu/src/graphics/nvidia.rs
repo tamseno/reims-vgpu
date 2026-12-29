@@ -174,8 +174,18 @@ const ENCODE_NAME: &str = "NVENC";
 /// is given none of the device's memory ([`landing_check`]).
 const NO_IMPORTS: &str = "CUDA imports no memory of the device's";
 
-/// Primary LRU slots for device caches, including large output pools.
+/// Windows retains 64 primary entries and up to 160 displaced small allocations.
+/// This keeps the combined limit at 224 without pinning 224 large WDDM allocations.
+#[cfg(windows)]
 const MOST_IMPORTS: usize = 64;
+
+/// The most imports of device caches kept at once: the output pools of a page of short clips, whose
+/// pictures go round more surfaces than the 64 of a few decoders. An import goes with its cache, and
+/// costs nothing beside it: 1,024 imports of a buffer took no memory of the GPU's and no file
+/// descriptor on Linux (**measured** on an RTX 2080 and an RTX 5080), while each one made again took
+/// 0.1 ms there.
+#[cfg(not(windows))]
+const MOST_IMPORTS: usize = 224;
 
 /// What the rows of a VideoToolbox decoder's scratch of 4:4:4 pictures are apart: the picture's
 /// width rounded up to a multiple of this, as a cache's rows are where the driver writes them.
