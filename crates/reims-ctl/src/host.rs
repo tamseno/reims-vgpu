@@ -564,6 +564,12 @@ pub enum Profile {
 /// more raises this number alone, up to the board's own most, 32.
 pub const ARM64_CPUS_MAX: u32 = 16;
 
+/// The most memory, in MiB, that an arm64 VM starts with on Rootstock ([`crate::engine::check_memory`]).
+/// With more, Rootstock ends it at once with "the heap has no room for page tables" (its 1.0.0-beta.5).
+/// The first release of it that starts a VM of more lifts this: beta.6 is to. The move of its pin to
+/// that release takes this limit away, and its entry in docs/known-issues.md with it.
+pub const ROOTSTOCK_MEMORY_MAX_MIB: u64 = 32 << 10;
+
 /// The rate of the counter macOS runs with on every Mac, in Hz.
 pub const MACS_COUNTER_HZ: u64 = 24_000_000;
 
@@ -581,6 +587,13 @@ pub fn counter_hz() -> Option<u64> {
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     None
+}
+
+/// Whether an arm64 guest on `accel` gets a counter faster than a Mac's, on a host whose own runs at
+/// `counter_hz` ([`counter_hz`]): KVM alone gives a guest the host's. Ambrosia then has macOS's
+/// kernel scale it down to 24 MHz.
+pub fn fast_counter(accel: &str, counter_hz: Option<u64>) -> bool {
+    accel == "kvm" && counter_hz.is_some_and(|hz| hz > MACS_COUNTER_HZ)
 }
 
 impl Profile {
