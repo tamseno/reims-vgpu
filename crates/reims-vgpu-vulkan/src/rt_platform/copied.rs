@@ -2096,6 +2096,11 @@ impl Copied {
         self.block.as_ref()
     }
 
+    /// A read-only mapping whose underlying bytes the guest can still change.
+    pub(super) fn rereads_pages(&self) -> bool {
+        self.kind == Kind::Drops
+    }
+
     /// The bytes its base holds, its chunks' ([`BASE_MOST_KIB_CODE`]).
     #[cfg(test)]
     fn base_bytes(&self) -> u64 {

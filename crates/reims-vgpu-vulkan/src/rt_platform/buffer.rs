@@ -9824,6 +9824,88 @@ mod tests {
         assert_eq!(read(c.copy, 256), [0x22; 256]);
     }
 
+    /// Only a partial blit of a root texture with its own buffer layout, placed in the
+    /// read-only copy, can narrow the sync. A view and a dead parent keep the broad fallback.
+    #[test]
+    fn partial_texture_readback_scopes_only_a_live_linear_root_on_vulkan()
+    -> Result<(), &'static str> {
+        use super::super::copied::{BYTES_CODES, CHUNK};
+        use crate::core::num::ToUsize as _;
+        use crate::core::platform::resource::Texture as _;
+        use crate::core::platform::types::{MtlOrigin, MtlSize};
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().ok_or("no device")?;
+        let queue = device.new_command_queue().ok_or("no queue")?;
+        let len = 2_u64 << 20;
+        let (pages, _) = test_pages(&device, len.div_ceil(device.facts().page_size));
+        // SAFETY: the test owns these pages for the rest of the process's life.
+        let host = unsafe { HostRange::new(pages, len) };
+        let source = over_host_memory(&device, "test", host, len, READ_ONLY, None, None, None)
+            .map_err(|_| "source")?;
+        let desc = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 4096,
+            height: 64,
+            usage: 1,
+            ..TextureDesc::default()
+        });
+        let offset = 64_u64 << 10;
+        let pitch = 4 * CHUNK.to_u64();
+        let image = source.new_texture(&desc, offset, pitch).ok_or("texture")?;
+        let placed = source
+            .texture_lies_in_place(&desc, offset, pitch)
+            .ok_or("placement")?;
+        let view = image.new_texture_view(80).ok_or("view")?;
+        let out = device.new_buffer_of_length(64 * pitch, 0).ok_or("output")?;
+        let code = BYTES_CODES[1];
+        let blit = |tex: &RtObj<RtTexture>, full: bool, expected: u64, value: u8| {
+            let (x, y, w, h) = if full {
+                (0, 0, 4096, 64)
+            } else {
+                (960, 8, 128, 17)
+            };
+            let at = offset + y * pitch + 4 * x;
+            let row = w * 4;
+            let last = at + (h - 1) * pitch + row - 1;
+            // SAFETY: the first and last byte of each requested rectangle lie within len.
+            // The next blit starts after the preceding one has completed.
+            unsafe {
+                pages.wrapping_add(at).as_ptr::<u8>().write(value);
+                pages.wrapping_add(last).as_ptr::<u8>().write(value + 1);
+            }
+            let before = counted(code);
+            blit_and_wait(
+                &queue,
+                vec![BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(tex),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(x, y, 0),
+                    source_size: MtlSize::new(w, h, 1),
+                    destination_buffer: Some(&out),
+                    destination_offset: 0,
+                    destination_bytes_per_row: row,
+                    destination_bytes_per_image: 0,
+                    options: None,
+                }],
+            );
+            assert_eq!(counted(code) - before, expected);
+            let expected: Vec<_> = (0..h)
+                .flat_map(|dy| read(pages.wrapping_add(at + pitch * dy), row.to_usize()))
+                .collect();
+            assert_eq!(read(out.contents(), expected.len()), expected);
+        };
+        let whole = 64 * pitch;
+        let narrow = if placed { 34 * CHUNK.to_u64() } else { whole };
+        blit(&image, false, narrow, 0x21);
+        blit(&image, false, narrow, 0x31);
+        blit(&view, false, whole, 0x41);
+        blit(&image, true, whole, 0x51);
+        drop(source);
+        blit(&image, false, len, 0x61);
+        Ok(())
+    }
+
     /// Threads that write pages without a pause, as a guest's vCPUs do, until they are held.
     #[cfg(not(target_os = "linux"))]
     struct Writers {
