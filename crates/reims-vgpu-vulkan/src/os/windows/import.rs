@@ -22,7 +22,7 @@ fn part(pages: usize, i: usize) -> std::ops::Range<usize> {
 }
 
 /// Touch disjoint ranges. Each helper finishes before the mapping can be
-/// released. A thread that could not start leaves that range to the driver.
+/// released. The caller reads a range itself if a helper cannot start.
 ///
 /// # Safety
 ///
@@ -69,9 +69,13 @@ pub(crate) unsafe fn prepare_import(first: HostPtr, bytes: usize) -> bool {
     };
     std::thread::scope(|scope| {
         for i in 1..READERS {
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("graphics-page-read".to_owned())
-                .spawn_scoped(scope, move || read(i));
+                .spawn_scoped(scope, move || read(i))
+                .is_err()
+            {
+                read(i);
+            }
         }
         read(0);
     });

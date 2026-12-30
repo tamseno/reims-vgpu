@@ -76,8 +76,6 @@ use windows as host_os;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) use host_os::prepare_import;
 /// Whether the system ended every thread of the process but this one, at its exit, and what one
 /// writes on stderr then (`os/windows/exit.rs`).
 #[cfg(windows)]
@@ -101,6 +99,9 @@ pub use helper_work::{HelperProcess, HelperWork, ask_helper};
 use home::cache_directory as host_cache_directory;
 #[cfg(windows)]
 use host_os::cache_directory as host_cache_directory;
+
+#[cfg(windows)]
+pub(crate) use host_os::bring_in;
 
 /// The guest's RAM named to the room the compile helpers run side by side in
 /// (`os/compile_helper.rs`), while a device made over it lives.
