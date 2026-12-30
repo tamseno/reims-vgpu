@@ -48,6 +48,20 @@ Only the extra offline tests require a one-time installation. Pass the path to t
 
 Setup is reusable across boots. Use clean and setup again after a guest probe, guest OS, icon theme or display scale change. The local launcher prepares a missing installation automatically for the offline tests. The default live test streams its small Python probe in memory, requires no guest build, and works after cleanup.
 
+## Animation stress
+
+After setup, run the following command from this directory with the same bench parameters used above.
+
+```powershell
+.\Measure-Load.ps1 @bench -Test curve -Label before
+```
+
+The six segments use 74, 93, 128, 128, 93 and 74 moving cards. Each has a 750 ms warm-up followed by 2.1 s of measurement. The reverse pass reveals drift within the run. Keep the four-second pair for each density separate. Compare like densities in `curve.json` with the same binary, protocol, refresh rate and client size. Use a fresh label on the next build. Repeat if the two halves disagree.
+
+The guest can report 160 callbacks per second while the host presents just 53 distinct updates per second. Use presentation counts for throughput. Inspect the callbacks, passes per frame and host activity to spot a change in workload. Presentation counts alone cannot reveal unchanged pixels, so use the live scroll and image probes too.
+
+Capture measures physical client pixels even on a scaled Windows desktop. The captured client can be smaller than the 3840 × 2160 guest framebuffer. The probe checks the capture bounds and rejects inconsistent dimensions. Discard visual comparisons recorded with the old DPI handling.
+
 ## Reading results
 
 | Test | Work per run | What to examine |
@@ -58,6 +72,7 @@ Setup is reusable across boots. Use clean and setup again after a guest probe, g
 | `verify` | Live test followed by local feed | Decide whether a change improves the original symptom and the repeatable local workload |
 | `assets` | Fresh and immediately repeated bundle identities, then normal and utility reads of fixed images | Per-slot pixel equality, actual read bytes and redraw work. `-Rounds` controls repetitions inside each run |
 | `visual` | Four real Finder sweeps in A/B/B/A order with and without experimental preparation of only the test bundles | End-to-end time including preparation, reference identity and the uncertainty in the last visible arrival |
+| `curve` | A mirrored 4K sequence with 74, 93 and 128 moving cards and live glass | QMP presentations per second, render passes, loaded guest ticks and host CPU over approximately 18 seconds. The guest screen must already be awake |
 | `motion` | Four paired 4K animation sweeps at two scene densities | Presentation counters, guest ticks, read throughput and CPU time. Guest ticks alone cannot measure presented frames |
 | `all` | All the above workloads | Broader regressions before a release |
 

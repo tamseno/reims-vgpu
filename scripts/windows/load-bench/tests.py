@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from analyze import compare
+from grab import capture_origin
 from detail import measure
 from feed import assets, movement, travel
 from pauses import breakdown
@@ -11,6 +12,17 @@ from vision import match_original, measure_arrivals
 
 
 class BenchChecks(unittest.TestCase):
+    def test_capture_uses_physical_client_pixels(self):
+        frame = (2063, 3588, 4)
+        bounds = (3588, 2063)
+        size = (3584, 2016)
+        self.assertEqual(capture_origin(size, (2, 45), bounds, frame), (2, 45))
+        self.assertEqual(capture_origin(size, (2, 45), bounds, (2016, 3584, 4)), (0, 0))
+        with self.assertRaises(RuntimeError):
+            capture_origin((2389, 1344), (-41, 33), bounds, frame)
+        with self.assertRaises(RuntimeError):
+            capture_origin(size, (2, 45), bounds, (1400, 2500, 4))
+
     def test_scroll_requires_agreement(self):
         rng = np.random.default_rng(26)
         a = rng.integers(0, 256, (224, 360), dtype=np.uint8)

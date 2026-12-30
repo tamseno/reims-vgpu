@@ -9,7 +9,26 @@ import win32process
 import windows_capture as wc
 
 cv2.setNumThreads(1)
-c.windll.user32.SetThreadDpiAwarenessContext(-4)
+# This handle is pointer-sized. An untyped -4 may become 0x00000000fffffffc
+# on x64, leaving the caller in virtualized desktop coordinates.
+set_thread_dpi = c.windll.user32.SetThreadDpiAwarenessContext
+set_thread_dpi.argtypes = [c.c_void_p]
+set_thread_dpi.restype = c.c_void_p
+if not set_thread_dpi(c.c_void_p(-4)):
+    raise RuntimeError("Cannot obtain physical client coordinates")
+
+
+def capture_origin(size, origin, extent, shape):
+    width, height = size
+    if (shape[1], shape[0]) == size:
+        return 0, 0
+    x, y = origin
+    outer_width, outer_height = extent
+    if (shape[1], shape[0]) != (outer_width, outer_height):
+        raise RuntimeError("Window capture bounds changed")
+    if x < 0 or y < 0 or x + width > outer_width or y + height > outer_height:
+        raise RuntimeError("Client coordinates and capture pixels disagree")
+    return x, y
 
 
 def guard():
@@ -58,14 +77,12 @@ class Grab:
                 a = frame.frame_buffer
                 if not self.samples:
                     self.shape = a.shape
-                dx, dy = self.origin
-                if a.shape[1] == x1:
-                    dx = 0
-                if a.shape[0] == y1:
-                    dy = 0
-                if dx < 0 or dy < 0 or a.shape[1] < x1 + dx or a.shape[0] < y1 + dy:
-                    dx = max((a.shape[1] - x1) // 2, 0)
-                    dy = max(a.shape[0] - y1 - dx, 0)
+                dx, dy = capture_origin(
+                    self.size,
+                    self.origin,
+                    (rect[2] - rect[0], rect[3] - rect[1]),
+                    a.shape,
+                )
                 x2, y2, x3, y3 = roi or (0, 0, x1, y1)
                 self.samples.append(
                     (
