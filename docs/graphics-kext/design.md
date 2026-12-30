@@ -2482,6 +2482,8 @@ only where no negotiation can carry it.
   whose barrier is over another texture.
 - Bit 79, `PAGES_NO_MEMORY`: "The host's memory for its copies", below. The
   kexts use it with no word to the bundle.
+- Bit 80, `MESSAGE_IN_BLOCK`: "Messages in blocks", below. The kexts pass it to
+  the bundle as their feature bit 1 << 36 `MessageInBlock`.
 
 **BAR2: the region.** A 64-bit prefetchable BAR over host memory (1 GiB),
 mapped write-back by the guest. The device places the control rings at fixed
@@ -4820,9 +4822,16 @@ settings.
     fingers before the next one's touch, also where it hears of the second
     first, as SDL's events of a pass come before the gestures'.
 
-  All of this is read from the code of the parties and tested with events
-  written by hand. No real touchpad has been tried, and which desktops pass
-  which gestures on has not been.
+  This is read from the code of the parties and tested with events written by
+  hand, and on Sway 1.10 (wlroots 0.18) and 1.12, headless, with gestures
+  played to it as libinput tells them and macOS 15.8.5: a pinch and a twist
+  reach Safari, sideways swipes of 400 and of 150 go back and forward there,
+  and flicks of three fingers and four, 100 up in 0.13 s, open Mission Control
+  (measured). On a laptop's own touchpad, on Sway 1.10, a user's guest scrolled
+  and got none of the others; why is not known. The window's log says at info
+  which gestures the compositor tells of, and once a kind whether one went to
+  the trackpad or why not (`touch::Tale`), and the device's warns where a guest
+  that named its trackpad names it no more.
 - **A Mac's sideways swipe** goes to this trackpad, and the rest of a Mac's
   scrolling to vmapple's tablet. By the tablet no browser follows a swipe: macOS
   takes the first step of its sideways gesture and drops the rest, and Safari
@@ -5529,6 +5538,35 @@ Mac's synchronous create answers it as the create's error.
 The host counts it (`pipeline-finish-failed`), logs the first of the process,
 keeps no answer of its key for the next runs, and the VM goes on.
 
+**Messages in blocks.** The kext posts no message of a process's over 16 KiB on
+ring 0, half the ring. Most messages have a size of their own, but the length of
+some is the process's to choose: a render, mesh render or compute pipeline's
+create names every function linked to it, with its constants, and its dynamic
+libraries; a `FUNCTION_HANDLE_CREATE` carries a function's constants, an
+`ARGUMENT_LAYOUT` its descriptors or constants, and a `RATE_MAP_CREATE` or
+`RATE_MAP_RESET` each layer's samples. An app may link hundreds of functions to
+one pipeline. Where the host offers `MESSAGE_IN_BLOCK`, the bundle puts such a
+message, once it is over 16 KiB, in a block of its own process's and posts a
+`MESSAGE_IN_BLOCK` (ring 0, `0x244`) that says where it lies, what type and
+`obj_id` it has, and for an `ARGUMENT_LAYOUT` which span its answer goes to. The
+kext admits the reference as the message it says it stands for, checks that the
+process holds both spans, and waits for the answer that message has. The host
+reads the block once, as the process's lane carries the reference out, behind
+the block's grant and ahead of its release, so the bundle frees the block when
+its call returns. From then on the message is one the ring carried: it is
+answered with the reference's `seqno`, and a snapshot records it whole. The host
+takes no message over 4 MiB, none outside one block of the sender's, and none
+that says another type, length, `obj_id` or answer span than its reference; each
+of these is refused as a message of its type too short to read, so a process
+that waits gets its answer. A pipeline create whose linked functions share bytes
+of the message, or a rate map whose layers do, is malformed, so no message makes
+the host read more than its own length.
+
+Every message of the bundle's goes through one type, `RgfxKextMessage`
+(`guest/bundle/src`), which picks the ring or a block. One that can go neither
+way, as the kext or the host is older, the region is full or it is over 4 MiB,
+is refused in the guest, and the bundle logs its type and length once.
+
 **When an asynchronous create's handler is called.** Metal calls the handler
 of an asynchronous pipeline create once the driver has compiled the pipeline,
 so an app that waits for its handlers before it draws waits for the compiles.
@@ -6071,7 +6109,9 @@ process's lies over them in place (`BUFFER_OVER_HOST_MEMORY` at their offset).
 Metal makes one over any range the process maps readable, at any alignment:
 malloc'd, `vm_allocate`d, read-only, or a file mapping (measured on an M3 Max,
 16 KiB and 4 KiB pages). Writable Shared or Managed memory the kext wires lies
-in place (`PagesBlock`, `BUFFER_OVER_PAGES`). A Managed one is a Managed buffer
+in place (`PagesBlock`, `BUFFER_OVER_PAGES`), but where it shares its first or
+last line of 64 bytes with other bytes of the program's ("A line of its own",
+below). A Managed one is a Managed buffer
 whose CPU copy is the Shared buffer over the pages (`MANAGED_BUFFER_CREATE`, as
 a slab's, above): two copies where the host's GPU has memory of its own,
 as the AMD Radeon Pro 5300M's no-copy Managed buffer is, its GPU copy filled
@@ -6115,7 +6155,9 @@ the buffer, and back to it as one that may write it completes, before its
 completion is reported. Each side's bytes that moved since the two last agreed go
 to the other, byte by byte, so CPU and GPU writes beside each other both stand
 (`guest/bundle/src/RgfxMemoryShadow.hpp`). A GPU write shows in the memory at
-its command buffer's completion, not as it runs. Memory mapped read-only is
+its command buffer's completion, or as a shared event's value rises, before the
+program sees either, not as it runs: a CPU that polls a word the GPU writes in
+the middle of a command buffer sees the memory without what it wrote before. Memory mapped read-only is
 never written back and keeps no agreed copy: the whole of it is written into
 the range before each commit that uses it, with no compare, so the GPU's writes
 to the range are dropped at the next such commit, as Metal's are dropped. A
@@ -6126,6 +6168,32 @@ it sends that. A write the program tells nothing of never reaches the GPU, as on
 the AMD 5300M (dgpu-oracle.md Q3). The bundle counts the commits that sync each
 kind, the bytes and the time, and logs the process's totals at the info level
 within a minute of a change.
+
+**A line of its own.** Some GPUs put a whole line of 64 bytes back for a write of
+a part of it: an Iris Xe under Mesa's driver for every kind of write, in place or
+through an import alike, and a UHD 630 under Windows for a shader's stores
+(measured by metal2vulkan-runtime's `tests::line_bytes`). What a CPU stores into
+the line's other bytes while the GPU works is then replaced by what they held
+before. A program makes no-copy buffers of its malloc blocks, so those bytes can
+be another thread's new object: a mask of 14x14 bytes in a block of 224 ends in
+the line the next block starts in, and the object made there while the GPU drew
+the mask got back the first word the free block had held. So writable
+memory whose first or last line holds bytes that are not the buffer's takes a
+range of a slab, synced with it (`rgfxSharesALine`), whose write-back stores the
+buffer's own bytes alone; on every host, since no Vulkan property says which GPU
+does it. The rest of the last line counts as the buffer's own only where
+the buffer is longer than 64 KiB and that is the end of a malloc block made for its
+length. Memory the GPU's writes never reach (read-only) stays in place. The
+bundle counts these buffers and their bytes in the shadows' totals. One
+difference from Metal comes with it: two buffers over the same bytes each have a
+range of their own, so what the GPU writes through one shows through the other to
+command buffers committed after the write's completed, where Metal's lie in the
+same pages. The totals count each buffer made over bytes that a command buffer in
+flight may write through such a range, and each commit that uses another range of
+them. Nothing else
+the GPU writes shares a line with a program's own allocations: a slab's ranges and
+the pools' are whole 4 KiB pages, a heap's resources lie 64 bytes apart at the
+least, and a surface has whole pages.
 
 **The memory a large no-copy buffer leaves.** The kext wires a no-copy buffer's
 pages for the buffer's life, and wired pages can be neither compressed nor
@@ -8632,6 +8700,12 @@ move takes the next selector map number (`kRgfxSelectorMap`), which `Features`
 answers third, at a number it keeps in every map. A bundle whose map is not the
 kext's has no Metal device in its process, logged, rather than call a number
 that means another call there.
+
+This fork uses map `0x54530001` for both guest architectures. An earlier
+build used kext feature bit 36 for a tiled pair. The common protocol uses
+36 for `MessageInBlock`. The fork now keeps `TiledPair`, `TiledGrant` and
+`TiledAlpha` at 56, 57 and 58 in the kext word. The bundle checks
+the map before it can use those bits. The device wire numbers stay the same.
 
 Where the device offers no `POOL` (an arm64 guest on a Windows host), the kext sets no `Pool`
 bit, selector 16 answers `kIOReturnUnsupported`, and its processes keep the

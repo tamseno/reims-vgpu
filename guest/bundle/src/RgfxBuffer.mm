@@ -615,9 +615,30 @@ static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
 	// read-only, and the host lays nothing over it that could write its pages. Read-only Managed
 	// memory, whose copies the host would write back to the pages, and memory the kext or the
 	// host makes no pages block of (read-only memory among it where the kext makes none), takes
-	// a shadow in a slab below, which never writes back to read-only memory.
+	// a shadow in a slab below, which never writes back to read-only memory. So does writable
+	// memory that shares a line with other bytes, which a GPU's writes in place could put back
+	// (rgfxSharesALine).
 	const bool managed = (options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged;
-	if (pointer != nullptr && (writable || !managed) && region->hasPagesBlocks()) {
+	const bool sharesALine = pointer != nullptr && writable && region->hasPagesBlocks() &&
+	                         rgfxSharesALine(pointer, length);
+	if (sharesALine) {
+		static std::atomic<bool> logged;
+		if (!logged.exchange(true))
+			rgfxLogLine(@"RGFX: a no-copy buffer of %lu bytes shares a 64-byte line with other memory "
+			            @"of the program's: the GPU works on a copy, merged back at each completion "
+			            @"(the process's first; the shadows' totals count them)",
+			            static_cast<unsigned long>(length));
+	}
+	const bool stale = pointer != nullptr && writable && rgfxShadowsWriteInFlight(pointer, length);
+	if (sharesALine || stale) {
+		const unsigned kind = length <= kRgfxSmallNoCopy ? 0 : 1;
+		RgfxShadowCounts made = {};
+		made.lines[kind] = sharesALine ? 1 : 0;
+		made.lineBytes[kind] = sharesALine ? length : 0;
+		made.stale = stale ? 1 : 0;
+		rgfxShadowsNote(made);
+	}
+	if (pointer != nullptr && (writable || !managed) && !sharesALine && region->hasPagesBlocks()) {
 		bool cannotWire = false;
 		RgfxBuffer *inPlace = [RgfxBuffer bufferOverPagesOf:pointer
 		                                             length:length

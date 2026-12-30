@@ -48,6 +48,8 @@ pub struct PointerSnapshot {
     pub followed: bool,
     /// The display the guest's cursor is on.
     pub cursor: u32,
+    /// The buttons down on the guest's mouse, as the last `POINTER_MOTION` it was sent left them.
+    pub buttons: u32,
     /// Each display's part, display `i`'s at index `i`.
     pub displays: Vec<DisplayPointerSnapshot>,
 }
@@ -121,6 +123,11 @@ pub struct DeviceSnapshot {
     /// Whether BAR 5 may hold bytes of the guest's: a display after display 0 was plugged in while
     /// the guest held it. Where it does not, its bytes are zeros.
     pub scanouts_used: bool,
+    /// The guest's last `GUEST_BUNDLE` since the device's reset; 0 for none.
+    pub guest_bundle: u32,
+    /// Whether the guest's driver left the device at its read of `VERSION` since the reset
+    /// ([`Host::guest_driver_left`](crate::Host::guest_driver_left)).
+    pub driver_left: bool,
     /// The guest's cursor, desktop and pointing devices.
     pub pointer: PointerSnapshot,
 }
@@ -206,7 +213,7 @@ fn read_vec<T>(
 
 /// The version [`DeviceSnapshot::encode`] writes, the one [`DeviceSnapshot::decode`] reads: a
 /// snapshot loads into the build that wrote it alone.
-pub const DEVICE_SNAPSHOT_VERSION: u32 = 6;
+pub const DEVICE_SNAPSHOT_VERSION: u32 = 8;
 
 impl DeviceSnapshot {
     /// Encodes this device snapshot into `out`.
@@ -298,12 +305,15 @@ impl DeviceSnapshot {
         }
         put_u8(o, u8::from(self.connect));
         put_u8(o, u8::from(self.scanouts_used));
+        put_u32(o, self.guest_bundle);
+        put_u8(o, u8::from(self.driver_left));
 
         let pointer = &self.pointer;
         put_u32(o, pointer.scroll_devices);
         put_u8(o, u8::from(pointer.hidden_places));
         put_u8(o, u8::from(pointer.followed));
         put_u32(o, pointer.cursor);
+        put_u32(o, pointer.buttons);
         put_u32(o, pointer.displays.len() as u32);
         for d in &pointer.displays {
             put_u8(o, u8::from(d.bounds.is_some()));
@@ -413,11 +423,14 @@ impl DeviceSnapshot {
         })?;
         let connect = get_u8(i)? != 0;
         let scanouts_used = get_u8(i)? != 0;
+        let guest_bundle = get_u32(i)?;
+        let driver_left = get_u8(i)? != 0;
         let pointer = PointerSnapshot {
             scroll_devices: get_u32(i)?,
             hidden_places: get_u8(i)? != 0,
             followed: get_u8(i)? != 0,
             cursor: get_u32(i)?,
+            buttons: get_u32(i)?,
             displays: read_vec(i, 3, |i| {
                 Some(DisplayPointerSnapshot {
                     bounds: read_option(i, |i| {
@@ -444,6 +457,8 @@ impl DeviceSnapshot {
             queues,
             connect,
             scanouts_used,
+            guest_bundle,
+            driver_left,
             pointer,
         })
     }
@@ -537,11 +552,14 @@ mod tests {
             }],
             connect: true,
             scanouts_used: true,
+            guest_bundle: 0x0102_0304,
+            driver_left: true,
             pointer: PointerSnapshot {
                 scroll_devices: 15,
                 hidden_places: true,
                 followed: false,
                 cursor: 1,
+                buttons: 5,
                 displays: vec![
                     DisplayPointerSnapshot {
                         bounds: Some([-1920, -1, 0, 1080]),

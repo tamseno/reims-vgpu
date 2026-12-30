@@ -31,7 +31,9 @@ enum {
 enum {
 	// The selector map these numbers make, which the features call answers third. A change of
 	// any number below takes the next map number.
-	kRgfxSelectorMap = 1,
+	// Map 1 used bit 36 for a tiled pair in an earlier build of this fork.
+	// A bundle and a kext from different maps must decline each other.
+	kRgfxSelectorMap = 0x54530001,
 };
 
 enum {
@@ -623,16 +625,23 @@ enum {
 	// PrivateTake's (18) third output, whether the device's blocks hold anything whatever they are
 	// taken for (RGFX_PRIVATE_MIXES); the x86-64 and arm64e kexts.
 	kRgfxKextFeaturePrivateMixes = 1ull << 35,
+	// Submit's MESSAGE_IN_BLOCK, a message too large for the control ring in a block of the
+	// process's own; set only where the device offers RGFX_FEATURE_EXT_MESSAGE_IN_BLOCK in
+	// FEATURES_EXT (rgfxBlockMessageKextWord, RgfxSubmitGate.hpp); the x86-64 and arm64e kexts.
+	kRgfxKextFeatureMessageInBlock = 1ull << 36,
+
+	// The Windows fork keeps its tiled-creation calls at the high end of
+	// this word so later additions to the common ABI can grow from bit 37.
 	// SubmitBatch also accepts exactly a pages buffer and its first tiled texture
 	// together, posted now, where the device takes neither create answered.
-	kRgfxKextFeatureTiledPair = 1ull << 36,
+	kRgfxKextFeatureTiledPair = 1ull << 56,
 	// Extended PagesBlock, 5 in (as before, then the region floor and limit)
 	// and a tiled pair template inline. Its fourth scalar out counts the
 	// messages in the grant run, 0 if the grant was posted the ordinary way.
-	kRgfxKextFeatureTiledGrant = 1ull << 37,
+	kRgfxKextFeatureTiledGrant = 1ull << 57,
 	// The tiled pair, with or without its grant, also takes a single-level
 	// A8Unorm shader input. Older gates accept BGRA8Unorm only.
-	kRgfxKextFeatureTiledAlpha = 1ull << 38,
+	kRgfxKextFeatureTiledAlpha = 1ull << 58,
 };
 
 // PoolTake's flags.

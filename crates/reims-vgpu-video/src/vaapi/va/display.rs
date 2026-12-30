@@ -9,6 +9,7 @@ use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::path::Path;
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::sync::LazyLock;
 use std::sync::{Arc, OnceLock};
@@ -30,6 +31,7 @@ use super::learned::Learned;
 use super::lifecycle::{Destroy, Driver, Line};
 use super::losses::{Era, Losses};
 use super::main10_check::LearnedMain10;
+use super::reset::Resets;
 use super::surface::SurfaceFormat;
 
 /// Why a VA-API operation failed.
@@ -169,9 +171,11 @@ pub(crate) fn check(call: &'static str, status: ffi::VAStatus) -> Result<(), Err
 /// same display is taken with [`Display::clone_ref`]; the display is
 /// terminated when the last handle, and everything made on it, is gone.
 ///
-/// Every driver call on it is made through [`Display::call`] (or
-/// [`Display::try_call`]), [`Display::wait_call`] or [`Display::release`],
-/// each bounded by the deadline of the frame in hand ([`super::calls`]).
+/// Every driver call on it is made through [`Display::call`],
+/// [`Display::wait_call`] or [`Display::release`], or, where it asks whether
+/// work is done, [`Display::ask_by`] or [`Display::try_ask`], each bounded by
+/// the deadline of the frame in hand ([`super::calls`]). All but the asks
+/// end with a reset of the GPU ([`super::reset`]).
 pub struct Display {
     inner: Arc<DisplayInner>,
 }
@@ -194,6 +198,8 @@ struct DisplayInner {
     calls: Arc<Calls>,
     /// How many times the driver lost its contexts (`super::losses`).
     losses: Losses,
+    /// Whether its GPU was reset, and nothing is submitted on it any more (`super::reset`).
+    resets: Arc<Resets>,
     /// On Windows, the display among the process's turns at the driver ([`DRIVER`]).
     #[cfg(windows)]
     line: Line,
@@ -219,6 +225,8 @@ struct DisplayInner {
     picture_qp: Learned<PictureQp>,
     /// What the driver decodes of HEVC Main 10, once asked (`super::main10_check`).
     main10: LearnedMain10,
+    /// Where what those checks find is kept for the next start (`super::kept_answers`).
+    answers_file: OnceLock<PathBuf>,
     /// On Windows, the LUID of the DXGI adapter the display was opened on
     /// (`None`: the adapter the driver picked), and the Direct3D 12 device
     /// on it that the display's pools make their textures with
@@ -250,26 +258,28 @@ pub(crate) use crate::driver_order::Turn;
 #[cfg(unix)]
 pub(crate) struct Turn;
 
-/// Whether the render node `node` is the kernel driver i915's, as sysfs names it.
+/// The kernel driver of the render node `node`, as sysfs names it.
 #[cfg(target_os = "linux")]
-fn is_i915(node: &File) -> bool {
+pub(super) fn kernel_driver(node: &File) -> Option<String> {
     use std::os::linux::fs::MetadataExt as _;
 
-    let Ok(meta) = node.metadata() else {
-        return false;
-    };
-    let rdev = meta.st_rdev();
+    let rdev = node.metadata().ok()?.st_rdev();
     // glibc's gnu_dev_major and gnu_dev_minor.
     let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
     let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
-    std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver"))
-        .is_ok_and(|driver| driver.file_name().is_some_and(|name| name == "i915"))
+    let driver = std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver")).ok()?;
+    Some(driver.file_name()?.to_str()?.to_owned())
 }
 
-/// As above: no other system has the driver.
+/// As above: no other system names one so.
 #[cfg(not(target_os = "linux"))]
-fn is_i915(_node: &File) -> bool {
-    false
+fn kernel_driver(_node: &File) -> Option<String> {
+    None
+}
+
+/// Whether the render node `node` is the kernel driver i915's.
+fn is_i915(node: &File) -> bool {
+    kernel_driver(node).is_some_and(|driver| driver == "i915")
 }
 
 /// What a teardown ends ([`Display::release_teardown`]).
@@ -300,6 +310,11 @@ impl Drop for DisplayInner {
         // The pools' device goes after the display.
         #[cfg(windows)]
         let held = self.d3d12.take();
+        // The sessions left open need the display (`super::reset`).
+        if self.resets.is_cut() {
+            std::mem::forget(held);
+            return;
+        }
         let terminate = move |raw| {
             // SAFETY: the display was initialised, and every object made on
             // it holds a handle, so none is left to use it but the releases
@@ -452,12 +467,14 @@ impl Display {
         };
         drop(step);
         let calls = Arc::new(Calls::new(raw, Arc::clone(&runtime)));
+        let resets = Arc::new(Resets::of(node.as_ref(), &path, &vendor));
         let display = Self {
             inner: Arc::new(DisplayInner {
                 #[cfg(windows)]
                 line: Line::new(owner, Arc::clone(&calls)),
                 calls,
                 losses: Losses::default(),
+                resets,
                 version: (major, minor),
                 vendor,
                 path,
@@ -468,6 +485,7 @@ impl Display {
                 import_writes: OnceLock::new(),
                 picture_qp: Learned::new(),
                 main10: Learned::new(),
+                answers_file: OnceLock::new(),
                 #[cfg(windows)]
                 adapter,
                 #[cfg(windows)]
@@ -478,6 +496,30 @@ impl Display {
         let writes = super::import_check::learn(&display);
         let _ = display.inner.import_writes.set(writes);
         Ok(display)
+    }
+
+    /// A display of no driver's, whose calls a test counts, its GPU's resets as `resets` says.
+    /// It must be cut off as its last handle goes, or a real `vaTerminate` is made of it.
+    #[cfg(all(test, unix))]
+    pub(super) fn stand_in(resets: Resets, runtime: Arc<dyn Runtime>) -> Self {
+        Self {
+            inner: Arc::new(DisplayInner {
+                calls: Arc::new(Calls::new(core::ptr::null_mut(), Arc::clone(&runtime))),
+                losses: Losses::default(),
+                resets: Arc::new(resets),
+                version: (1, 0),
+                vendor: String::new(),
+                path: "a stand-in".to_owned(),
+                answers: Mutex::new(Answers::default()),
+                done_once_read: false,
+                node: None,
+                runtime,
+                import_writes: OnceLock::new(),
+                picture_qp: Learned::new(),
+                main10: Learned::new(),
+                answers_file: OnceLock::new(),
+            }),
+        }
     }
 
     /// The driver's answers kept so far (`super::caps`).
@@ -554,6 +596,11 @@ impl Display {
         &self.inner.main10
     }
 
+    /// Where what the checks of the driver find is kept, once a caller names it.
+    pub(super) fn answers_file(&self) -> &OnceLock<PathBuf> {
+        &self.inner.answers_file
+    }
+
     /// The VA-API version libva reports, major and minor.
     pub fn api_version(&self) -> (i32, i32) {
         self.inner.version
@@ -579,27 +626,52 @@ impl Display {
     /// ([`super::calls`]).
     #[track_caller]
     pub(crate) fn call<T>(&self, call: impl FnOnce(ffi::VADisplay) -> T) -> Result<T, Error> {
+        self.submits()?;
         self.inner
             .calls
             .call(|| self.inner.calls.due(), call)
             .map_err(|_| held())
     }
 
-    /// [`Display::call`], by `deadline`.
-    #[track_caller]
-    pub(crate) fn call_by<T>(
-        &self,
-        deadline: MonoTime,
-        call: impl FnOnce(ffi::VADisplay) -> T,
-    ) -> Result<T, Error> {
-        self.inner.calls.call(|| deadline, call).map_err(|_| held())
+    /// Whether hardware video is over on the display: its GPU was reset, and its driver would end
+    /// the process at the next work (`super::reset`).
+    pub fn is_cut_off(&self) -> bool {
+        self.inner.resets.is_cut()
     }
 
-    /// `call`, made on this thread now, where no call that may wait for
+    /// Has the kernel answer from now on that the display's GPU was reset, which it was not.
+    #[cfg(all(test, unix))]
+    pub(super) fn pretend_reset(&self) {
+        self.inner.resets.pretend();
+    }
+
+    /// `Err` where nothing is submitted on the display any more (`super::reset`).
+    fn submits(&self) -> Result<(), Error> {
+        match self.is_cut_off() {
+            true => Err(Error::Lost),
+            false => Ok(()),
+        }
+    }
+
+    /// `question`, whether work the GPU was given is done, by `deadline`: [`Display::call`], but
+    /// asked of a display cut off too, as it submits nothing (`super::reset`).
+    #[track_caller]
+    pub(crate) fn ask_by<T>(
+        &self,
+        deadline: MonoTime,
+        question: impl FnOnce(ffi::VADisplay) -> T,
+    ) -> Result<T, Error> {
+        self.inner
+            .calls
+            .call(|| deadline, question)
+            .map_err(|_| held())
+    }
+
+    /// [`Display::ask_by`], made on this thread now, where no call that may wait for
     /// the GPU holds the display: `None` where one does.
     #[track_caller]
-    pub(crate) fn try_call<T>(&self, call: impl FnOnce(ffi::VADisplay) -> T) -> Option<T> {
-        self.inner.calls.try_call(call)
+    pub(crate) fn try_ask<T>(&self, question: impl FnOnce(ffi::VADisplay) -> T) -> Option<T> {
+        self.inner.calls.try_call(question)
     }
 
     /// `call`, a call that may wait for the GPU, made on the display's
@@ -627,6 +699,7 @@ impl Display {
         call: impl FnOnce(ffi::VADisplay) -> T + Send + 'static,
         late: impl FnOnce(ffi::VADisplay, T) + Send + 'static,
     ) -> Result<T, Error> {
+        self.submits()?;
         self.inner
             .calls
             .wait_call(deadline, call, late)
@@ -638,10 +711,16 @@ impl Display {
 
     /// `release`, a destroy or an unmap: made now where no call that may
     /// wait for the GPU holds the display, else behind it, on the call
-    /// thread. Never waited for.
+    /// thread. Never waited for, and never made on a display cut off (`super::reset`).
     #[track_caller]
     pub(crate) fn release(&self, release: impl FnOnce(ffi::VADisplay) + Send + 'static) {
-        self.inner.calls.release(release);
+        let resets = Arc::clone(&self.inner.resets);
+        // Asked as it is made: the call it was ordered behind may have met the reset.
+        self.inner.calls.release(move |raw| {
+            if !resets.is_cut() {
+                release(raw);
+            }
+        });
     }
 
     /// The process's turn at the driver for `what` (`crate::driver_order`): on Windows waited for

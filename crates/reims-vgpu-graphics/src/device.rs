@@ -1343,6 +1343,8 @@ pub(crate) struct Shared {
     reset_owed: AtomicBool,
     /// A driver that leaves the device at `VERSION` ([`Host::guest_driver_left`]).
     version_watch: guest_drivers::VersionWatch,
+    /// The guest's last `GUEST_BUNDLE` since the reset; 0 for none.
+    guest_bundle: AtomicU32,
     /// Set at the device's end.
     ending: AtomicBool,
     /// Set while quiesced for checkpointing.
@@ -1981,7 +1983,8 @@ impl Pointer {
     /// What a snapshot keeps of it, of a device of `displays` displays: what the guest told the
     /// device, which it tells once. A crossing or a drag under way, the events not posted yet and
     /// what still glides are of the windows the save ends, and the cursor's images are the
-    /// displays' (`DisplaySnapshot::cursor_image`). A field added here is kept or let go of by
+    /// displays' (`DisplaySnapshot::cursor_image`). The buttons down on the guest's own mouse are
+    /// kept for the load to let go of. A field added here is kept or let go of by
     /// name.
     fn saved(&self, displays: usize) -> PointerSnapshot {
         let Pointer {
@@ -2006,7 +2009,7 @@ impl Pointer {
                     looked_at: _,
                 },
             motion: _,
-            motion_sent: _,
+            motion_sent,
             motion_held: _,
             posted: _,
             stood: _,
@@ -2022,6 +2025,7 @@ impl Pointer {
             hidden_places: *hidden_places,
             followed: *followed,
             cursor: *cursor,
+            buttons: motion_sent.map_or(0, |(_, buttons)| buttons),
             displays: (0..displays.min(bounds.len()))
                 .map(|i| DisplayPointerSnapshot {
                     bounds: bounds[i].map(|bounds| bounds.edges()),
@@ -2069,6 +2073,10 @@ impl Pointer {
         let shown = &pointer.shown[..seen.min(count)];
         if !shown.contains(&Some(true)) && shown.contains(&Some(false)) {
             pointer.hidden_since = Some(now);
+        }
+        // No button of the host's is down in the window the guest comes back in.
+        if saved.buttons != 0 {
+            pointer.motion.push_back(motion_event(0, 0, 0, 0));
         }
         pointer
     }
@@ -3079,6 +3087,7 @@ impl Device {
             stop_asked: AtomicU64::new(0),
             reset_owed: AtomicBool::new(false),
             version_watch: guest_drivers::VersionWatch::default(),
+            guest_bundle: AtomicU32::new(0),
             ending: AtomicBool::new(false),
             quiesced: AtomicBool::new(false),
             wake: Wake::new()?,
@@ -3471,10 +3480,7 @@ impl Device {
         self.shared.other_access();
         match u32::try_from(offset).unwrap_or(u32::MAX) {
             RGFX_REG_STATUS if value == RGFX_STATUS_RESET => self.reset(),
-            RGFX_REG_GUEST_BUNDLE => self
-                .shared
-                .host
-                .guest_bundle(GuestBundle::from_register(value)),
+            RGFX_REG_GUEST_BUNDLE => self.shared.take_guest_bundle(value),
             RGFX_REG_GUEST_CLOCK if value == RGFX_GUEST_CLOCK_SET => {
                 self.shared.host.guest_clock(true);
             }
@@ -4347,6 +4353,22 @@ fn raises_here() -> bool {
     RAISE_ELSEWHERE.with(|depth| depth.get() == 0)
 }
 
+/// Whether a block may hold a ring-0 message of type `r#type` ([`RGFX_CMD_MESSAGE_IN_BLOCK`]): those
+/// whose length a process's own counts decide, which can pass what the ring takes. The guest's kext
+/// keeps the same list (`rgfxLiesInBlock`, `guest/kext/src/RgfxSubmitGate.hpp`).
+fn lies_in_block(r#type: u32) -> bool {
+    matches!(
+        r#type,
+        RGFX_CMD_RENDER_PIPELINE_CREATE
+            | RGFX_CMD_MESH_RENDER_PIPELINE_CREATE
+            | RGFX_CMD_COMPUTE_PIPELINE_CREATE
+            | RGFX_CMD_ARGUMENT_LAYOUT
+            | RGFX_CMD_FUNCTION_HANDLE_CREATE
+            | RGFX_CMD_RATE_MAP_CREATE
+            | RGFX_CMD_RATE_MAP_RESET
+    )
+}
+
 /// Whether a message of `type` on a queue's submission ring is a command buffer, which the host
 /// carries out: a `COMMAND_BUFFER`, or a `COMMAND_BUFFER_IN_REGION`.
 fn is_command_buffer(r#type: u32) -> bool {
@@ -4428,6 +4450,13 @@ impl Shared {
                 gap / 1000
             );
         }
+    }
+
+    /// `GUEST_BUNDLE`, as the guest writes `value` or as a load brings its last back: the host is
+    /// told.
+    fn take_guest_bundle(&self, value: u32) {
+        self.guest_bundle.store(value, Ordering::Release);
+        self.host.guest_bundle(GuestBundle::from_register(value));
     }
 
     /// At `now`, on display 0's refresh: tells the host once a reset of a driver that left the
@@ -4643,6 +4672,8 @@ impl Shared {
             queues,
             connect: self.connect,
             scanouts_used: self.tail_used.load(Ordering::Acquire),
+            guest_bundle: self.guest_bundle.load(Ordering::Acquire),
+            driver_left: (self.version_watch).told(self.epoch.load(Ordering::Acquire)),
             pointer,
         }
     }
@@ -4658,6 +4689,14 @@ impl Shared {
         if snap.driver_features != 0 || snap.driver_features_ext != 0 {
             self.host
                 .driver_ready(snap.driver_features, snap.driver_features_ext);
+        }
+        // The guest says neither again.
+        if snap.driver_left {
+            (self.version_watch).left_before(self.epoch.load(Ordering::Acquire));
+            self.host.guest_driver_left();
+        }
+        if snap.guest_bundle != 0 {
+            self.take_guest_bundle(snap.guest_bundle);
         }
         let mut any_page = false;
         for (dst, &val) in self.pages.iter().zip(snap.pages.iter()) {
@@ -4828,6 +4867,7 @@ impl Shared {
         self.host.guest_sets_clock(false);
         self.region.close_tail();
         self.version_watch.reset();
+        self.guest_bundle.store(0, Ordering::Release);
         // No page is any context's: the kext binds them again as its contexts open.
         for page in &self.pages {
             page.store(0, Ordering::Release);
@@ -5345,13 +5385,7 @@ impl Shared {
                     last.buttons = buttons;
                 }
                 _ => {
-                    owed.push_back(RgfxPointerMotion {
-                        header: event_header(RGFX_EVT_POINTER_MOTION),
-                        dx,
-                        dy,
-                        wheel,
-                        buttons,
-                    });
+                    owed.push_back(motion_event(dx, dy, wheel, buttons));
                 }
             }
             pointer.motion_held =
@@ -5458,7 +5492,13 @@ impl Shared {
     /// the host has a touchpad for the trackpad among them, the guest is told.
     pub(crate) fn scroll_devices(&self, devices: u32) {
         let epoch = self.epoch.load(Ordering::Acquire);
-        self.pointer.lock().at(epoch).scroll_devices = devices;
+        let had = std::mem::replace(&mut self.pointer.lock().at(epoch).scroll_devices, devices);
+        if had & !devices & RGFX_SCROLL_DEVICE_TOUCHES != 0 {
+            log::warn!(
+                "the guest's macOS did not take the guest's trackpad: the host's touchpad scrolls \
+                 it and does no more"
+            );
+        }
         if self.touchpad.load(Ordering::Acquire) {
             self.make_trackpad(epoch);
         }
@@ -6323,6 +6363,71 @@ impl Shared {
             self.post_waiting(&answer, epoch);
         }
         Took::One
+    }
+
+    /// What the `MESSAGE_IN_BLOCK` `message` stands for: the message in the block it names, copied
+    /// out once, with the reference's seqno. Called as the reference is carried out, on its
+    /// context's lane, so the block's grant came before it and its release comes after it. Where the
+    /// span lies in no block of the sender's ([`Region::held_by`]), or holds no whole message of the
+    /// reference's type, length, object and reply span, it stands for a message of its type cut off
+    /// after its `obj_id`, which the host refuses and answers as its process waits for. `None` for a
+    /// reference too short, or of a type no block holds ([`lies_in_block`]).
+    pub(crate) fn message_in_block(&self, message: &Message) -> Option<Message> {
+        let (r, _) = RgfxMessageInBlock::read_from_prefix(&message.bytes).ok()?;
+        if !lies_in_block(r.message_type) {
+            return None;
+        }
+        if let Some(whole) = self.whole_in_block(&r) {
+            return Some(whole);
+        }
+        log::warn!(
+            "ring 0 carried a MESSAGE_IN_BLOCK (seqno {}) that names no whole message of type \
+             {:#x} in a block of its process's: refused",
+            message.header.seqno,
+            r.message_type
+        );
+        let header = RgfxMsgHeader::of(
+            r.message_type,
+            size_of::<RgfxMsgHeader>() + 8,
+            r.header.seqno,
+        );
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(&r.obj_id.to_le_bytes());
+        Some(Message { header, bytes })
+    }
+
+    /// The message `r` names ([`Self::message_in_block`]); `None` where it names no whole one.
+    fn whole_in_block(&self, r: &RgfxMessageInBlock) -> Option<Message> {
+        // The header and the `obj_id` every such message starts with.
+        let least = size_of::<RgfxMsgHeader>() + 8;
+        let length = usize::try_from(r.byte_length).ok()?;
+        if !r.region_offset.is_multiple_of(8)
+            || !r.byte_length.is_multiple_of(8)
+            || length < least
+            || r.byte_length > RGFX_MESSAGE_IN_BLOCK_MAX
+        {
+            return None;
+        }
+        let context = (r.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32;
+        let mut bytes = self.region.read_held(context, r.region_offset, length)?;
+        let (mut header, _) = RgfxMsgHeader::read_from_prefix(&bytes).ok()?;
+        let reply = match r.message_type {
+            RGFX_CMD_ARGUMENT_LAYOUT => {
+                let (m, _) = RgfxArgumentLayoutQuery::read_from_prefix(&bytes).ok()?;
+                (m.reply_offset, m.reply_length)
+            }
+            _ => (0, 0),
+        };
+        if header.r#type != r.message_type
+            || u64::from(header.size) != r.byte_length
+            || bytes.get(least - 8..least)? != r.obj_id.to_le_bytes()
+            || reply != (r.reply_offset, r.reply_length)
+        {
+            return None;
+        }
+        header.seqno = r.header.seqno;
+        bytes[..size_of::<RgfxMsgHeader>()].copy_from_slice(header.as_bytes());
+        Some(Message { header, bytes })
     }
 
     /// Whether every ring-0 message of context `context`'s through count `through` is carried out:
@@ -9659,6 +9764,17 @@ fn pixel_centre(at: (u16, u16), mode: (u16, u16), pixels: (u32, u32)) -> (f64, f
         (f64::from(at.0) + 0.5) * f64::from(pixels.0) / f64::from(mode.0),
         (f64::from(at.1) + 0.5) * f64::from(pixels.1) / f64::from(mode.1),
     )
+}
+
+/// A `POINTER_MOTION` of `dx`, `dy` and `wheel`, the buttons `buttons` down.
+fn motion_event(dx: i32, dy: i32, wheel: i32, buttons: u32) -> RgfxPointerMotion {
+    RgfxPointerMotion {
+        header: event_header(RGFX_EVT_POINTER_MOTION),
+        dx,
+        dy,
+        wheel,
+        buttons,
+    }
 }
 
 /// The header of an event that answers no command: `seqno` 0, the size set when it is sized.

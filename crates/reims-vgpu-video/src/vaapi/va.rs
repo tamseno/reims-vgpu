@@ -40,6 +40,7 @@ mod hevc;
 mod host_memory;
 mod image;
 mod import_check;
+mod kept_answers;
 mod learned;
 mod libva;
 #[cfg(any(windows, test))]
@@ -49,6 +50,7 @@ mod main10_check;
 mod readback;
 #[cfg(windows)]
 mod removed;
+mod reset;
 mod session;
 #[cfg(test)]
 #[cfg(unix)]

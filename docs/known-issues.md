@@ -854,13 +854,6 @@ line with `gets no buffer`, which says how much the host or the VM's GPU had lef
 host, close programs on the host or give the VM less memory. If it names the VM's GPU, give the VM
 more memory. Then start the program again.
 
-## Preview can stay white with a 3D model on an Apple silicon guest running macOS 27
-
-On an Apple silicon (arm64) guest running macOS 27, a 3D model, such as a `.usdz` file, may not
-appear in Preview: the window opens and stays empty. We don't know the cause yet. Quick Look shows
-the same model there (select the file in Finder and press the space bar), and so does Preview on an
-Intel Mac guest.
-
 ## Live Text finds no text on an Apple silicon guest running macOS 27
 
 On an Apple silicon (arm64) guest running macOS 27, you can't select or copy the text in a photo or
@@ -1179,8 +1172,12 @@ as a trackpad's:
   VM's window has the keyboard, and where the desktop passes these on to apps. GNOME and KDE Plasma act
   on them themselves, and the guest gets none there.
 
-We haven't tried any of these with a real touchpad yet. Where a sideways swipe doesn't go back or
-forward, use the browser's buttons, or Command-[ and Command-].
+These work in our tests on Sway, with simulated touchpad input. On one laptop with Sway, scrolling
+worked and none of the others did, and we don't know why yet. If that's you too, run
+`reims-ctl set <vm> --logs`, restart the VM, try each gesture over the window, and send us what
+`reims-ctl report <vm>` makes: its log says where each gesture went. A pinch reaches only the app in
+front, so click its window first. Where a sideways swipe doesn't go back or forward, use the browser's
+buttons, or Command-[ and Command-].
 
 An Apple silicon (arm64) guest on a Linux host takes the same gestures, and its pages stretch and coast
 with them too. On a Mac host it coasts and stretches, and you zoom by pinching

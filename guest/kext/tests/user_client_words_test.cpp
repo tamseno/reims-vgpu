@@ -191,7 +191,7 @@ static void protocol()
 {
 	CHECK(kRgfxAccelUserClientType == 0x52474658);
 	CHECK(kRgfxAccelMethodDoorbell == 0);
-	CHECK(kRgfxSelectorMap == 1);
+	CHECK(kRgfxSelectorMap == 0x54530001);
 	for (unsigned i = 0; i < kSelectorCount; i++) {
 		const Selector &s = kSelectors[i];
 		if (!sandboxAllows(s.number))
@@ -338,12 +338,14 @@ static void features()
 		kRgfxKextFeaturePrivateHolds,
 		uint64_t(1) << 34, // not used
 		kRgfxKextFeaturePrivateMixes,
-		kRgfxKextFeatureTiledPair,
-		kRgfxKextFeatureTiledGrant,
-		kRgfxKextFeatureTiledAlpha,
+		kRgfxKextFeatureMessageInBlock,
 	};
 	for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++)
 		CHECK(bits[i] == uint64_t(1) << i);
+	CHECK(sizeof(bits) / sizeof(bits[0]) <= 56);
+	CHECK(kRgfxKextFeatureTiledPair == uint64_t(1) << 56);
+	CHECK(kRgfxKextFeatureTiledGrant == uint64_t(1) << 57);
+	CHECK(kRgfxKextFeatureTiledAlpha == uint64_t(1) << 58);
 	// SubmitBatch at the number design.md's registry kept for it, its struct in an inline one;
 	// TakeAnswers past it and 6, and Submit's flags: a shared create's key takes four scalars
 	// after them.

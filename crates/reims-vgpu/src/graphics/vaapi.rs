@@ -434,6 +434,11 @@ impl<P: Platform> VaapiVideo<P> {
     ) -> Result<Self, String> {
         let started = runtime.now();
         let display = at.open(Arc::clone(&runtime)).map_err(|e| e.to_string())?;
+        // Before anything asks for one: a start that finds them there gives the video engine no
+        // work of ours (docs/video/bugs.md, U27).
+        if let Some(checks) = checks {
+            display.keep_answers_in(checks);
+        }
         let capabilities = display.capabilities().map_err(|e| e.to_string())?;
         #[cfg(windows)]
         let hevc = {
@@ -603,7 +608,15 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
         self.copies.plane_draws()
     }
 
+    /// After a reset of the GPU, where the driver would end the process at its next work.
+    fn is_gone(&self) -> bool {
+        self.display.is_cut_off()
+    }
+
     fn session(&self, codec: u32, direction: u32) -> Option<Arc<dyn GraphicsVideoSession<P>>> {
+        if self.is_gone() {
+            return None;
+        }
         #[cfg(windows)]
         if let Some(encoders) = self.copies.encoders()
             && (codec, direction) == (RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_ENCODE)

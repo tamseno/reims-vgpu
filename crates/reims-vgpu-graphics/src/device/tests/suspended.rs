@@ -241,6 +241,12 @@ const COMMANDS: &[(&[&str], Leaves)] = &[
         Leaves::Elsewhere("the object's record, as the last change of the whole object"),
     ),
     (
+        &["MESSAGE_IN_BLOCK"],
+        Leaves::Elsewhere(
+            "what the message in the block leaves: it is copied out as it is carried out",
+        ),
+    ),
+    (
         &["OBJECT_DESTROY"],
         Leaves::Elsewhere("nothing: the object's record goes with it"),
     ),
@@ -443,6 +449,34 @@ fn a_resumed_guest_s_pointing_goes_on_as_it_was() {
         rig.told().contains(&Told::Moved(130, 115, false)),
         "the display's screen takes the cursor's place"
     );
+}
+
+/// A button that was down on the guest's mouse as the VM was saved comes up in the resumed guest,
+/// before anyone moves the pointer, and once; a mouse with none down is sent nothing
+#[test]
+fn a_resumed_guest_s_mouse_has_no_button_down() {
+    for buttons in [1, 0] {
+        let mut saver = guest();
+        assert!(saver.device.pointer_link().motion(3, 0, 0, buttons));
+        let event = |rig: &mut Rig| {
+            let bytes = rig.event().expect("a POINTER_MOTION");
+            let motion = RgfxPointerMotion::read_from_bytes(&bytes).unwrap();
+            assert_eq!(motion.header.r#type, RGFX_EVT_POINTER_MOTION);
+            (motion.dx, motion.dy, motion.wheel, motion.buttons)
+        };
+        assert_eq!(event(&mut saver), (3, 0, 0, buttons));
+
+        let mut rig = unused();
+        load(&saver, &mut rig);
+        rig.refresh();
+        if buttons != 0 {
+            assert_eq!(event(&mut rig), (0, 0, 0, 0));
+        }
+        let mut again = unused();
+        load(&rig, &mut again);
+        again.refresh();
+        assert!(again.quiet_for(200), "{buttons}");
+    }
 }
 
 /// A resumed guest's display goes on at the rate the guest set, and the guest is told no change of

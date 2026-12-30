@@ -29,6 +29,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -54,6 +55,7 @@
 
 #include "RgfxReplyReader.hpp"
 #include "RgfxRingWriter.hpp"
+#include "RgfxKextMessage.hpp"
 #include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxWireRoom.hpp"
@@ -836,6 +838,17 @@ void test_caps_features()
 	CHECK(!caps.takeFeatures(kIOReturnBadArgument, 3, ours));
 	CHECK(caps.features() == 0 && caps.kextFeatures() == 0);
 	CHECK(!caps.takeFeatures(KERN_SUCCESS, 2, ours));
+	// A tiled pair in the earlier fork and a block message in the common
+	// map both used bit 36. Neither may be inferred from an old word.
+	const uint64_t legacy[3] = {word, 1ull << 36, 1};
+	CHECK(!caps.takeFeatures(KERN_SUCCESS, 3, legacy));
+	CHECK(caps.features() == 0 && caps.kextFeatures() == 0);
+	const uint64_t tiled[3] = {word, kRgfxKextFeatureTiledPair, kRgfxSelectorMap};
+	CHECK(caps.takeFeatures(KERN_SUCCESS, 3, tiled));
+	CHECK((caps.kextFeatures() & kRgfxKextFeatureMessageInBlock) == 0);
+	const uint64_t message[3] = {word, kRgfxKextFeatureMessageInBlock, kRgfxSelectorMap};
+	CHECK(caps.takeFeatures(KERN_SUCCESS, 3, message));
+	CHECK((caps.kextFeatures() & kRgfxKextFeatureTiledPair) == 0);
 	const uint64_t before[3] = {word, 1ull << 4, kRgfxSelectorMap - 1};
 	const uint64_t after[3] = {word, 1ull << 4, kRgfxSelectorMap + 1};
 	CHECK(!caps.takeFeatures(KERN_SUCCESS, 3, before));
@@ -5450,6 +5463,176 @@ void test_video_command_buffer()
 	CHECK(op == end);
 }
 
+// The kext's blocks, and its submit as the bundle calls it: each message through an RgfxKextMessage.
+struct BlocksKext {
+	std::vector<uint8_t> memory = std::vector<uint8_t>(0x800000);
+	RgfxRegion region{memory.data(), memory.size()};
+	bool takesBlocks = true;
+	bool full = false;
+	uint64_t next = 0x400000;
+	std::vector<uint64_t> live;
+	int allocations = 0;
+	// What the submits carried, and the whole message each stands for.
+	std::vector<std::vector<uint8_t>> carried, whole;
+
+	BlocksKext() { region.setBlockSource(&alloc, &release, this); }
+
+	static bool alloc(void *context, uint64_t size, uint64_t, uint64_t *offset)
+	{
+		auto *kext = static_cast<BlocksKext *>(context);
+		if (kext->full)
+			return false;
+		*offset = kext->next;
+		kext->next += (size + 0xfff) & ~uint64_t(0xfff);
+		kext->live.push_back(*offset);
+		kext->allocations++;
+		return true;
+	}
+
+	static void release(void *context, uint64_t offset)
+	{
+		auto *kext = static_cast<BlocksKext *>(context);
+		auto found = std::find(kext->live.begin(), kext->live.end(), offset);
+		CHECK(found != kext->live.end());
+		if (found != kext->live.end())
+			kext->live.erase(found);
+	}
+
+	bool submit(const void *message, uint32_t size)
+	{
+		const RgfxKextMessage m(takesBlocks ? &region : nullptr, message, size);
+		if (m.bytes() == nullptr)
+			return false;
+		const uint8_t *b = static_cast<const uint8_t *>(m.bytes());
+		carried.emplace_back(b, b + m.size());
+		RgfxMsgHeader header;
+		std::memcpy(&header, b, sizeof(header));
+		if (header.type == RGFX_CMD_MESSAGE_IN_BLOCK) {
+			RgfxMessageInBlock r;
+			std::memcpy(&r, b, sizeof(r));
+			// The process holds the block for as long as the submit runs.
+			CHECK(std::find(live.begin(), live.end(), r.region_offset) != live.end());
+			b = memory.data() + r.region_offset;
+			whole.emplace_back(b, b + r.byte_length);
+		} else {
+			whole.emplace_back(b, b + m.size());
+		}
+		return true;
+	}
+
+	static bool forward(void *context, const void *message, uint32_t size, uint64_t *out_seqno,
+	                    uint32_t *)
+	{
+		*out_seqno = 7;
+		return static_cast<BlocksKext *>(context)->submit(message, size);
+	}
+
+	static bool ask(void *context, const void *message, uint32_t size, void *reply, uint32_t capacity,
+	                uint32_t *reply_size)
+	{
+		if (!static_cast<BlocksKext *>(context)->submit(message, size))
+			return false;
+		RgfxMsgHeader header;
+		std::memcpy(&header, message, sizeof(header));
+		RgfxComplete complete = {};
+		complete.header.type = RGFX_EVT_COMPLETE;
+		complete.header.size = sizeof(complete);
+		CHECK(header.type == RGFX_CMD_ARGUMENT_LAYOUT && capacity >= sizeof(complete));
+		std::memcpy(reply, &complete, sizeof(complete));
+		*reply_size = sizeof(complete);
+		return true;
+	}
+};
+
+// A pipeline's create names every function linked to it: one of hundreds is larger than the ring
+// takes, and goes in a block, where such a pipeline was not made and nothing said so
+// (docs/lessons.md). So does every other message whose length the process's own counts decide.
+void test_messages_too_large_for_the_ring_go_in_a_block()
+{
+	BlocksKext kext;
+	RgfxRingWriter writer(&BlocksKext::forward, &kext, kRgfxRingMessageMax);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	ser.setAsker(&BlocksKext::ask, &kext);
+
+	std::vector<std::string> names;
+	for (int i = 0; i < 300; i++)
+		names.push_back("a_function_linked_to_the_pipeline_by_name_" + std::to_string(i));
+	std::vector<RgfxLinkedFunctionRef> linked(names.size());
+	for (size_t i = 0; i < names.size(); i++) {
+		linked[i].function.library = 10;
+		linked[i].function.entry_point = names[i].c_str();
+	}
+	RgfxRenderPipelineParams p = {};
+	p.vertex.library = p.fragment.library = 10;
+	p.vertex.entry_point = "vertexMain";
+	p.fragment.entry_point = "fragmentMain";
+	p.fragment_linked = linked.data();
+
+	// Of a few functions: on the ring, with no block.
+	p.fragment_linked_count = 3;
+	CHECK(ser.createRenderPipeline(p).posted);
+	CHECK(kext.allocations == 0 && kext.carried.size() == 1);
+	CHECK(kext.carried[0] == kext.whole[0]);
+
+	// Of hundreds: a reference that says what the message is, and the message whole in the block,
+	// which goes back once the submit has returned.
+	p.fragment_linked_count = static_cast<uint32_t>(linked.size());
+	const RgfxCreated large = ser.createRenderPipeline(p);
+	CHECK(large.posted && large.seqno == 7);
+	CHECK(kext.allocations == 1 && kext.live.empty() && kext.carried.size() == 2);
+	RgfxMessageInBlock r = {};
+	CHECK(kext.carried[1].size() == sizeof(r));
+	std::memcpy(&r, kext.carried[1].data(), sizeof(r));
+	CHECK(r.header.type == RGFX_CMD_MESSAGE_IN_BLOCK && r.header.size == sizeof(r));
+	CHECK(r.message_type == RGFX_CMD_RENDER_PIPELINE_CREATE && r.obj_id == large.obj_id);
+	CHECK(r.region_offset == 0x400000 && r.byte_length == kext.whole[1].size());
+	CHECK(r.reply_offset == 0 && r.reply_length == 0);
+	CHECK(r.byte_length > kRgfxRingMessageMax);
+	RgfxRenderPipelineCreate create = {};
+	std::memcpy(&create, kext.whole[1].data(), sizeof(create));
+	CHECK(create.header.type == RGFX_CMD_RENDER_PIPELINE_CREATE);
+	CHECK(create.header.size == r.byte_length && create.obj_id == large.obj_id);
+	CHECK(create.fragment_linked_count == linked.size());
+	RgfxLinkedFunction last = {};
+	std::memcpy(&last,
+	            kext.whole[1].data() + create.fragment_linked_offset +
+	                (linked.size() - 1) * sizeof(last),
+	            sizeof(last));
+	CHECK(std::string(reinterpret_cast<const char *>(kext.whole[1].data()) + last.name_offset,
+	                  last.name_len) == names.back());
+
+	// An argument layout, whose reference names the reply's span too.
+	std::vector<RgfxArgumentDescriptor> arguments(2000);
+	CHECK(ser.argumentLayoutOfDescriptors(arguments.data(), 2000, 0x500000, 0x1000) ==
+	      RGFX_STATUS_OK);
+	CHECK(kext.allocations == 2 && kext.live.empty());
+	std::memcpy(&r, kext.carried[2].data(), sizeof(r));
+	CHECK(r.header.type == RGFX_CMD_MESSAGE_IN_BLOCK);
+	CHECK(r.message_type == RGFX_CMD_ARGUMENT_LAYOUT);
+	CHECK(r.reply_offset == 0x500000 && r.reply_length == 0x1000);
+
+	// Where the region has no room, or the kext or the host takes no message in a block, the
+	// pipeline is refused, as it is where it would be larger than any message may be; a small one
+	// is made as ever.
+	kext.full = true;
+	CHECK(!ser.createRenderPipeline(p).posted);
+	kext.full = false;
+	kext.takesBlocks = false;
+	CHECK(!ser.createRenderPipeline(p).posted);
+	kext.takesBlocks = true;
+	const std::string longest(RGFX_MESSAGE_IN_BLOCK_MAX, 'n');
+	p.label = longest.c_str();
+	CHECK(!ser.createRenderPipeline(p).posted);
+	std::vector<uint8_t> past(RGFX_MESSAGE_IN_BLOCK_MAX + 8, 0);
+	CHECK(!kext.submit(past.data(), static_cast<uint32_t>(past.size())));
+	CHECK(kext.allocations == 2 && kext.live.empty() && kext.carried.size() == 3);
+	p.label = nullptr;
+	p.fragment_linked_count = 3;
+	CHECK(ser.createRenderPipeline(p).posted);
+	CHECK(kext.allocations == 2 && kext.carried.size() == 4);
+}
+
 void test_forwarded_lifecycle()
 {
 	ForwardLog log;
@@ -5470,9 +5653,12 @@ void test_forwarded_lifecycle()
 	log.refuse = true;
 	CHECK(!ser.createEvent().posted);
 	CHECK(log.messages.size() == 1);
-	// Too large for the forward: refused before it is handed over.
+	// Larger than the ring takes: handed over whole, as it is the forward that finds it a block or
+	// logs that it cannot go (RgfxKextMessage).
+	log.refuse = false;
 	std::vector<uint8_t> big(8192, 0);
-	CHECK(!writer.tryPost(RGFX_CMD_LIBRARY_CREATE, big.data(), 8192, nullptr));
+	CHECK(writer.tryPost(RGFX_CMD_LIBRARY_CREATE, big.data(), 8192, nullptr));
+	CHECK(log.messages.size() == 2 && log.messages[1].size() == 8192);
 
 	RgfxReplyReader reader;
 	CHECK(reader.pump() == 0);
@@ -7030,12 +7216,16 @@ void test_rate_map_messages()
 	std::memcpy(&q, asker.asked.data(), sizeof(q));
 	CHECK(q.buffer_obj_id == 0x77 && q.at == 4);
 
-	// A descriptor past half the control ring is asked nothing.
+	// One past what the control ring takes is asked as any (RgfxKextMessage finds it a block); one
+	// longer than any message may be is asked nothing.
 	const uint32_t calls = asker.calls;
 	shape.layers[0].horizontal_count = 4096;
 	shape.layers[0].vertical_count = 2;
 	shape.layers[0].samples.assign(4098, 1.0f);
-	CHECK(ser.createRateMap(shape, &state).status == kRgfxNoAnswer && asker.calls == calls);
+	CHECK(ser.createRateMap(shape, &state).status == RGFX_STATUS_REFUSED);
+	CHECK(asker.calls == calls + 1 && asker.asked.size() > kRgfxRingMessageMax);
+	shape.layers[0].samples.assign(RGFX_MESSAGE_IN_BLOCK_MAX / sizeof(float), 1.0f);
+	CHECK(ser.createRateMap(shape, &state).status == kRgfxNoAnswer && asker.calls == calls + 1);
 	CHECK(!ring.next(&h, &bytes));
 }
 
@@ -7304,6 +7494,44 @@ void test_memory_shadow()
 	CHECK(a2[2] == 22 && !a->writeBackInFlight());
 }
 
+// Which memory shares a line with bytes that are not its own (rgfxSharesALine): one that starts or
+// ends inside a line, but for a long one's last line where the rest of it is the end of the malloc
+// block made for it.
+void test_memory_that_shares_a_line()
+{
+	alignas(64) static uint8_t bytes[2 * kRgfxSmallNoCopy];
+	for (const size_t length : {size_t{64}, size_t{0x4000}, kRgfxSmallNoCopy, kRgfxSmallNoCopy + 64}) {
+		CHECK(!rgfxSharesALine(bytes, length) && !rgfxSharesALine(bytes + 64, length));
+		CHECK(rgfxSharesALine(bytes, length + 1) && rgfxSharesALine(bytes, length - 1));
+		CHECK(rgfxSharesALine(bytes + 32, length) && rgfxSharesALine(bytes + 32, length + 32));
+	}
+	// A mask of 14x14 bytes and one of 32x32, in a malloc block of their size.
+	for (const size_t length : {size_t{196}, size_t{1024}}) {
+		void *block = nullptr;
+		CHECK(posix_memalign(&block, 64, length) == 0);
+		CHECK(rgfxSharesALine(block, length) == (length % 64 != 0));
+		std::free(block);
+	}
+	// The rest of the last line, in a block made for the length: its own where the block ends at
+	// the line's end or past it, the next block's where it ends inside the line; and another's in a
+	// block of another size, or where malloc knows none.
+	static_assert(rgfxLastLineIsItsBlocks(65600 + 1, 65664, 65664), "ends with the line");
+	static_assert(rgfxLastLineIsItsBlocks(65600 + 1, 81920, 81920), "ends past the line");
+	static_assert(!rgfxLastLineIsItsBlocks(65600 + 1, 65648, 65648), "ends inside the line");
+	static_assert(!rgfxLastLineIsItsBlocks(65600 + 1, 98304, 81920), "a longer block");
+	static_assert(!rgfxLastLineIsItsBlocks(65600 + 1, 0, 81920), "no block");
+	// A long one: its own block's end, not the middle of a longer block.
+	const size_t length = 1000003;
+	void *block = std::malloc(length);
+	CHECK(block != nullptr);
+	if (reinterpret_cast<uintptr_t>(block) % 64 == 0) {
+		CHECK(!rgfxSharesALine(block, length));
+		CHECK(rgfxSharesALine(block, length / 2));
+		CHECK(rgfxSharesALine(static_cast<uint8_t *>(block) + 64, length - 64));
+	}
+	std::free(block);
+}
+
 // The app's memory under a no-copy buffer goes, or changes, after the make: unmapped, protected
 // from reading, or other memory mapped at its address, while the shadow syncs both ways. Each sync
 // goes on with the pages of the make, as Metal's kernel side holds them; a sync at the app's
@@ -7499,12 +7727,20 @@ void test_argument_layout_queries()
 	CHECK(ser.argumentLayoutOfDescriptors(d, 2, 0x10000, 4096) == kRgfxNoAnswer);
 	asker.answers = false;
 	CHECK(ser.argumentLayoutOfDescriptors(d, 2, 0x10000, 4096) == kRgfxNoAnswer);
-	// Larger than the control ring takes: not asked.
+	// Larger than the control ring takes: asked as any (RgfxKextMessage finds it a block). Longer than
+	// any message may be: not asked.
+	asker.answers = true;
+	asker.answerType = RGFX_EVT_COMPLETE;
+	asker.status = RGFX_STATUS_OK;
 	std::vector<RgfxArgumentDescriptor> many(ring.dataSize / sizeof(RgfxArgumentDescriptor));
 	const int calls = asker.calls;
 	CHECK(ser.argumentLayoutOfDescriptors(many.data(), static_cast<uint32_t>(many.size()), 0x10000,
+	                                      4096) == RGFX_STATUS_OK);
+	CHECK(asker.calls == calls + 1);
+	many.resize(RGFX_MESSAGE_IN_BLOCK_MAX / sizeof(RgfxArgumentDescriptor) + 1);
+	CHECK(ser.argumentLayoutOfDescriptors(many.data(), static_cast<uint32_t>(many.size()), 0x10000,
 	                                      4096) == kRgfxNoAnswer);
-	CHECK(asker.calls == calls);
+	CHECK(asker.calls == calls + 1);
 }
 
 // A layout answer parses into its tree, and an index lands where Metal's encoder puts it: in
@@ -8853,6 +9089,7 @@ int main(int argc, char **argv)
 	test_render_pass_sample_positions();
 	test_render_pass_visibility();
 	test_forwarded_lifecycle();
+	test_messages_too_large_for_the_ring_go_in_a_block();
 	test_held_destroys();
 	test_give_backs_wait_for_the_buffers_committed_before();
 	test_the_context_s_end_runs_the_give_backs_held();
@@ -8871,6 +9108,7 @@ int main(int argc, char **argv)
 	test_function_pointer_messages();
 	test_memory_shadow();
 	test_memory_shadow_holds_the_app_s_pages();
+	test_memory_that_shares_a_line();
 	test_argument_layout_queries();
 	test_argument_layout_parse();
 	rgfxSlabTests();

@@ -2,8 +2,10 @@
  * RgfxMemoryShadow: the GPU's copy of app memory a no-copy buffer wraps
  * (`newBufferWithBytesNoCopy:length:options:deallocator:` over memory outside the device
  * region that the host does not use in place: read-only Managed memory, a Managed buffer's where
- * the device makes no Managed buffer over a Shared one, or memory the kext or the host makes no
- * pages block of, read-only memory among it where the kext makes no read-only blocks). The buffer lies over a range of a slab of its own
+ * the device makes no Managed buffer over a Shared one, memory the kext or the host makes no
+ * pages block of, read-only memory among it where the kext makes no read-only blocks, or writable
+ * memory that shares a line with other bytes of the program's, rgfxSharesALine). The buffer lies
+ * over a range of a slab of its own
  * (RgfxSlabs.hpp, RgfxBuffer.h), the block here, and `contents` stays the app's pointer, as
  * Metal's does.
  *
@@ -34,7 +36,8 @@
  *
  * The buffers of a queue complete in its order, but a buffer of one queue that waited by an event
  * for another's may be taken first, and the app then reads what the other wrote: so its completion
- * writes back the shadows of every buffer in flight (rgfxShadowsWriteBackInFlight). A write-back
+ * writes back the shadows of every buffer in flight (rgfxShadowsWriteBackInFlight), and so does a
+ * shared event as its value rises, before the program can see it (RgfxSharedEvent.mm). A write-back
  * twice, or of a block the GPU still writes, does no harm: each moves what changed since the last.
  *
  * Memory the process maps read-only is never written back, and keeps no agreed copy: each
@@ -43,9 +46,15 @@
  * read-only memory.
  *
  * Left as Metal's differs: a GPU write shows in the memory once the completion of its command
- * buffer is taken, not as it runs (a CPU waiting on a shared event the buffer signals sees the
- * bytes as of the last completion taken); a GPU write to read-only memory shows to the work of
- * its command buffer and of those in flight with it until the next commit that uses the block.
+ * buffer is taken, or a shared event's value rises, not as it runs (a CPU that polls a word the GPU
+ * writes in the middle of a command buffer sees the memory without what it wrote before, and must
+ * not free it on that word); a GPU write to read-only memory shows to the work of
+ * its command buffer and of those in flight with it until the next commit that uses the block;
+ * and a GPU write through one buffer shows through another over the same bytes only to command
+ * buffers committed once its own completed, as each buffer has a block of its own, where Metal's
+ * two lie in the same pages. Counted (`stale`) where a shadow may write such bytes: at the make of
+ * a writable buffer over them and at a commit that uses another shadow of them. An older buffer in
+ * place over them is not looked for.
  *
  * Counted (RgfxMemoryShadow.cpp): the commits that sync in a shadow of each kind, writable and
  * read-only, the bytes the syncs went through and their time, and the completions that write
@@ -73,6 +82,35 @@
 #include <new>
 #include <vector>
 
+/// The line of memory a GPU may put back whole for a write of a part of it. **Measured** by
+/// metal2vulkan-runtime's `tests::line_bytes`: an Iris Xe (Mesa 26.2.6) does so for every kind of
+/// write, a UHD 630 under Windows for a shader's stores; four other GPUs, AMD and NVIDIA ones among
+/// them, for none.
+constexpr size_t kRgfxWrittenLine = 64;
+
+/// The longest no-copy buffer whose bytes past its end in its last line are taken for another's
+/// wherever they lie (rgfxSharesALine), as its copy costs less than wiring and importing its pages.
+constexpr size_t kRgfxSmallNoCopy = 64 << 10;
+
+/// Whether a GPU's writes to [memory, memory + length) can put back bytes outside it: whether its
+/// first or its last line of kRgfxWrittenLine holds bytes that are not its own. What the CPU stores
+/// into those while the GPU works, as another thread that takes the next malloc block and writes
+/// an object there does, is then replaced by what they held before: a guest's program found
+/// malloc's own word of a free block where its new object's first word was. So writable memory of
+/// that kind takes a shadow, whose block shares no line, and each write-back stores the memory's
+/// own bytes alone. The bytes past the end of a buffer longer than kRgfxSmallNoCopy are its own
+/// where they are the rest of a malloc block made for its length.
+bool rgfxSharesALine(const void *memory, size_t length);
+
+/// Whether the bytes past `length` in the last line of a buffer at a line's start are the rest of a
+/// malloc block made for its length: `held` is malloc_size of its first byte, 0 where malloc knows
+/// no block that starts there, and `made` the size malloc gives a block asked for of `length`.
+constexpr bool rgfxLastLineIsItsBlocks(size_t length, size_t held, size_t made)
+{
+	const size_t lines = (length + kRgfxWrittenLine - 1) / kRgfxWrittenLine * kRgfxWrittenLine;
+	return held == made && held >= lines;
+}
+
 /// What the process's shadows' syncs did (RgfxMemoryShadow.cpp), by kind: kWritable, the
 /// shadows of memory the process maps writable, which merge both ways, and kReadOnly, those of
 /// read-only memory, which a commit writes whole.
@@ -87,6 +125,13 @@ struct RgfxShadowCounts {
 	uint64_t ns[kKinds];
 	// Completions that wrote back a writable shadow.
 	uint64_t writeBacks;
+	// The shadows made as their memory shares a line (rgfxSharesALine), and their bytes: those of
+	// up to kRgfxSmallNoCopy, and the longer ones.
+	uint64_t lines[2];
+	uint64_t lineBytes[2];
+	// Buffers made over bytes, and commits that use a shadow of bytes, that a command buffer in
+	// flight may write through another shadow: what it writes does not show there.
+	uint64_t stale;
 };
 
 /// Adds `delta` to the process's counts; logs the totals within a minute.
@@ -143,7 +188,8 @@ public:
 	/// be allocated. The app's own mapping is read here alone. `syncsAtCommits`: syncsAtCommits().
 	RgfxMemoryShadow(const void *memory, void *block, size_t length, bool writable,
 	                 bool syncsAtCommits = true)
-	    : m_pages(memory, length, writable), m_memory(m_pages.bytes()),
+	    : m_app(reinterpret_cast<uintptr_t>(memory)), m_pages(memory, length, writable),
+	      m_memory(m_pages.bytes()),
 	      m_block(static_cast<uint8_t *>(block)), m_length(length), m_writable(writable),
 	      m_syncsAtCommits(syncsAtCommits),
 	      m_agreed(writable ? new (std::nothrow) uint8_t[length == 0 ? 1 : length] : nullptr)
@@ -162,6 +208,17 @@ public:
 	bool ok() const { return !m_writable || m_agreed != nullptr; }
 	size_t length() const { return m_length; }
 	bool writable() const { return m_writable; }
+	/// Whether it is of any of the program's `bytes` bytes at `memory`.
+	bool of(const void *memory, size_t bytes) const
+	{
+		const uintptr_t at = reinterpret_cast<uintptr_t>(memory);
+		return at < m_app + m_length && m_app < at + bytes;
+	}
+	/// Whether it is of any bytes `other` is of.
+	bool overlaps(const RgfxMemoryShadow &other) const
+	{
+		return other.m_app < m_app + m_length && m_app < other.m_app + other.m_length;
+	}
 	/// Whether the command buffers that use the buffer sync it: not where the GPU reads a copy of
 	/// the host's that takes the block's bytes at the make and at a didModifyRange: alone.
 	bool syncsAtCommits() const { return m_syncsAtCommits; }
@@ -304,6 +361,7 @@ private:
 	}
 
 	std::mutex m_lock;
+	const uintptr_t m_app; // the app's address of the memory
 	RgfxHeldPages m_pages;
 	uint8_t *m_memory; // m_pages' bytes, never the app's address where they are held
 	uint8_t *m_block;
@@ -332,6 +390,20 @@ struct RgfxShadowsInFlight {
 		return *a;
 	}
 };
+
+/// Whether a command buffer in flight may write any of the `length` bytes at `memory` through a
+/// shadow. Without a lock where none writes one.
+inline bool rgfxShadowsWriteInFlight(const void *memory, size_t length)
+{
+	RgfxShadowsInFlight &inFlight = RgfxShadowsInFlight::all();
+	if (!inFlight.any.load(std::memory_order_acquire))
+		return false;
+	std::lock_guard<std::mutex> g(inFlight.lock);
+	return std::any_of(inFlight.writes.begin(), inFlight.writes.end(),
+	                   [&](const std::shared_ptr<RgfxMemoryShadow> &shadow) {
+		                   return shadow->of(memory, length);
+	                   });
+}
 
 /// Lets go of `writes`, those rgfxShadowsSyncIn answered, written back or not.
 inline void rgfxShadowsLetGo(std::vector<std::shared_ptr<RgfxMemoryShadow>> &writes)
@@ -407,9 +479,24 @@ inline std::vector<std::shared_ptr<RgfxMemoryShadow>> rgfxShadowsSyncIn(
 			writes.push_back(uses[i].shadow);
 		i = j;
 	}
+	RgfxShadowsInFlight &inFlight = RgfxShadowsInFlight::all();
+	const auto writesUnder = [&uses](const std::vector<std::shared_ptr<RgfxMemoryShadow>> &by) {
+		for (const std::shared_ptr<RgfxMemoryShadow> &w : by) {
+			for (const RgfxShadowUse &use : uses) {
+				if (w != use.shadow && w->writable() && w->overlaps(*use.shadow))
+					return true;
+			}
+		}
+		return false;
+	};
+	bool stale = writesUnder(writes);
+	if (!stale && inFlight.any.load(std::memory_order_acquire)) {
+		std::lock_guard<std::mutex> g(inFlight.lock);
+		stale = writesUnder(inFlight.writes);
+	}
+	delta.stale = stale ? 1 : 0;
 	rgfxShadowsNote(delta);
 	if (!writes.empty()) {
-		RgfxShadowsInFlight &inFlight = RgfxShadowsInFlight::all();
 		std::lock_guard<std::mutex> g(inFlight.lock);
 		for (const std::shared_ptr<RgfxMemoryShadow> &shadow : writes) {
 			if (shadow->writable())
