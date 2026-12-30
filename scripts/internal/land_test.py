@@ -92,7 +92,7 @@ class Origin(unittest.TestCase):
         with open(lock) as f:
             return land.taken(f)
 
-    def land(self, *words, legs=None, windows=lambda *_: 0):
+    def land(self, *words, legs=None, windows=lambda *_: 0, at_rest=lambda *_: 0):
         """The exit code of land.py; self.runs has the legs of each of its rounds, self.said what it printed. LEGS
         stands in for each leg instead, where a test is about which of them a round runs."""
         self.runs, self.tidied, said = [], [], io.StringIO()
@@ -108,6 +108,7 @@ class Origin(unittest.TestCase):
                    mock.patch.object(land.Landing, *(("run_leg", legs) if legs else ("run", run))),
                    mock.patch.object(land, "machines", lambda repo: None),
                    mock.patch.object(land, "ci_is_red", lambda url: self.red_run), mock.patch.object(land, "windows", windows),
+                   mock.patch.object(land, "at_rest", at_rest),
                    mock.patch.object(sys, "argv", ["land.py", *words])]
         at = os.getcwd()
         os.chdir(self.main)
@@ -822,6 +823,65 @@ class Behind(Origin):
         self.assertEqual(self.next("--behind", "0123456789ab=nothing there"), 2)
 
 
+class AtRest(Origin):
+    """The tests that run one at a time from a card's lowest clock, on an empty machine, behind the push."""
+
+    NAMED = ("config", "--add", "land.atrest", "node=n0 gpu=1002:1900")
+
+    def red(self, main, out, url):
+        land.log_of(out, land.AT_REST).write_text("     FAIL [   0.138s] (1/2) reims-vgpu tests::the_clear\n")
+        return 1
+
+    def test_the_push_does_not_wait_and_the_next_one_is_told_of_a_red(self):
+        self.git(*self.NAMED)
+        origin = lambda: self.git("ls-remote", self.origin, "development")[:12]
+        pushed = []
+
+        def red(*how):
+            pushed.append(origin() == self.git("rev-parse", "change")[:12])
+            return self.red(*how)
+
+        self.assertEqual(self.land("--push", "change", at_rest=red), 4)
+        self.assertEqual(pushed, [True])
+        self.assertNotIn("tests-at-rest", self.runs[0])
+        self.assertIn("tests::the_clear", self.said)
+        tip = origin()
+        self.commit("the next", {LIBRARY: "// next\n"})
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as refused:
+            self.land("--push", "change")
+        self.assertIn(f"--behind {tip}=WHY", refused.getvalue())
+        self.assertIn("the tests from the clock at rest behind", self.said)
+        self.assertEqual(self.land("--push", "--behind", f"{tip}=a lane mends it", "change"), 0)
+        self.assertEqual(land.behind(self.main), [])
+
+    def test_none_is_owed_where_no_machine_is_named_or_it_is_left_out(self):
+        self.assertEqual(self.land("--push", "change", at_rest=self.red), 0)
+        self.assertIn("tests-at-rest: NOT RUN", self.said)
+        self.git(*self.NAMED)
+        self.commit("the next", {LIBRARY: "// next\n"})
+        self.assertEqual(self.land("--push", "--skip", "tests-at-rest=no code of its", "change", at_rest=self.red), 0)
+
+    def test_the_red_tests_of_the_card_end_the_log(self):
+        self.git(*self.NAMED)
+        out = self.main / "target/land/one"
+        self.commit("one", {LIBRARY: "// one\n", "scripts/internal/test-archive.sh": """
+echo "$@"; mkdir -p "$OUT"; echo '     FAIL [   0.138s] (1/2) reims-vgpu tests::the_clear' > "$OUT/1-a.log"; exit 1\n"""})
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        self.git("worktree", "add", "-q", "--detach", str(out / "tree"))
+        (out / "tree/scripts/internal/test-archive.sh").write_text("#!/bin/bash" + (
+            out / "tree/scripts/internal/test-archive.sh").read_text())
+        (out / "tree/scripts/internal/test-archive.sh").chmod(0o755)
+        self.assertEqual(land.at_rest(self.main, out, self.origin), 1)
+        self.assertRegex(land.log_of(out, land.AT_REST).read_text(), r"--alone 1002:1900/n0\n +FAIL .* tests::the_clear\n$")
+
+    def test_a_change_of_a_crate_that_makes_a_device_asks_for_them(self):
+        asked = lambda path: any(pattern.search(path) and land.AT_REST in legs for pattern, legs in land.RULES)
+        for path in "crates/reims-vgpu/src/graphics/decode/draw.rs", "crates/reims-vgpu-vulkan/src/gpu.rs", "Cargo.toml":
+            self.assertTrue(asked(path), path)
+        for path in "crates/reims-vgpu-video/src/codec.rs", "crates/reims-vgpu-window/src/lib.rs", "docs/lessons.md":
+            self.assertFalse(asked(path), path)
+
+
 class Scripts(Origin):
     def test_the_docs_leg_runs_what_githubs_job_does(self):
         job = (HERE.parents[1] / ".github/workflows/ci.yml").read_text().partition("\n  linux-doc:\n")[2]
@@ -845,7 +905,7 @@ class Scripts(Origin):
         for name in ("land.py", "land_test.py", "dispatch.sh", "hold.py", "without-card.sh", "tidy_disk.py", "tidy_disk_test.py",
                      "keep_qemu.py", "keep_qemu_test.py",
                      "dev-env.sh", "dev_env_test.py", "mini-base.sh", "mini_base_test.py", "windows-tests.sh",
-                     "windows_tests_test.py", "windows-gpu-job.sh", "test-archive.sh", "test_archive_test.py"):
+                     "windows_tests_test.py", "windows-gpu-job.sh", "test-archive.sh", "at-rest.sh", "test_archive_test.py"):
             with self.subTest(name):
                 base = self.git("rev-parse", "HEAD")
                 self.commit(name, {f"scripts/internal/{name}": f"# {name}\n"})
@@ -1056,6 +1116,16 @@ class Here(unittest.TestCase):
         second.join(30)
         self.assertEqual((first_codes, second_codes), ([0], [0]))
         self.assertEqual((self.root / "runs").read_text(), "ran\n")
+
+    def test_a_red_from_the_clock_at_rest_is_one_at_once(self):
+        """Such a test ran by itself already: one that fails in half its runs would pass the next."""
+        landing, card, log = self.landing(), self.root / "card.log", self.root / "all.log"
+        landing.alone = mock.Mock(return_value=True)
+        log.write_text(f"FAIL 1002:1900/a (exit 100): 1 failed, log {card}\n")
+        said = "test-archive: run 0123, workspace a-w1\n"
+        for more, green in ("", True), ("test-archive: one at a time, from the card's lowest clock\n", False):
+            card.write_text(said + more)
+            self.assertIs(landing.cards_alone("tests-gpus", land.LEGS["tests-gpus"], log), green)
 
     def test_a_test_that_a_signal_ended_is_not_run_alone(self):
         landing, log = self.landing(), self.root / "card.log"

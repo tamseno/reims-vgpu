@@ -188,6 +188,7 @@ counts! {
     "rt-translations-loaded" translations_loaded;
     "rt-translation-ns" translation_nanos;
     "rt-cache-lookup-ns" cache_lookup_nanos;
+    "rt-pipeline-cache-part-read-ns" pipeline_cache_part_read_nanos;
     "rt-pipelines-created" pipelines_created;
     "rt-pipeline-creation-ns" pipeline_creation_nanos;
     "rt-pipeline-cache-hits" pipeline_cache_hits;
@@ -266,6 +267,7 @@ counts! {
     "rt-shared-remade-after-frees" shared_remade_after_frees;
     "rt-shared-long-reuses" shared_long_reuses;
     "rt-private-remade-after-frees" private_remade_after_frees;
+    "rt-shared-long-reuses" shared_long_reuses;
     "rt-submit-barriers" submit_barriers;
     "rt-managed-over-releases" managed_over_releases;
     "rt-managed-over-release-copies" managed_over_release_copies;
@@ -346,6 +348,7 @@ counts! {
     "rt-rows-content-ns-most" rows_content_max_nanos;
     "rt-pipeline-creation-max-ns" pipeline_creation_max_nanos;
     "rt-cache-lookup-max-ns" cache_lookup_max_nanos;
+    "rt-pipeline-cache-part-read-max-ns" pipeline_cache_part_read_max_nanos;
     "rt-imports-held-most" imports_held_max;
     "rt-imports-held-bytes-most" imports_held_bytes_max;
 }
@@ -749,7 +752,7 @@ fn folded_counts(m: &rt::Metrics) -> Vec<Figure> {
     let mut all: Vec<Figure> = over.collect();
     all.extend(unkept_kind_counts(m).map(measure));
     all.extend(one_field_counts(m));
-    // Shared takes that called vkAllocateMemory on the caller, separately from reuses.
+    // The takes of Shared memory that had to allocate on the calling thread.
     let takes = &m.shared_take_allocations;
     all.push(measure(("rt-shared-take-allocations", takes.count)));
     all.push(measure(("rt-shared-take-allocation-bytes", takes.bytes)));

@@ -56,7 +56,9 @@
 //!   an attachment, a blit's or a synchronize's), or a view of one, notes the bytes of the buffer
 //!   it lies over (`RtTexture::over`), and every byte of the buffer where it is rt's texture over
 //!   both planes of a surface (`RtTexture::is_two_plane`), whose bytes it names plane 0's of, or
-//!   where it lies over none of them. A use of a Managed buffer with a device copy, or of a
+//!   where it lies over none of them. A blit's copy out of a part of a texture that lies in a
+//!   copy whose GPU writes are dropped, its image in place, notes the part's rows alone
+//!   (`super::blit`'s `note_blit_rows`). A use of a Managed buffer with a device copy, or of a
 //!   texture over one, notes the ranges named to it and not yet taken alone, but a synchronize
 //!   ("Named to a device copy"). Metal asks no more: a command buffer's work reaches the
 //!   resources its encoders set and those they declare, `useResource:` for a resource reached
@@ -68,12 +70,10 @@
 //!   length as the buffer's. Ranges join where their 4 KiB chunks overlap or touch, keeping up
 //!   to [`MAX_RANGES`] runs each for reads and writes. A read of a copy whose writes are
 //!   dropped can also keep a longer series of equally spaced rows ([`ReadRows`]). A sync
-//!   visits those chunks alone
-//!   ("Compared a chunk at a time"). Every other use syncs the whole of the copy: a
-//!   heap over the copy, whose resources its work may reach through their addresses; a texture
-//!   over a heap in it, or over a buffer that went; a range apart from [`MAX_RANGES`] others
-//!   which do not form such a series; and
-//!   an escaped copy (below). A copy of pages whose GPU writes are dropped is written whole,
+//!   visits those chunks alone ("Compared a chunk at a time"). Every other use syncs the whole of
+//!   the copy: a heap over the copy, whose resources its work may reach through their addresses; a
+//!   texture over a heap in it, or over a buffer that went; a range apart from [`MAX_RANGES`]
+//!   others with which it forms no such series; and an escaped copy (below). A copy of pages whose GPU writes are dropped is written whole,
 //!   whatever its uses reach, at a commit whose uses can write it as rt finds ("Refined by what
 //!   rt's recorded commands actually write"), at each sync while such a command buffer is in
 //!   flight and at the first after ("Writes dropped"), and one of unchanging pages whole again
@@ -251,12 +251,15 @@
 //! ([`SYNC_NS_CODE`]); by kind ([`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`]), the commits that
 //! use a copy, the bytes the syncs went through (the writable copies' compared, the read-only
 //! ones' written, the unchanging ones' written again), and their nanoseconds, of which the
-//! writable copies' completions' part ([`MERGE_NS_CODE`]); the most KiB the live copies' blocks
+//! writable copies' completions' part ([`MERGE_NS_CODE`]); the copies out of textures over a
+//! read-only copy that sync their rows alone ([`TEXTURE_ROWS_CODE`]), and the bytes that a long
+//! series of rows left unsynced ([`ROWS_SAVED_BYTES_CODE`]); the most KiB the live copies' blocks
 //! and their bases held at once ([`LIVE_MOST_KIB_CODE`], [`BASE_MOST_KIB_CODE`]); as each copy of
-//! pages whose writes are dropped is made, its KiB, by whether the pages are unchanging and how
-//! their process maps them ([`UNCHANGING_KIB_CODE`], [`UNCHANGING_COW_KIB_CODE`],
-//! [`READ_ONLY_KIB_CODE`]); and the escaped copies the commits declared to rt
-//! ([`DECLARATIONS_CODE`]), with the commits that declared one ([`DECLARING_COMMITS_CODE`]).
+//! pages whose writes are dropped is made, it and its KiB, by whether the pages are unchanging and
+//! how their process maps them ([`MADE_READ_ONLY_CODE`], [`UNCHANGING_KIB_CODE`],
+//! [`UNCHANGING_COW_KIB_CODE`], [`READ_ONLY_KIB_CODE`]); and the escaped copies the commits
+//! declared to rt ([`DECLARATIONS_CODE`]), with the commits that declared one
+//! ([`DECLARING_COMMITS_CODE`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::iter::Peekable;
@@ -333,6 +336,16 @@ pub const NS_CODES: [&str; KINDS] = [
     "rt-copied-unchanging-sync-ns",
 ];
 
+/// The code whose count is the copies out of a part of a texture over a read-only copy whose rows
+/// alone the commit syncs, as the texture lies in the copy in place (`super::blit`'s
+/// `note_blit_rows`; the module's docs, "Synced for the command buffers that use it").
+pub const TEXTURE_ROWS_CODE: &str = "rt-copied-read-only-texture-regions";
+
+/// The code whose count is the bytes of read-only copies that the commits left as they were, their
+/// uses reading a longer series of rows than [`MAX_RANGES`] ([`ReadRows`]): the copy's length less
+/// what the sync wrote, once a sync.
+pub const ROWS_SAVED_BYTES_CODE: &str = "rt-copied-read-only-row-saved-bytes";
+
 /// The code whose count is the uses of a tiled texture over a copy that synced none of its bytes,
 /// as the texture owed no take ([`TiledOver`]), each once a command buffer.
 pub const TILED_KEPT_CODE: &str = "rt-copied-tiled-uses-kept";
@@ -351,6 +364,18 @@ pub const UNCHANGING_COW_KIB_CODE: &str = "rt-copied-unchanging-cow-kib";
 /// The code whose count is the KiB of the copies made of pages whose GPU writes are dropped and
 /// which may change ([`import`], [`Kind::Drops`]).
 pub const READ_ONLY_KIB_CODE: &str = "rt-copied-read-only-kib";
+
+/// The codes whose counts are the copies made of pages whose GPU writes are dropped, by what their
+/// KiB are counted by: of pages that may change ([`READ_ONLY_KIB_CODE`]), of unchanging pages
+/// with no write in their maximum protection ([`UNCHANGING_KIB_CODE`]), and of unchanging pages
+/// mapped private and copy-on-write ([`UNCHANGING_COW_KIB_CODE`]). Each such copy counts under
+/// one of the three, once, and they sum to `super::buffer`'s
+/// [`IMPORTS_READ_ONLY`](super::buffer::IMPORTS_READ_ONLY).
+pub const MADE_READ_ONLY_CODE: &str = "rt-imports-read-only-mutable";
+/// See [`MADE_READ_ONLY_CODE`].
+pub const MADE_UNCHANGING_CODE: &str = "rt-imports-read-only-unchanging";
+/// See [`MADE_READ_ONLY_CODE`].
+pub const MADE_UNCHANGING_COW_CODE: &str = "rt-imports-read-only-unchanging-cow";
 
 /// The code whose count is the render passes with an attachment over a copy whose writes are
 /// dropped ([`store_outs`]): the 5300M and the UHD 630 complete such a pass, its store dropped
@@ -694,24 +719,19 @@ fn register_copied(
     kind: Kind,
     release: NoCopyDeallocator,
 ) -> Result<rt::Block, Uncopied> {
-    // The three import counts partition IMPORTS_READ_ONLY. Counts of the bytes read
-    // again at commits, including zero for an unchanged texture, are independent.
-    let code = match kind {
+    let codes = match kind {
         Kind::Merges => None,
-        Kind::Drops => Some((READ_ONLY_KIB_CODE, "rt-imports-read-only-mutable")),
+        Kind::Drops => Some((MADE_READ_ONLY_CODE, READ_ONLY_KIB_CODE)),
         Kind::Unchanging {
             copy_on_write: false,
-        } => Some((UNCHANGING_KIB_CODE, "rt-imports-read-only-unchanging")),
+        } => Some((MADE_UNCHANGING_CODE, UNCHANGING_KIB_CODE)),
         Kind::Unchanging {
             copy_on_write: true,
-        } => Some((
-            UNCHANGING_COW_KIB_CODE,
-            "rt-imports-read-only-unchanging-cow",
-        )),
+        } => Some((MADE_UNCHANGING_COW_CODE, UNCHANGING_COW_KIB_CODE)),
     };
-    if let Some((code, imports)) = code {
-        crate::answer::count_measure(imports);
-        crate::answer::count_measure_by(code, len.div_ceil(1024));
+    if let Some((made, kib)) = codes {
+        crate::answer::count_measure(made);
+        crate::answer::count_measure_by(kib, len.div_ceil(1024));
     }
     *copied.release.lock() = Some(release);
     let copied = Arc::new(copied);
@@ -1633,10 +1653,8 @@ fn sync_in(copies: &[CopyUse], commit: bool) -> Result<(), NoBase> {
         let copied_in = u.copied.copy_in_use(chunks, writes);
         tally.note(&u.copied, copied_in, (&clock, at));
         if matches!(u.reads, Ranges::Rows(_)) && copied_in.1 < u.copied.len.to_u64() {
-            crate::answer::count_measure_by(
-                "rt-copied-read-only-row-saved-bytes",
-                u.copied.len.to_u64() - copied_in.1,
-            );
+            let kept = u.copied.len.to_u64() - copied_in.1;
+            crate::answer::count_measure_by(ROWS_SAVED_BYTES_CODE, kept);
         }
     }
     tally.count(commit);
