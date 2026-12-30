@@ -11,6 +11,8 @@ mod exit;
 #[cfg(test)]
 mod hidden_window;
 mod hints;
+#[cfg(target_arch = "x86_64")]
+mod import;
 mod lease;
 mod thread_times;
 mod threads;
@@ -28,6 +30,8 @@ pub(crate) use app_data::cache_directory;
 pub(crate) use exit::{threads_ended, write_stderr};
 #[cfg(test)]
 pub(crate) use hidden_window::HiddenWindow;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use import::prepare_import;
 pub(crate) use thread_times::{thread_cpu_ns, thread_times};
 #[cfg(test)]
 pub(crate) use vm::allocate_aliasable;

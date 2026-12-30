@@ -2290,6 +2290,15 @@ fn by_pointer(
     then: &Then,
     held: Held,
 ) -> Option<(rt::Block, u64)> {
+    // Resolve soft faults of a large new view while the guest can run.
+    // SAFETY: a pages view maps the readable guest RAM section. Its release
+    // cannot run before this call returns and the readers have joined.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if codes.made == "rt-imports-pages-view"
+        && unsafe { crate::os::prepare_import(HostPtr::from_ptr(at.as_ptr()), len.to_usize()) }
+    {
+        crate::answer::count_measure("rt-views-read-before-hold");
+    }
     // Windows' kernel writes the first byte of each page back as it found it, so the guest, whose
     // memory it may be, is held meanwhile. Where it cannot be, the pages go to rt as a copy.
     #[cfg(windows)]

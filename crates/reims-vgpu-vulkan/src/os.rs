@@ -71,6 +71,8 @@ use windows as host_os;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use host_os::prepare_import;
 /// Whether the system ended every thread of the process but this one, at its exit, and what one
 /// writes on stderr then (`os/windows/exit.rs`).
 #[cfg(windows)]
