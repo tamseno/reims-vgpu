@@ -509,10 +509,16 @@ fn serve(started: bool) {
         #[cfg(target_os = "linux")]
         {
             crate::sdl::shell::settle();
-            if super::super::fingers_lifted() {
+            if let Some(after) = super::super::fingers_lifted() {
                 // SAFETY: SDL's clock.
-                crate::sdl::shell::fingers_lifted(unsafe { SDL_GetTicksNS() });
+                crate::sdl::shell::fingers_lifted(unsafe { SDL_GetTicksNS() }, after);
             }
+            for told in super::super::gestures_told() {
+                // SAFETY: SDL's clock.
+                crate::sdl::shell::gesture_told(told, unsafe { SDL_GetTicksNS() });
+            }
+            // SAFETY: SDL's clock.
+            crate::sdl::shell::rested(unsafe { SDL_GetTicksNS() });
         }
     }
 }

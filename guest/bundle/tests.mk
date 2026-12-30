@@ -62,6 +62,10 @@
 #   make encode-probe
 #                   what the hot encoder calls cost the calling thread, in ns a call
 #                   (tools/encode_probe.m), build/encode_probe-x86_64; ARCH=arm64 likewise.
+#   make residency-probe
+#                   what a kernel reads and writes through a residency set alone
+#                   (tools/residency_probe.m), build/residency_probe-x86_64; ARCH=arm64 likewise,
+#                   which a guest that makes residency sets needs.
 #   make reflection-check
 #                   the stitchable functions' reflection the bundle builds against Metal's own,
 #                   build/reflection_check-x86_64 (ARCH=arm64 likewise) over
@@ -106,12 +110,12 @@ endef
 # --- the serialiser check (x86_64, Rosetta) ----------------------------------
 
 $(SER_TESTBIN): $(CORE_OBJ_ARCH) tests/serializer_tests.cpp tests/slab_tests.cpp \
-	tests/library_stream_tests.cpp tests/function_constants_tests.cpp \
+	tests/heap_home_tests.cpp tests/library_stream_tests.cpp tests/function_constants_tests.cpp \
 	tests/pipeline_awaits_tests.cpp $(HEADERS) $(TESTHEADERS) $(MK)
 	@mkdir -p $(@D)
 	$(CXX) -arch $(ARCH) $(CXXFLAGS) -I tests $(CORE_OBJ_ARCH) tests/serializer_tests.cpp \
-		tests/slab_tests.cpp tests/library_stream_tests.cpp tests/function_constants_tests.cpp \
-		tests/pipeline_awaits_tests.cpp -o $@
+		tests/slab_tests.cpp tests/heap_home_tests.cpp tests/library_stream_tests.cpp \
+		tests/function_constants_tests.cpp tests/pipeline_awaits_tests.cpp -o $@
 
 # --- the Metal-shell wrapper/routing check (x86_64, Rosetta) -----------------
 # The NSObject wrappers + serialiser core + the routing test; no device shell. Built from the
@@ -412,6 +416,7 @@ $(eval $(call TOOL,managed-loop,tools/managed_loop.mm,Foundation Metal))
 $(eval $(call TOOL,shtex-probe,tools/shtex_probe.m,Foundation Metal IOSurface))
 $(eval $(call TOOL,icb-probe,tools/icb_probe.m,Foundation Metal IOSurface))
 $(eval $(call TOOL,encode-probe,tools/encode_probe.m,Foundation Metal))
+$(eval $(call TOOL,residency-probe,tools/residency_probe.m,Foundation Metal,15.0))
 # Built for macOS 11, the oldest guest's.
 $(eval $(call TOOL,refused-probe,tools/refused_probe.mm,Foundation Metal,11.0))
 $(eval $(call TOOL,encoder-list,tools/encoder_list.m,Foundation CoreMedia CoreVideo VideoToolbox,11.0))

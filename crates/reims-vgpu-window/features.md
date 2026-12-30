@@ -912,11 +912,11 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   nothing to coast, nor does a pointer that left the window before they
   lifted, which ends the gesture. On an X server a touchpad that has not said
   yet that its fingers lift has its gesture ended by a second without a
-  scroll. A sideways gesture moves pages and coasts, but the guest gets it as
-  no gesture, so a page doesn't stretch sideways and a browser doesn't go
-  back. Through XWayland, on an X server's other touchpad drivers and on a
-  Windows without the touchpad's calls the guest's scrolling is the distance
-  alone, Windows' own coasting included (docs/known-issues.md; design.md,
+  scroll. A sideways gesture that the guest's trackpad doesn't take (below)
+  moves pages and coasts, but the guest gets it as no gesture, so a page
+  doesn't stretch sideways and a browser doesn't go back. Through XWayland, on
+  an X server's other touchpad drivers and on a Windows without the touchpad's
+  calls the guest's scrolling is the distance alone, Windows' own coasting included (docs/known-issues.md; design.md,
   "Scrolling", has each host's source). On an X server this is read from the
   code: no touchpad has been tried there.
   `test: native::linux::fingers::the_fingers_lift_once_all_they_scrolled_has_stopped`,
@@ -963,12 +963,50 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   `test: native::sdl_thread::input::the_shell_s_gestures_follow_the_shell_s_keys`, `manual` (an
   x86-64 guest on a Windows host: three fingers up open Mission Control, and Task View after the
   release chord)
+- Under Wayland, where the compositor passes on a swipe of three fingers or four, one that begins over
+  the image is as many on the guest's trackpad, while the guest gets the shell's keys, for Mission
+  Control and spaces. It lifts them with the host's, or as the window loses the keyboard or gives the
+  shell's keys back. On GNOME, whose shell acts on such swipes over any window, the window doesn't ask
+  for them. A finger more or less ends the gesture under way, of two fingers too, before the next one
+  begins. No real touchpad has been tried, nor which desktops pass swipes on.
+  `test: native::sdl_thread::input::a_swipe_is_as_many_fingers_on_the_guest_s_trackpad`,
+  `test: native::sdl_thread::input::a_swipe_that_is_not_the_guest_s_leaves_its_trackpad_alone`,
+  `test: native::sdl_thread::input::a_swipe_ends_with_the_shell_s_keys`,
+  `test: native::sdl_thread::input::a_third_finger_ends_the_gesture_of_two`,
+  `test: native::sdl_thread::input::a_finger_less_ends_the_swipe`,
+  `test: native::linux::fingers::a_swipe_is_told_to_its_end`,
+  `test: native::linux::fingers::a_shell_s_swipes_are_not_asked_for`,
+  `test: native::linux::gestures::gnome_s_swipes_are_its_shell_s`, `manual` (a touchpad on a Linux
+  host)
 - On Linux, under Wayland and on an X server that tells of a touchpad's pinch, one that begins over
   the image is two fingers on the same trackpad of the guest's, as far apart as the host's have come,
-  so apps zoom by it. Scrolling goes to the scroller there as before, as Linux tells how far fingers
-  scroll and not where they are.
+  so apps zoom by it. Under Wayland they turn around each other as far as the host's too.
   `test: native::sdl_thread::input::a_pinch_over_the_image_is_two_fingers_on_the_guest_s_trackpad`,
+  `test: native::sdl_thread::input::a_pinch_that_turns_turns_the_guest_s_fingers`,
+  `test: native::linux::fingers::a_compositor_s_events_are_heard`,
   `test: touch::a_pinch_s_fingers_stay_on_the_trackpad`, `manual` (a touchpad on a Linux host)
+- Under Wayland, where the compositor says that fingers came to rest on the touchpad, they stop what
+  the guest coasts from the last swipe, on its scroller or its trackpad.
+  `test: native::sdl_thread::input::fingers_that_rest_stop_what_the_guest_coasts`,
+  `test: native::linux::fingers::a_compositor_s_events_are_heard`,
+  `test: native::linux::fingers::a_compositor_with_no_hold_is_asked_for_none`, `manual` (a touchpad on
+  a Linux host)
+- On Linux, under Wayland and on an X server whose touchpad is on libinput, a swipe of two fingers that
+  begins over the image and more sideways than up or down is two fingers on that trackpad too, which go
+  as far as the host's until they lift, so a browser follows it back and forward, and the guest coasts
+  by itself. It scrolls nothing beside that, also where the window ends it before the fingers lift, as
+  a question or the loss of the keyboard does. In an arm64 guest, which has no precise scroller, a swipe
+  that begins up or down goes there as well, so pages stretch and coast. In an x86-64 guest that one
+  stays the scroller's, as by the trackpad a slow swipe would scroll half as far. A sideways swipe
+  scrolls as before in a guest with no trackpad, or that has not heard of the touchpad yet. No real
+  touchpad has been tried.
+  `test: native::sdl_thread::input::a_sideways_swipe_is_two_fingers_on_the_guest_s_trackpad_and_no_scroll`,
+  `test: native::sdl_thread::input::a_swipe_s_fingers_go_the_hand_s_way`,
+  `test: native::sdl_thread::input::a_sideways_swipe_scrolls_where_the_guest_can_t_have_its_fingers`,
+  `test: native::sdl_thread::input::a_swipe_the_window_ended_stays_ended_until_the_fingers_lift`,
+  `test: native::sdl_thread::input::no_movement_reaches_both_the_tablet_and_the_trackpad`,
+  `test: native::linux::fingers::a_lift_says_how_long_after_the_last_scroll_it_came`,
+  `test: touch::a_row_s_fingers_go_as_far_as_the_hand`, `manual` (a touchpad on a Linux host)
 - On a Mac, a pinch and a twist that begin over the image are two fingers on the same trackpad, as far
   apart and as far around each other as the Mac's have come, also where the pointer leaves the image.
   Scrolling up and down goes to the guest's tablet as before. The window losing the keyboard lifts them.
@@ -989,8 +1027,8 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   `test: native::macos::view::the_view_takes_the_trackpad_s_events`,
   `test: touch::a_mac_s_finger_is_where_its_trackpad_has_it`, `manual` (a trackpad on a Mac)
 - The guest has that trackpad, and its settings a Trackpad page, only where the
-  host has a touchpad: a precision touchpad on Windows, on Linux one that has scrolled or pinched
-  over the window, and on a Mac one that fingers rested on, pinched or twisted on there.
+  host has a touchpad: a precision touchpad on Windows, on Linux one that has scrolled, pinched
+  or swiped over the window, and on a Mac one that fingers rested on, pinched or twisted on there.
   `test: native::sdl_thread::input::the_guest_hears_once_of_the_host_s_touchpad`,
   `test: reims-vgpu-graphics::device::tests::motion::a_host_s_touchpad_has_the_guest_make_its_trackpad`
 - Where the scroller is not up, a touchpad turns the mouse's wheel one notch

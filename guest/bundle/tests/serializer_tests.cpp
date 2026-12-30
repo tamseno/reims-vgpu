@@ -64,6 +64,7 @@
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
 
 void rgfxSlabTests();
+void rgfxHeapHomeTests();
 void rgfxLibraryStreamTests();
 void rgfxPipelineAwaitsTests();
 void rgfxFunctionConstantsTests();
@@ -8873,6 +8874,7 @@ int main(int argc, char **argv)
 	test_argument_layout_queries();
 	test_argument_layout_parse();
 	rgfxSlabTests();
+	rgfxHeapHomeTests();
 	rgfxLibraryStreamTests();
 	rgfxPipelineAwaitsTests();
 	rgfxFunctionConstantsTests();

@@ -69,6 +69,8 @@ use crate::grab::{self, KeyboardChange};
 use crate::handle::Window;
 use crate::input::ToHost;
 use crate::keys::CAPS_LOCK;
+#[cfg(target_os = "linux")]
+use crate::native::Told;
 
 /// The guest's mode a window is sized for before the guest sets one or the display offers one.
 pub(crate) const DEFAULT_MODE: (u16, u16) = (1920, 1080);
@@ -970,22 +972,65 @@ pub(crate) fn settle() {
     }
 }
 
-/// How long the UI thread may wait at `now`, in ms, while a touchpad's gesture is under way in a
-/// window's guest: none where none is.
+/// How long the UI thread may wait at `now`, in ms, while a touchpad's gesture is under way over a
+/// window, or a finger rests on its guest's trackpad: none where none is.
 #[cfg(target_os = "linux")]
 pub(crate) fn swipe_wait(now: u64) -> Option<i32> {
     each_open(|s| s.input.swipe_wait(now)).into_iter().min()
 }
 
-/// A touchpad's fingers lifted, at `at` in ns: the gesture under way in a window's guest ends.
+/// A touchpad's fingers lifted, `after` so many ms from their last scroll, or, where the window
+/// system does not say, now, at `now` in ns: the gesture under way in a window's guest ends.
 #[cfg(target_os = "linux")]
-pub(crate) fn fingers_lifted(at: u64) {
+pub(crate) fn fingers_lifted(now: u64, after: Option<u32>) {
     let ids = each_open(|s| (!s.closed).then(|| s.window.id()));
     for id in ids {
         with_shell(id, |shell| {
-            shell.input.fingers_lifted(at);
+            let last = shell.input.scrolled_at();
+            let told = last
+                .zip(after)
+                .map(|(at, ms)| at + u64::from(ms) * 1_000_000);
+            shell.input.fingers_lifted(told.unwrap_or(now));
             shell.flush();
         });
+    }
+}
+
+/// What the compositor said of the fingers on the touchpad (`super::os`'s listener), at `now` in ns,
+/// goes to the window it is for: one that says where the pointer is, to that window; the rest of a
+/// swipe to each, as only the one whose swipe it is takes it.
+#[cfg(target_os = "linux")]
+pub(crate) fn gesture_told(told: Told, now: u64) {
+    let over = match told {
+        Told::Rests(over) | Told::Swipe { over, .. } => Some(over),
+        Told::Swiped { .. } | Told::SwipeEnded { .. } => None,
+    };
+    let ids = each_open(|s| {
+        let is_its = over.is_none_or(|over| os::has_surface(s, over));
+        (!s.closed && is_its).then(|| s.window.id())
+    });
+    for id in ids {
+        with_shell(id, |shell| {
+            match told {
+                Told::Rests(_) => shell.input.fingers_rest(now),
+                Told::Swipe { fingers, at, .. } => {
+                    let over = os::pointer_at(shell);
+                    shell.input.swipe_begins(fingers, at, &over);
+                }
+                Told::Swiped { by, at } => shell.input.swiped(by, at),
+                Told::SwipeEnded { at } => shell.input.swipe_ends(at),
+            }
+            shell.flush();
+        });
+    }
+}
+
+/// The finger that stopped what a guest coasted lifts, where it has rested long enough at `now`.
+#[cfg(target_os = "linux")]
+pub(crate) fn rested(now: u64) {
+    let ids = each_open(|s| s.input.swipe_wait(now).map(|_| s.window.id()));
+    for id in ids {
+        with_shell(id, |shell| shell.input.rested(now));
     }
 }
 

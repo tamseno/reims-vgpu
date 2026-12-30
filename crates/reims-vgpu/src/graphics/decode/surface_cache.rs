@@ -232,7 +232,10 @@
 //!   ([`PIECES_THREADS`]), so no frame waits for the driver's allocation of 16 MiB, and a copy
 //!   that finds none idle while one is being made takes that one ([`Spares::take_ahead`]). A copy
 //!   that finds none idle nor being made while fewer than four are kept makes the next itself.
-//!   Nothing makes one after, and none is let go of. A copy that finds none idle once all four are
+//!   Nothing makes one after, and none is let go of. A VM's load makes all four before the guest
+//!   runs, where the device had any as the VM was saved ([`Caches::make_pieces_now`]): the
+//!   guest's first copies would make them at once, and a driver may hold its submissions for the
+//!   whole of each make. It has their pages mapped too ([`Caches::map_pieces`]). A copy that finds none idle once all four are
 //!   kept makes a scratch piece of the length it needs on its own thread, let go of once its copy
 //!   is done. A copy out whose bytes take more than two pieces
 //!   circulates two ([`Rounds`]): it moves its bytes a piece's length at a time, each round
@@ -2283,9 +2286,7 @@ impl<P: Platform> ReleasePace<P> {
         drop(state);
         let spawned = {
             let caches = Arc::clone(caches);
-            crate::singleton::spawn_off_wake_path(RELEASE_PACE_THREAD, move || {
-                ReleasePace::drain(&caches)
-            })
+            crate::singleton::start_waited(RELEASE_PACE_THREAD, move || ReleasePace::drain(&caches))
         };
         let Err(error) = spawned else {
             return;
@@ -10558,6 +10559,37 @@ impl<P: Platform> Caches<P> {
         drop(was);
     }
 
+    /// Whether the staged copies keep any piece: a copy needed one. A VM whose surfaces lie in place
+    /// makes none.
+    pub(crate) fn keeps_pieces(&self) -> bool {
+        self.lock().spares.kept.lock().all > 0
+    }
+
+    /// Makes the staged copies' kept pieces that are not made yet on `device`, on this thread, and
+    /// waits for one being made ahead ([`Spares::make_all`]).
+    pub(crate) fn make_pieces_now(&self, device: &P::Device) {
+        let (spares, timed) = {
+            let state = self.lock();
+            (Arc::clone(&state.spares), Arc::clone(&state.now))
+        };
+        spares.make_all(device, &timed);
+    }
+
+    /// Has the host map the pages of the staged copies' idle kept pieces ([`Buffer::map_pages`]), so
+    /// that no copy's first write to one waits for the driver: for a VM's load, once nothing makes
+    /// memory and before the guest runs.
+    ///
+    /// [`Buffer::map_pages`]: reims_vgpu_vulkan::core::platform::resource::Buffer::map_pages
+    pub(crate) fn map_pieces(&self) {
+        let spares = Arc::clone(&self.lock().spares);
+        let idle: Vec<P::Buffer> = (spares.kept.lock().idle.iter())
+            .map(Handle::clone_ref)
+            .collect();
+        for piece in &idle {
+            piece.map_pages();
+        }
+    }
+
     /// Has the images of large surfaces' shapes made ahead of their asks from now on, each make
     /// under the device's reset `gate` (`images_ahead`): set once, at the device's make, after
     /// [`Self::set_shapes`] and before any cache.
@@ -14564,6 +14596,29 @@ impl<P: Platform> Spares<P> {
         let size = (self.piece, most);
         let job = move || make_ahead::<P>(&kept, &made, &device, size, &timed);
         ahead.maker.submit(0, Box::new(job));
+    }
+
+    /// Makes the kept pieces not yet made on this thread, where they are made ahead, or waits for
+    /// their thread to end making them, at most [`AHEAD_WAIT`] for each. One the platform does not
+    /// make ends it, as there.
+    fn make_all(&self, device: &P::Device, timed: &Now) {
+        let Some(ahead) = &self.ahead else {
+            return;
+        };
+        {
+            let mut kept = self.kept.lock();
+            if kept.ahead {
+                while kept.ahead && !ahead.made.wait_for(&mut kept, AHEAD_WAIT).timed_out() {}
+                return;
+            }
+            if kept.closed || kept.all >= self.most {
+                return;
+            }
+            kept.ahead = true;
+            kept.all += 1;
+        }
+        let size = (self.piece, self.most);
+        make_ahead::<P>(&self.kept, &ahead.made, device, size, timed);
     }
 
     /// The kept piece being made ahead, or an idle one, for a piece of `length` bytes, taken once

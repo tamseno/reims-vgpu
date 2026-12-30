@@ -328,14 +328,13 @@ blocks of 0.085 s. That driver tells macOS a delay of about 2 ms, whatever the h
 macOS the real one needs a driver of ours in the guest, which we don't have yet. We don't know of a
 workaround.
 
-## An Apple silicon VM can have no sound on an M3 with Linux
+## No sound on an M3 with Linux
 
-On an M3 Mac that runs Linux, an Apple silicon VM had no sound and could be very slow
-([issue 426](https://github.com/steelbrain/reims-vgpu/issues/426)). The processor counts time at
-1 GHz there, and macOS is made for the 24 MHz of a Mac. reims-ctl now has macOS count at 24 MHz on
-such a computer. You need to do nothing but update reims-ctl, shut the VM down and start it again. A
-suspended VM needs that too. We tried it on another kind of computer with that rate set, not on an
-M3.
+An M3's processor counts time at 1 GHz under Linux, and macOS is made for the 24 MHz of a Mac. An
+Apple silicon VM used to have no sound there and could be very slow
+([issue 426](https://github.com/steelbrain/reims-vgpu/issues/426)). reims-ctl now has macOS count at
+24 MHz on such a computer. If your VM is from before that, update reims-ctl, shut the VM down and
+start it again: a restart in macOS isn't enough, nor is resuming a suspended VM.
 
 It knows the macOS versions from 14.0 to 27.3.1. On a later one it may not work, and the VM then has
 no sound and can be slow, as before: `reims-ctl start` says so, and a newer reims-vgpu may be able
@@ -796,12 +795,22 @@ when it asks for more. When the guest lets go of some, QEMU gives it back once i
 for 5 seconds. On a computer with integrated graphics, the rest of the guest's graphics memory
 comes from the host's RAM too, and in our tests a VM used up to 2.5 GiB for graphics beyond its own
 RAM. An app that asks for more can take more, so leave your host at least that much beyond what you
-give the VM.
+give the VM. If that would leave your computer less than 2 GB, the VM's start tells you.
 
 The VM's own RAM isn't given back while the VM runs, even when macOS frees it. On a Linux host QEMU
 holds all of it from the start. On a Windows host it takes all of it within seconds of the start, or,
 once only a quarter of the computer's memory is free, what macOS has used so far; on a Mac it holds
 all that macOS has used so far. Shut the VM down to get it back.
+
+## Linux can end a VM when memory runs short
+
+When your programs need more memory than the computer has, Linux ends one of them, and a VM is often
+the largest. The VM then stops as if its power were cut, and what you hadn't saved in it is lost. The
+app says so on the VM's page, and so do `reims-ctl show NAME` and `reims-ctl list`. Close programs
+before you start the VM again, or lower **Memory** in its settings.
+
+reims-ctl asks Linux to end the VM last. Some systems don't follow that, as when systemd-oomd watches
+all of your programs as one group.
 
 ## An app can pause when it asks for a lot of graphics memory at once
 
@@ -1130,14 +1139,22 @@ X11 session whose touchpad uses the libinput driver, the guest also learns when 
 ends, so pages stretch past their edge and spring back, and they coast on when you lift your fingers.
 We haven't tried the X11 part with a real touchpad yet. With another X11 touchpad driver, and where
 the VM's window goes through XWayland, scrolling stops as you lift your fingers, and pages stop at
-their edge. Pinching zooms under Wayland and on an X server that reports it, once you've scrolled or
-pinched over the window since the guest started; we haven't tried that with a real touchpad yet. Swiping
-sideways scrolls sideways but doesn't go back or forward in Safari or Chrome: use the browser's
-buttons, or Command-[ and Command-].
+their edge.
 
-An Apple silicon (arm64) guest on a Linux host zooms by a pinch the same way, but of a swipe it learns
-only how far your fingers move, under Wayland too: when you lift them, scrolling stops at once, and
-pages don't stretch past their edge. On a Mac host it coasts and stretches, and you zoom by pinching
+Once you've scrolled or pinched over the window since the guest started, more gestures reach the guest
+as a trackpad's:
+- swiping sideways with two fingers, to go back and forward in Safari and Chrome, where the guest learns
+  when a swipe begins and ends;
+- pinching, to zoom, under Wayland and on an X server that reports it, and under Wayland twisting, to turn;
+- swiping with three and four fingers, for Mission Control and spaces, under Wayland alone, while the
+  VM's window has the keyboard, and where the desktop passes these on to apps. GNOME and KDE Plasma act
+  on them themselves, and the guest gets none there.
+
+We haven't tried any of these with a real touchpad yet. Where a sideways swipe doesn't go back or
+forward, use the browser's buttons, or Command-[ and Command-].
+
+An Apple silicon (arm64) guest on a Linux host takes the same gestures, and its pages stretch and coast
+with them too. On a Mac host it coasts and stretches, and you zoom by pinching
 and turn by twisting, and a sideways swipe goes back and forward in Safari, once two fingers have
 rested on the trackpad over the window since the guest started. We haven't tried the Mac's pinch, twist
 and sideways swipe with a real trackpad yet.

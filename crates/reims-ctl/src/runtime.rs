@@ -735,9 +735,14 @@ pub fn reset_waiting(vm: &Vm) -> Option<String> {
     ))
 }
 
+/// How the last run of the stopped `vm` ended ([`ended`]).
+pub fn last_end(vm: &Vm) -> Option<Stopped> {
+    ended(vm, &run_log(&vm.qemu_log()))
+}
+
 /// Why the stopped `vm` stopped ([`ended`]).
 pub fn stopped_why(vm: &Vm) -> Option<String> {
-    ended(vm, &run_log(&vm.qemu_log())).map(|s| s.why)
+    last_end(vm).map(|s| s.why)
 }
 
 /// What the lists say of the first boot of the stopped `vm`, which is left
@@ -784,7 +789,7 @@ pub enum End {
     Fault,
     /// QEMU ended with no word of it in its log, as it does when it is killed or crashes.
     Untold,
-    /// The host ran out of memory, and the system killed QEMU for it ([`ended`]).
+    /// The host ran short of memory, and the system killed QEMU for it ([`ended`]).
     OutOfMemory,
 }
 
@@ -792,6 +797,13 @@ impl Stopped {
     /// Whether QEMU exited by itself ([`End::Exited`]).
     pub fn exited(&self) -> bool {
         self.end == End::Exited
+    }
+
+    /// What the list of VMs says below its table of the VM `name` that the system ended as memory ran
+    /// short, which nobody asked for and QEMU's log doesn't tell; None for every other end.
+    pub fn listed(&self, name: &str) -> Option<String> {
+        let next = self.next(name).filter(|_| self.end == End::OutOfMemory)?;
+        Some(format!("{name} is stopped: {}. {next}", self.why))
     }
 
     /// What to do next with the VM `name`; None where its end was asked for.
@@ -810,7 +822,8 @@ impl Stopped {
 /// How `vm`'s last run ended: as its QEMU log `log` tells ([`stopped`]), and where that knows no
 /// cause, as the user's journal does of the VM's scope. Under memory pressure the kernel's OOM
 /// killer, or systemd-oomd, kills QEMU with nothing in its log, and the user's systemd manager
-/// writes which into its journal.
+/// writes which into its journal. That is the one place that tells it: the scope is gone from
+/// systemd by then, and its result with it (measured on a VM that systemd-oomd ended).
 pub fn ended(vm: &Vm, log: &str) -> Option<Stopped> {
     ended_by(log, &|| scope_journal(vm))
 }
@@ -820,7 +833,7 @@ fn ended_by(log: &str, journal: &dyn Fn() -> Option<String>) -> Option<Stopped> 
     let run = stopped(log)?;
     if run.end == End::Untold && journal().is_some_and(|j| killed_for_memory(&j)) {
         return Some(Stopped {
-            why: "this computer ran out of memory, and the system ended the VM".into(),
+            why: "this computer ran short of memory, and the system ended the VM".into(),
             end: End::OutOfMemory,
         });
     }
@@ -3304,11 +3317,26 @@ const OOM_PREFERENCE_FROM: u32 = 248;
 /// itself into the new unit and then executes QEMU in its own process, with the environment it
 /// was given, so QEMU keeps its pid, its environment and its detachment. The scope asks the
 /// CPU weight [`SCOPE_CPU_WEIGHT`], and that systemd-oomd choose it last (`ManagedOOMPreference=`,
-/// from [`OOM_PREFERENCE_FROM`]): Ubuntu's and Fedora's desktops have it end a whole cgroup of the
-/// user's when memory gets short, and the one that holds a guest's RAM is the likely one, with
-/// what is unsaved in it. And it has systemd wait for QEMU's end as long as a stop does
+/// from [`OOM_PREFERENCE_FROM`]), as some distributions have it end a whole cgroup of the user's
+/// when memory gets short, and the one that holds a guest's RAM is the likely one, with what is
+/// unsaved in it. And it has systemd wait for QEMU's end as long as a stop does
 /// ([`crate::os::QUIT_WAIT`]) before it kills it, whatever the host's default is
 /// (shutdown_lock.rs's module doc): QEMU writes the guest's disk out as it ends.
+///
+/// systemd-oomd does not always heed that preference (read in its source,
+/// `oomd_fetch_cgroup_oom_preference`, and systemd.resource-control(5)):
+/// - It does as it relieves memory pressure, from systemd 252 on, where the cgroup it watches is the
+///   user's too: `user@.service`, as Ubuntu and Debian have it watch, and a slice of the user's own
+///   manager, as Fedora and CachyOS do. With `avoid` it then ends the VM only where nothing else
+///   there can be ended.
+/// - It does not where it watches a cgroup of root's, such as `user-1000.slice` or `user.slice`, nor
+///   as it relieves swap, nor before systemd 252. On a host that watched `user-1000.slice`, a VM was
+///   the first it ended (measured).
+///
+/// Nothing else that a user's own scope may ask changes that: a watch of root's cgroup is root's to
+/// change, and so is the protection of memory from reclaim there (`MemoryLow=`, `MemoryMin=`), as a
+/// scope's holds only as far as the cgroups above it grant it. The user is told of such an end
+/// ([`ended`]).
 ///
 /// QEMU's program and arguments reach it as written, a path holding `$` among them, as a VM's
 /// directory may: a `systemd-run` of systemd `systemd_run` that takes `--expand-environment=`
@@ -3866,7 +3894,7 @@ fn run_qemu(
     let short = commits
         .zip(crate::os::memory_room_mib())
         .and_then(|(takes, room)| commit_note(vm.name(), takes, room, saved))
-        .or_else(|| short_host_note(vm.name(), ram, beside, free?, saved))
+        .or_else(|| short_host_of(vm, host, beside, free?, saved, &crate::gpu::list))
         .or_else(|| {
             // A suspended VM's RAM can't change, and its start before the suspend said so.
             let note = crate::create::memory_note(ram, vm.config.profile).filter(|_| !saved)?;
@@ -4995,33 +5023,62 @@ fn gib(mib: u64) -> String {
 }
 
 /// The memory a start leaves the host's other programs below which it says so
-/// ([`short_host_note`]), in MiB. A GPU that shares the CPU's memory takes what it holds for the
-/// guest out of it too, about 1 GiB in use on a Radeon 780M (measured).
+/// ([`short_host_note`]), in MiB.
 const HOST_KEEPS_MIB: u64 = 2048;
 
-/// What a start says where the VM's RAM, `memory_mib`, and the `beside_mib` that what runs it takes
-/// beside that, at most ([`crate::engine::beside_ram_mib`]), leave the host less than
-/// [`HOST_KEEPS_MIB`] of the memory it can give now, `free_mib` ([`crate::os::memory_free_mib`]),
-/// and what to do. The VM starts all the same: a host with swap gives it the RAM, and is slow for
+/// The host's RAM a VM's graphics took beyond the VM's own on a GPU that shares the CPU's memory,
+/// at most, in MiB (measured, docs/known-issues.md, "QEMU uses more memory than you gave the VM").
+const GRAPHICS_MIB: u64 = 2560;
+
+/// [`short_host_note`] of `vm` as it starts on `host`, with [`GRAPHICS_MIB`] for its graphics where
+/// its GPU shares the CPU's memory ([`crate::gpu::shares_ram`]). The host's GPUs, `gpus`, are asked
+/// only where that can matter, as each driver starts for it.
+fn short_host_of(
+    vm: &Vm,
+    host: Host,
+    beside_mib: u64,
+    free_mib: u64,
+    saved: bool,
+    gpus: &dyn Fn() -> Vec<crate::gpu::GpuInfo>,
+) -> Option<String> {
+    let ram = vm.config.memory_mib;
+    let note = |graphics| short_host_note(vm.name(), ram, beside_mib, graphics, free_mib, saved);
+    let shared = note(GRAPHICS_MIB)?;
+    if crate::gpu::shares_ram(vm, host, gpus) {
+        Some(shared)
+    } else {
+        note(0)
+    }
+}
+
+/// What a start says where the VM's RAM, `memory_mib`, the `beside_mib` that what runs it takes
+/// beside that, at most ([`crate::engine::beside_ram_mib`]), and the `graphics_mib` its graphics may
+/// take of the host's RAM leave the host less than [`HOST_KEEPS_MIB`] of the memory it can give now,
+/// `free_mib` ([`crate::os::memory_free_mib`]), and what to do. The VM starts all the same: a host with swap gives it the RAM, and is slow for
 /// it. `reims-ctl set`, which gives a VM less, refuses a suspended one (`saved`). None where the
 /// host keeps enough.
 pub fn short_host_note(
     name: &str,
     memory_mib: u64,
     beside_mib: u64,
+    graphics_mib: u64,
     free_mib: u64,
     saved: bool,
 ) -> Option<String> {
-    let left = free_mib.saturating_sub(memory_mib + beside_mib);
+    let more_mib = beside_mib + graphics_mib;
+    let left = free_mib.saturating_sub(memory_mib + more_mib);
     if left >= HOST_KEEPS_MIB {
         return None;
     }
-    let ram = match beside_mib {
-        0 => format!("{} of RAM", gib(memory_mib)),
-        _ => format!(
-            "{} of RAM and up to {} more as it runs",
-            gib(memory_mib),
-            gib(beside_mib)
+    let ram = format!("{} of RAM", gib(memory_mib));
+    let more = gib(more_mib);
+    let ram = match (beside_mib, graphics_mib) {
+        (0, 0) => ram,
+        (_, 0) => format!("{ram} and up to {more} more as it runs"),
+        (0, _) => format!("{ram} and up to {more} more for its graphics"),
+        (_, g) => format!(
+            "{ram} and up to {more} more as it runs, {} of that for its graphics",
+            gib(g)
         ),
     };
     let short = match left {
@@ -7123,9 +7180,9 @@ mod tests {
     /// for a suspended VM, which the command refuses; one that leaves 2 GiB says nothing.
     #[test]
     fn a_start_that_leaves_the_host_short_of_memory_says_so() {
-        assert_eq!(short_host_note("mac", 8192, 0, 10240, false), None);
+        assert_eq!(short_host_note("mac", 8192, 0, 0, 10240, false), None);
         assert_eq!(
-            short_host_note("mac", 8192, 0, 9728, false).as_deref(),
+            short_host_note("mac", 8192, 0, 0, 9728, false).as_deref(),
             Some(
                 "mac takes 8 GB of RAM, which leaves this host 1.5 GB free, so the whole \
                  computer may become slow or stop responding: close programs, or give the VM less \
@@ -7133,7 +7190,7 @@ mod tests {
             )
         );
         for free in [8192, 3584] {
-            let note = short_host_note("mac", 8192, 0, free, false).unwrap();
+            let note = short_host_note("mac", 8192, 0, 0, free, false).unwrap();
             let has = format!(
                 "mac takes 8 GB of RAM, and this host has {} free",
                 gib(free)
@@ -7141,13 +7198,44 @@ mod tests {
             assert!(note.starts_with(&has), "{note}");
         }
         // What runs the VM takes its own beside the RAM.
-        assert_eq!(short_host_note("mac", 8192, 4096, 14336, false), None);
-        let note = short_host_note("mac", 8192, 4096, 13312, false).unwrap();
+        assert_eq!(short_host_note("mac", 8192, 4096, 0, 14336, false), None);
+        let note = short_host_note("mac", 8192, 4096, 0, 13312, false).unwrap();
         let has = "mac takes 8 GB of RAM and up to 4 GB more as it runs, which leaves this host 1 GB free";
         assert!(note.starts_with(has), "{note}");
-        let note = short_host_note("mac", 8192, 0, 9728, true).unwrap();
+        let note = short_host_note("mac", 8192, 0, 0, 9728, true).unwrap();
         let end = ": close programs, as its RAM can't change while it is suspended";
         assert!(note.ends_with(end), "{note}");
+    }
+
+    /// On a computer of 8 GB with 6 free, a VM of 4 whose GPU shares the CPU's memory is told of, with
+    /// what its graphics may take, and one on a card of its own isn't. Where the memory is enough
+    /// either way, the host's GPUs are not asked; where it is short either way, only a GPU that
+    /// shares it has the graphics counted.
+    #[test]
+    fn a_start_counts_the_graphics_of_a_gpu_that_shares_the_hosts_memory() {
+        let mut vm = qemu::tests::q35_vm();
+        vm.config.memory_mib = 4096;
+        let linux = Host {
+            os: Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let said = |beside, free, kind: &str| {
+            let gpu = crate::gpu::tests::gpu("A GPU", (0x8086, 1), kind, "/icd/a.json");
+            short_host_of(&vm, linux, beside, free, false, &|| vec![gpu.clone()])
+        };
+        let note = said(0, 6144, "integrated").unwrap();
+        let has = " takes 4 GB of RAM and up to 2.5 GB more for its graphics, and this host has 6 GB \
+                   free, so the whole computer may become slow or stop responding";
+        assert!(note.contains(has), "{note}");
+        assert_eq!(said(0, 6144, "discrete"), None);
+        let note = said(0, 5120, "discrete").unwrap();
+        assert!(note.contains(" takes 4 GB of RAM, which leaves"), "{note}");
+        let note = said(1024, 8192, "integrated").unwrap();
+        let has = " 4 GB of RAM and up to 3.5 GB more as it runs, 2.5 GB of that for its graphics, \
+                   which leaves this host 0.5 GB free";
+        assert!(note.contains(has), "{note}");
+        let unasked = || panic!("the host's GPUs were asked");
+        assert_eq!(short_host_of(&vm, linux, 0, 8704, false, &unasked), None);
     }
 
     /// A start on Windows of a VM that may commit more than Windows has left says both, and what
@@ -8472,8 +8560,16 @@ mod tests {
             assert_eq!(end.end, End::OutOfMemory, "{line}");
             assert_eq!(
                 format!("{}. {}", end.why, end.next("kv-26").unwrap()),
-                "this computer ran out of memory, and the system ended the VM. Close programs, or \
+                "this computer ran short of memory, and the system ended the VM. Close programs, or \
                  give it less with reims-ctl set kv-26 --memory SIZE, and start it again"
+            );
+            assert_eq!(
+                end.listed("kv-26").unwrap(),
+                format!(
+                    "kv-26 is stopped: {}. {}",
+                    end.why,
+                    end.next("kv-26").unwrap()
+                )
             );
             // A cause in the log stands.
             assert_eq!(said(signal, line).end, End::Exited);
@@ -8481,6 +8577,7 @@ mod tests {
             assert_eq!(said(fatal, line).end, End::Fault);
         }
         assert_eq!(said("", other).why, killed);
+        assert_eq!(said("", other).listed("kv-26"), None);
         assert!(said("", "").next("kv-26").unwrap().contains("report kv-26"));
         assert_eq!(ended_by(&run(traced, ""), &|| None).unwrap().why, killed);
         // A run of an earlier reims-ctl, and no run.

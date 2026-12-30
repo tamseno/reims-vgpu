@@ -33,6 +33,7 @@
 #include <vector>
 
 #import "RgfxBuffer.h"
+#import "RgfxHeap.h"
 #import "RgfxCommandObjects.h"
 #import "RgfxEvent.h"
 #import "RgfxFunction.h"
@@ -53,6 +54,7 @@
 #include "RgfxSlabs.hpp"
 #include "RgfxTextureUploads.hpp"
 #include "reims_graphics_wire.h"
+#include "rgfx_test_pool.hpp"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing
 
 void rgfxQueueTests(const char *self);
@@ -175,6 +177,38 @@ static std::atomic<int> gQueueTestForeignKindAsks{0};
 	                                        deallocator:nil
 	                                             device:nil
 	                                         serializer:self.serializer];
+}
+@end
+
+// A device whose heaps may be Shared and whose copy queue is `queue`: its GPU has memory of its own,
+// `workingSet` bytes of it to recommend, but where `unified`.
+@interface QueueTestHeapDevice : QueueTestCopyDevice
+@property(nonatomic) BOOL unified;
+@property(nonatomic) uint64_t workingSet;
+@end
+
+@implementation QueueTestHeapDevice
+- (BOOL)supportsFamily:(MTLGPUFamily)family
+{
+	return family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple9;
+}
+- (BOOL)hasUnifiedMemory
+{
+	return self.unified;
+}
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+	return self.workingSet;
+}
+- (NSUInteger)currentAllocatedSize
+{
+	return 0;
+}
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length
+                                            options:(MTLResourceOptions)options
+{
+	(void)options;
+	return {length, 256};
 }
 @end
 
@@ -505,6 +539,351 @@ MTLRenderPassDescriptor *pass()
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.colorAttachments[0].texture = handle(42);
 	return rp;
+}
+
+// The process's Shared heaps of a pool over plain memory, on a device whose GPU has memory of its own,
+// with a queue and the device's copy queue, both driven. Never freed: an object let go after the test
+// gives its block back.
+struct SharedHeaps {
+	Queue q{true}, copies{true};
+	Driven driven{&q, &copies};
+	std::vector<uint8_t> mem = std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x20000);
+	RgfxRegion region{mem.data(), mem.size()};
+	TestPoolKext kext;
+	RgfxPoolSlabSource pool{region, q.ser, kext.calls(), 1ull << 30};
+	QueueTestHeapDevice *device = [QueueTestHeapDevice new];
+
+	SharedHeaps()
+	{
+		kext.gpuBase = 0x7000000000;
+		device.queue = copies.queue;
+		device.workingSet = 1ull << 30;
+		drain();
+	}
+	RgfxHeap *heap(uint64_t size = 0x10000, MTLHeapType type = MTLHeapTypeAutomatic)
+	{
+		MTLHeapDescriptor *d = [MTLHeapDescriptor new];
+		d.size = size;
+		d.type = type;
+		d.storageMode = MTLStorageModeShared;
+		return [RgfxHeap heapForDeviceWithDescriptor:d
+		                                   maxLength:0
+		                                      region:&region
+		                                        pool:&pool
+		                                      device:(id<MTLDevice>)device
+		                                  serializer:&q.ser];
+	}
+	void drain()
+	{
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		while (q.control.next(&h, &bytes))
+			;
+	}
+	bool quiet()
+	{
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		return !q.control.next(&h, &bytes);
+	}
+	// The next control message, a heap's make under the id of `heap`, of storage `mode`.
+	void made(RgfxHeap *heap, uint32_t type, MTLStorageMode mode)
+	{
+		uint64_t id = 0;
+		uint32_t options = 0;
+		if (type == RGFX_CMD_HEAP_CREATE) {
+			const auto m = expectMessage<RgfxHeapCreate>(q.control, type);
+			id = m.obj_id, options = static_cast<uint32_t>(m.options);
+		} else {
+			const auto m = expectMessage<RgfxHeapOverHostMemory>(q.control, type);
+			id = m.obj_id, options = static_cast<uint32_t>(m.options);
+		}
+		CHECK(id == heap.rgfxObjId && ((options >> 4) & 15) == mode);
+	}
+	// The next control messages, the makes of `buffers` and no other in `heap`, of storage `mode`, in
+	// any order.
+	void placed(RgfxHeap *heap, std::set<uint64_t> buffers, MTLStorageMode mode)
+	{
+		for (size_t n = buffers.size(); n != 0; n--) {
+			const auto m = expectMessage<RgfxBufferAtOffset>(q.control, RGFX_CMD_BUFFER_AT_OFFSET);
+			CHECK(m.heap_obj_id == heap.rgfxObjId && buffers.erase(m.obj_id) == 1 &&
+			      ((m.options >> 4) & 15) == mode);
+		}
+	}
+	// The next control message, the make of a buffer over all of `heap`, of storage `mode`.
+	uint64_t whole(RgfxHeap *heap, MTLStorageMode mode)
+	{
+		const auto m = expectMessage<RgfxBufferAtOffset>(q.control, RGFX_CMD_BUFFER_AT_OFFSET);
+		CHECK(m.heap_obj_id == heap.rgfxObjId && m.offset == 0 && m.length == heap.size &&
+		      ((m.options >> 4) & 15) == mode);
+		return m.obj_id;
+	}
+	// A command buffer that fills `buffer`, not committed.
+	id<MTLCommandBuffer> fills(id<MTLBuffer> buffer)
+	{
+		id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		[blit fillBuffer:buffer range:NSMakeRange(0, 4) value:1];
+		[blit endEncoding];
+		return cb;
+	}
+	// Commits `cb`, the host copying meanwhile the bytes of each heap that goes to the GPU's memory for it
+	// after the GPU wrote it, which the commit waits for: the body of the last such copy, empty where
+	// there was none.
+	std::vector<uint8_t> commits(id<MTLCommandBuffer> cb)
+	{
+		std::atomic<bool> returned{false};
+		std::thread commit([&] {
+			[cb commit];
+			returned.store(true);
+		});
+		std::vector<uint8_t> copy, bytes;
+		RgfxMsgHeader header = {};
+		while (!returned.load()) {
+			if (copies.submit.next(&header, &bytes) && header.type == RGFX_CMD_COMMAND_BUFFER) {
+				copy = bytes;
+				ends(header.seqno);
+			}
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+		}
+		commit.join();
+		return copy;
+	}
+	// The host does the copy that brings a heap's bytes back.
+	void copiesBack() { ends(nextSeqno(copies)); }
+	// The command buffer `s` of the copy queue has run.
+	void ends(uint64_t s)
+	{
+		RgfxCbComplete done = {};
+		done.header.type = RGFX_EVT_CB_COMPLETE;
+		done.header.size = sizeof(done);
+		done.header.seqno = s;
+		done.status = RGFX_CB_OK;
+		hostPost(copies.completion, *driven.kext, &done, sizeof(done));
+	}
+};
+
+uint64_t idOf(id object) { return ((RgfxResource *)object).rgfxObjId; }
+
+// A Shared heap nobody asked the bytes of goes to the GPU's memory at the first commit that names a
+// buffer in it, each buffer in it with it, under the ids they have, ahead of the command buffer; a
+// buffer made then lies there too. The first ask waits for the command buffer in flight, then for one
+// copy of the heap, and answers the bytes in the heap's block: the heap is over its block again, as
+// each buffer in it, for good: no later commit moves it.
+void test_a_shared_heap_lies_in_the_gpus_memory_until_it_is_asked()
+{
+	@autoreleasepool {
+		SharedHeaps &h = *new SharedHeaps();
+		const uint64_t gone = rgfxSharedHeapsToGpu(), back = rgfxSharedHeapsBack();
+		RgfxHeap *heap = h.heap();
+		h.made(heap, RGFX_CMD_HEAP_OVER_POOL, MTLStorageModeShared);
+		id<MTLBuffer> a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> b = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		h.placed(heap, {idOf(a), idOf(b)}, MTLStorageModeShared);
+		id<MTLCommandBuffer> first = h.fills(a);
+		CHECK(h.quiet());
+		CHECK(h.commits(first).empty()); // nobody wrote it: no copy, and nothing waited for
+		const uint64_t s1 = nextSeqno(h.q);
+		h.made(heap, RGFX_CMD_HEAP_CREATE, MTLStorageModePrivate);
+		h.whole(heap, MTLStorageModePrivate);
+		h.placed(heap, {idOf(a), idOf(b)}, MTLStorageModePrivate);
+		CHECK(h.quiet() && rgfxSharedHeapsToGpu() == gone + 1);
+		id<MTLBuffer> c = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		h.placed(heap, {idOf(c)}, MTLStorageModePrivate);
+		// What the app reads of them is a Shared heap's.
+		CHECK(heap.storageMode == MTLStorageModeShared && c.storageMode == MTLStorageModeShared &&
+		      a.heap == heap && h.quiet());
+		// One recorded meanwhile, and committed after the heap is back.
+		id<MTLCommandBuffer> later = h.fills(b);
+
+		std::atomic<void *> answer{nullptr};
+		std::thread asks([&] { answer.store([b contents]); });
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		CHECK(answer.load() == nullptr && h.quiet()); // the command buffer runs
+		hostComplete(h.q, *h.driven.kext, s1, first);
+		h.copiesBack();
+		asks.join();
+		CHECK(answer.load() == static_cast<uint8_t *>(heap.rgfxContents) + 256);
+		h.made(heap, RGFX_CMD_HEAP_OVER_POOL, MTLStorageModeShared);
+		h.placed(heap, {idOf(a), idOf(b), idOf(c)}, MTLStorageModeShared);
+		h.whole(heap, MTLStorageModeShared);
+		CHECK(rgfxSharedHeapsBack() == back + 1);
+		h.drain(); // the two buffers of the copy go
+		[later commit];
+		hostComplete(h.q, *h.driven.kext, nextSeqno(h.q), later);
+		[later waitUntilCompleted];
+		CHECK(h.quiet() && rgfxSharedHeapsToGpu() == gone + 1);
+	}
+}
+
+// A completed handler that asks while a later command buffer of its queue names the heap waits for
+// that buffer's run alone, not for its handlers, which come after.
+void test_a_handler_asks_while_a_later_buffer_runs()
+{
+	@autoreleasepool {
+		SharedHeaps &h = *new SharedHeaps();
+		RgfxHeap *heap = h.heap();
+		id<MTLBuffer> a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		dispatch_semaphore_t asking = dispatch_semaphore_create(0), asked = dispatch_semaphore_create(0);
+		id<MTLCommandBuffer> first = h.fills(a), second = h.fills(a);
+		[first addCompletedHandler:^(id<MTLCommandBuffer>) {
+			dispatch_semaphore_signal(asking);
+			CHECK([a contents] != nullptr);
+			dispatch_semaphore_signal(asked);
+		}];
+		[second addCompletedHandler:^(id<MTLCommandBuffer>) {
+		}];
+		[first commit];
+		const uint64_t s1 = nextSeqno(h.q);
+		[second commit];
+		const uint64_t s2 = nextSeqno(h.q);
+		hostComplete(h.q, *h.driven.kext, s1, first);
+		CHECK(waitFor(asking, 5) == 0);
+		CHECK(waitFor(asked, 0.05) != 0);
+		hostComplete(h.q, *h.driven.kext, s2, second);
+		h.copiesBack();
+		CHECK(waitFor(asked, 5) == 0);
+		[second waitUntilCompleted];
+	}
+}
+
+// A Shared heap whose first command buffer waited for the app's event stays in the pool for it, and goes
+// to the GPU's memory at the first commit once that one ended, with the bytes it wrote.
+void test_a_shared_heap_goes_once_nothing_waits()
+{
+	@autoreleasepool {
+		SharedHeaps &h = *new SharedHeaps();
+		RgfxHeap *heap = h.heap();
+		id<MTLBuffer> a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		RgfxEvent *event = [RgfxEvent eventWithDevice:nil serializer:&h.q.ser];
+		id<MTLCommandBuffer> waits = [h.q.queue commandBuffer];
+		[waits encodeWaitForEvent:event value:1];
+		id<MTLBlitCommandEncoder> blit = [waits blitCommandEncoder];
+		[blit fillBuffer:a range:NSMakeRange(0, 4) value:1];
+		[blit endEncoding];
+		h.drain();
+		[waits commit];
+		const uint64_t s1 = nextSeqno(h.q);
+		CHECK(h.quiet());
+		hostComplete(h.q, *h.driven.kext, s1, waits);
+		[waits waitUntilCompleted];
+
+		id<MTLCommandBuffer> next = h.fills(a);
+		const std::vector<uint8_t> copy = h.commits(next);
+		const uint64_t from = h.whole(heap, MTLStorageModeShared);
+		h.made(heap, RGFX_CMD_HEAP_CREATE, MTLStorageModePrivate);
+		const uint64_t to = h.whole(heap, MTLStorageModePrivate);
+		h.placed(heap, {idOf(a)}, MTLStorageModePrivate);
+		for (const uint64_t &id : {from, to}) {
+			const auto *named = reinterpret_cast<const uint8_t *>(&id);
+			CHECK(std::search(copy.begin(), copy.end(), named, named + sizeof(id)) != copy.end());
+		}
+		hostComplete(h.q, *h.driven.kext, nextSeqno(h.q), next);
+		[next waitUntilCompleted];
+	}
+}
+
+// What keeps a Shared heap in the pool, no message sent: an ask before the first commit that names it
+// (a buffer's contents or address, the heap's address), a command buffer that may wait for the app
+// (behind one enqueued and not committed, for an event not at its value, or while another queue's
+// buffer waits for one), a heap past half
+// of the memory the device recommends, and a device whose memory is the CPU's too.
+void test_what_keeps_a_shared_heap_in_the_pool()
+{
+	@autoreleasepool {
+		SharedHeaps &h = *new SharedHeaps();
+		const uint64_t gone = rgfxSharedHeapsToGpu();
+		const auto stays = [&](void (^before)(RgfxHeap *, id<MTLBuffer>), uint64_t size = 0x10000) {
+			RgfxHeap *heap = h.heap(size);
+			id<MTLBuffer> a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+			before(heap, a);
+			id<MTLCommandBuffer> cb = h.fills(a);
+			h.drain();
+			[cb commit];
+			hostComplete(h.q, *h.driven.kext, nextSeqno(h.q), cb);
+			[cb waitUntilCompleted];
+			CHECK(h.quiet());
+		};
+		stays(^(RgfxHeap *, id<MTLBuffer> a) { CHECK([a contents] != nullptr); });
+		stays(^(RgfxHeap *, id<MTLBuffer> a) { CHECK([a gpuAddress] != 0); });
+		stays(^(RgfxHeap *heap, id<MTLBuffer>) {
+			CHECK([(id<RgfxMetalHeapInternals>)heap gpuAddress] != 0);
+		});
+		h.device.workingSet = 0x10000;
+		stays(^(RgfxHeap *, id<MTLBuffer>) {});
+		h.device.workingSet = 1ull << 30;
+		h.device.unified = YES;
+		stays(^(RgfxHeap *, id<MTLBuffer>) {});
+		h.device.unified = NO;
+
+		RgfxHeap *heap = h.heap();
+		id<MTLBuffer> a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		id<MTLCommandBuffer> ahead = [h.q.queue commandBuffer], behind = h.fills(a);
+		[ahead enqueue];
+		h.drain();
+		[behind commit];
+		CHECK(h.quiet() && [a contents] != nullptr); // answered with neither buffer run
+		[ahead commit];
+		hostComplete(h.q, *h.driven.kext, nextSeqno(h.q), ahead);
+		hostComplete(h.q, *h.driven.kext, nextSeqno(h.q), behind);
+		[behind waitUntilCompleted];
+
+		heap = h.heap();
+		a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		RgfxEvent *event = [RgfxEvent eventWithDevice:nil serializer:&h.q.ser];
+		id<MTLCommandBuffer> waits = [h.q.queue commandBuffer];
+		[waits encodeWaitForEvent:event value:1];
+		id<MTLBlitCommandEncoder> blit = [waits blitCommandEncoder];
+		[blit fillBuffer:a range:NSMakeRange(0, 4) value:1];
+		[blit endEncoding];
+		h.drain();
+		[waits commit];
+		CHECK(h.quiet() && [a contents] != nullptr);
+
+		// And behind it one of another queue, which waits for nothing itself: the host may run it
+		// after the held one.
+		heap = h.heap();
+		a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		id<MTLCommandBuffer> other = [h.copies.queue commandBuffer];
+		blit = [other blitCommandEncoder];
+		[blit fillBuffer:a range:NSMakeRange(0, 4) value:1];
+		[blit endEncoding];
+		h.drain();
+		[other commit];
+		CHECK(h.quiet() && [a contents] != nullptr);
+		hostComplete(h.copies, *h.driven.kext, nextSeqno(h.copies), other);
+		[other waitUntilCompleted];
+		hostComplete(h.q, *h.driven.kext, nextSeqno(h.q), waits);
+		[waits waitUntilCompleted];
+		CHECK(rgfxSharedHeapsToGpu() == gone);
+	}
+}
+
+// A process that asks for the bytes of heap after heap once the GPU wrote them, each time a wait and a
+// copy, gets its next ones in the pool from the start: after at most eight more here.
+void test_a_process_that_reads_its_heaps_back_keeps_them_in_the_pool()
+{
+	@autoreleasepool {
+		SharedHeaps &h = *new SharedHeaps();
+		unsigned back = 0;
+		for (bool stayed = false; !stayed; back++) {
+			CHECK(back < 64);
+			RgfxHeap *heap = h.heap();
+			id<MTLBuffer> a = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+			h.drain();
+			const uint64_t gone = rgfxSharedHeapsToGpu();
+			id<MTLCommandBuffer> cb = h.fills(a);
+			[cb commit];
+			stayed = rgfxSharedHeapsToGpu() == gone;
+			hostComplete(h.q, *h.driven.kext, nextSeqno(h.q), cb);
+			CHECK(h.quiet() == stayed);
+			std::thread asks([&] { CHECK([a contents] != nullptr); });
+			if (!stayed)
+				h.copiesBack();
+			asks.join();
+		}
+		CHECK(back >= 2);
+	}
 }
 
 // An encoder keeps its command buffer, and the stream it writes, until its endEncoding, as
@@ -1962,9 +2341,9 @@ bool fourIdChunks(void *context, uint64_t *first)
 // their deliveries wait for it. (They used to retire at their deliveries, behind the handlers:
 // such a lock waited out the kext's 2 s, then went on without the results.) A held buffer (one
 // that waits on an event below its value) that writes the copy and completes with no
-// CB_SCHEDULED, its accesses not yet named, retires there too, and its scheduling at its
-// delivery names none of its writes to the kext: one named after its retire would hold the
-// surface's CPU locks for good.
+// CB_SCHEDULED, its accesses not yet named, has its writes named there, once, before they
+// retire there too, and its scheduling at its delivery names none: one named after its retire
+// would hold the surface's CPU locks for good.
 void test_in_place_writes_retire_at_the_take()
 {
 	struct Source {
@@ -1975,6 +2354,7 @@ void test_in_place_writes_retire_at_the_take()
 		std::mutex lock;
 		std::vector<uint64_t> retired; // the seqnos, in the calls' order
 		std::vector<uint64_t> named;   // the seqnos whose writes are named to the kext
+		bool retiredUnnamed = false;   // whether any retired before it was named
 		// The copied surface, once set, and its first byte at each retire after that.
 		IOSurfaceRef copied = nullptr;
 		std::vector<uint8_t> copiedAtRetire;
@@ -2013,11 +2393,18 @@ void test_in_place_writes_retire_at_the_take()
 			std::lock_guard<std::mutex> hold(lock);
 			return std::find(named.begin(), named.end(), seqno) != named.end();
 		}
+		long timesNamed(uint64_t seqno)
+		{
+			std::lock_guard<std::mutex> hold(lock);
+			return std::count(named.begin(), named.end(), seqno);
+		}
 		static void retire(void *c, uint64_t, uint64_t seqno)
 		{
 			Source *src = static_cast<Source *>(c);
 			std::lock_guard<std::mutex> hold(src->lock);
 			src->retired.push_back(seqno);
+			if (std::find(src->named.begin(), src->named.end(), seqno) == src->named.end())
+				src->retiredUnnamed = true;
 			if (src->copied != nullptr)
 				src->copiedAtRetire.push_back(
 				    *static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(src->copied)));
@@ -2150,9 +2537,9 @@ void test_in_place_writes_retire_at_the_take()
 		CHECK(src.seen() == std::vector<uint64_t>({sa, sb, sc}));
 
 		// Held, writing the copy: not named at its post; its completion, with no CB_SCHEDULED,
-		// written back and retired while the handler before it holds its delivery; scheduled at
-		// its delivery, naming nothing; and the queue holds no buffer after it, whose writes are
-		// named at its post.
+		// named, written back and retired while the handler before it holds its delivery;
+		// scheduled at its delivery, naming nothing more; and the queue holds no buffer after it,
+		// whose writes are named at its post.
 		RgfxSharedEvent *gate = [RgfxSharedEvent sharedEventWithInitialValue:0
 		                                                              device:nil
 		                                                          serializer:&q.ser];
@@ -2182,14 +2569,16 @@ void test_in_place_writes_retire_at_the_take()
 		dispatch_semaphore_signal(letGo);
 		[d waitUntilCompleted];
 		CHECK(d.status == MTLCommandBufferStatusCompleted);
-		CHECK(!src.namedAt(sd));
+		CHECK(src.timesNamed(sd) == 1);
 		id<MTLCommandBuffer> e = draw(tp);
 		[e commit];
 		const uint64_t se = nextSeqno(q);
 		CHECK(src.namedAt(se));
 		hostComplete(q, *driven.kext, se, e);
 		[e waitUntilCompleted];
-		CHECK(e.status == MTLCommandBufferStatusCompleted && !src.namedAt(sd));
+		CHECK(e.status == MTLCommandBufferStatusCompleted && src.timesNamed(sd) == 1);
+		std::lock_guard<std::mutex> g(src.lock);
+		CHECK(!src.retiredUnnamed);
 	}
 }
 
@@ -2293,6 +2682,35 @@ void test_no_copy_write_backs_land_at_the_take()
 		CHECK(fill.status == MTLCommandBufferStatusCompleted);
 	}
 }
+
+#if RgfxMakesResidencySets
+// App memory under a no-copy buffer that only a residency set names: a command buffer that uses the
+// set takes what the CPU wrote into the GPU's copy at its commit, and what the GPU wrote is in the
+// memory as the buffer completes, as for one whose encoders name the buffer.
+void test_no_copy_bytes_of_a_residency_set()
+{
+	@autoreleasepool {
+		Queue q(true, 3);
+		NoCopyBuffer app(q);
+		RgfxResidencySet *set = [[RgfxResidencySet alloc] initWithDevice:nil descriptor:nil];
+		[set addAllocation:app.b];
+		[set commit];
+		Driven driven({&q});
+		app.p[0x20] = 0x42;
+		id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+		[cb useResidencySet:set];
+		[[cb computeCommandEncoder] endEncoding];
+		[cb commit];
+		const uint64_t seqno = nextSeqno(q);
+		CHECK(app.block[0x20] == 0x42);
+		std::memset(app.block + 0x100, 0x77, 0x10); // a kernel's write through the address
+		hostComplete(q, *driven.kext, seqno, cb);
+		[cb waitUntilCompleted];
+		CHECK(app.p[0x100] == 0x77 && app.p[0x10f] == 0x77 && app.p[0x110] == 0x11);
+		CHECK(app.p[0x20] == 0x42);
+	}
+}
+#endif
 
 // A command buffer that waited by an event for one of another queue may have its completion taken
 // first. What the other wrote in app memory under a no-copy buffer is in the memory all the same
@@ -4415,6 +4833,11 @@ void rgfxQueueTests(const char *self)
 	test_rows_read_ahead_are_never_older_than_the_call();
 	test_the_read_ahead_s_own_rules();
 	test_an_apps_locks_hold_nothing_of_the_bundle();
+	test_a_shared_heap_lies_in_the_gpus_memory_until_it_is_asked();
+	test_a_handler_asks_while_a_later_buffer_runs();
+	test_what_keeps_a_shared_heap_in_the_pool();
+	test_a_shared_heap_goes_once_nothing_waits();
+	test_a_process_that_reads_its_heaps_back_keeps_them_in_the_pool(); // the last to move one
 	test_encoder_keeps_its_buffer_until_it_ends();
 	test_encoder_spi_members();
 	test_handlers_release_their_captures_in_turn();
@@ -4446,6 +4869,9 @@ void rgfxQueueTests(const char *self)
 	test_buffers_let_go_give_their_blocks_back();
 	test_in_place_writes_retire_at_the_take();
 	test_no_copy_write_backs_land_at_the_take();
+#if RgfxMakesResidencySets
+	test_no_copy_bytes_of_a_residency_set();
+#endif
 	test_a_waiter_s_end_writes_back_what_the_buffer_it_waited_for_wrote();
 	test_a_mid_buffer_signal_wakes_a_cpu_wait_before_the_buffer_ends();
 	test_a_waiter_s_end_raises_the_events_it_waited_for();

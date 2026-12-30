@@ -1896,6 +1896,8 @@ struct PublishingKext {
 	// Run once, at the next batch call with a publish, before it posts: the bundle's held messages
 	// are locked for the call then.
 	std::function<void()> once = nullptr;
+	// Run once, in the doorbell the bundle rings for a buffer it published itself.
+	std::function<void()> rung = nullptr;
 
 	static bool submitOne(void *context, const void *message, uint32_t size, uint64_t *out_seqno,
 	                      uint32_t *out_status)
@@ -1978,7 +1980,10 @@ struct PublishingKext {
 
 	static void doorbell(void *context, uint32_t)
 	{
-		static_cast<PublishingKext *>(context)->calls += 'D';
+		PublishingKext *kext = static_cast<PublishingKext *>(context);
+		kext->calls += 'D';
+		if (std::function<void()> then = std::exchange(kext->rung, nullptr))
+			then();
 	}
 
 	static constexpr uint32_t kQueueRing = 0x40000;
@@ -2413,7 +2418,9 @@ bool fourIdChunks(void *context, uint64_t *first)
 // retires them, and where it comes before that call returns, after the naming. One with nothing held names them by the call
 // after its post, as does one the kext posts the held for and does not publish, one that writes a
 // copy of a surface, whose view records the seed the naming gave, and, once it is scheduled, one
-// held behind an event.
+// held behind an event. One that completes before any of those named its writes has them named by
+// its completion, before their retire: a CPU lock asks the host for the pixels of a surface in
+// place only where the kext was told of a write.
 void test_a_publish_names_the_surfaces_its_buffer_writes()
 {
 	struct Source {
@@ -2421,6 +2428,7 @@ void test_a_publish_names_the_surfaces_its_buffer_writes()
 		std::vector<uint64_t> named; // each call's seqno, block and surface
 		std::mutex lock;
 		std::vector<uint64_t> retired; // each retire's seqno
+		size_t namedAtRetire = 0;      // the words of `named` at the last retire
 		std::vector<uint64_t> seen()
 		{
 			std::lock_guard<std::mutex> hold(lock);
@@ -2431,6 +2439,7 @@ void test_a_publish_names_the_surfaces_its_buffer_writes()
 			std::lock_guard<std::mutex> hold(lock);
 			retired.clear();
 			named.clear();
+			namedAtRetire = 0;
 		}
 		static RgfxRegion::PagesAnswer pages(void *c, const void *, uint64_t, uint64_t,
 		                                     uint32_t surfaceId, bool,
@@ -2457,6 +2466,7 @@ void test_a_publish_names_the_surfaces_its_buffer_writes()
 		static void writes(void *c, uint64_t, uint64_t seqno, const uint64_t *words, uint32_t count)
 		{
 			Source *src = static_cast<Source *>(c);
+			std::lock_guard<std::mutex> hold(src->lock);
 			src->named.push_back(seqno);
 			src->named.insert(src->named.end(), words, words + 2 * count);
 		}
@@ -2465,6 +2475,7 @@ void test_a_publish_names_the_surfaces_its_buffer_writes()
 			Source *src = static_cast<Source *>(c);
 			std::lock_guard<std::mutex> hold(src->lock);
 			src->retired.push_back(seqno);
+			src->namedAtRetire = src->named.size();
 		}
 	};
 	// Never freed (OUTLIVING QUEUES).
@@ -2626,6 +2637,45 @@ void test_a_publish_names_the_surfaces_its_buffer_writes()
 		CHECK(src.named == called(seqno, words));
 		complete(cb, seqno);
 
+		// The host finishes it, and its completion runs to its retire, in the doorbell of its post,
+		// before the post has named its writes: the completion names them, once, then retires them.
+		// So for a surface in place and for a copy. No publish goes to the kext here, whose call
+		// holds the completion until it returns (above).
+		writer.setBatchPublish(nullptr);
+		for (id<MTLTexture> t : {placed, copy}) {
+			cb = draw(t);
+			std::thread finisher;
+			bool retiredInPost = false;
+			kext.rung = [&] {
+				RgfxMsgHeader h = {};
+				std::vector<uint8_t> bytes;
+				CHECK(submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
+				seqno = h.seqno;
+				RgfxCbComplete done = {};
+				done.header.type = RGFX_EVT_CB_COMPLETE;
+				done.header.size = sizeof(done);
+				done.header.seqno = seqno;
+				done.cb_obj_id = ((RgfxResource *)cb).rgfxObjId;
+				done.status = RGFX_CB_OK;
+				CHECK(completion.postFromHost(&done, sizeof(done)));
+				finisher = std::thread([&] { reader.pump(); });
+				for (int i = 0; i < 5000 && src.seen().empty(); i++)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				retiredInPost = !src.seen().empty();
+			};
+			CHECK(ser.postHeldCreates());
+			kext.calls.clear();
+			src.clear();
+			[cb commit];
+			finisher.join();
+			[cb waitUntilCompleted];
+			CHECK(cb.status == MTLCommandBufferStatusCompleted);
+			CHECK(retiredInPost && src.seen() == std::vector<uint64_t>({seqno}));
+			CHECK(src.named == called(seqno, t == placed ? words : copyWords));
+			CHECK(src.namedAtRetire == src.named.size());
+		}
+		writer.setBatchPublish(&PublishingKext::batchPublish);
+
 		// The kext posts the held and does not publish: the bundle does both.
 		kext.keepsHeader = false;
 		cb = draw(placed);
@@ -2657,9 +2707,277 @@ void test_a_publish_names_the_surfaces_its_buffer_writes()
 		seqno = commit(cb, true);
 		CHECK(kext.calls == "PK" && kext.named.empty());
 		CHECK(src.named.empty());
+		// It completes with no CB_SCHEDULED seen: its completion names them.
 		complete(cb, seqno);
+		CHECK(src.named == called(seqno, words));
+		CHECK(src.namedAtRetire == src.named.size());
 		CFRelease(inPlace);
 		CFRelease(copied);
+	}
+}
+
+// A program may learn that the GPU got somewhere before the commit has gone on to name the
+// buffer's writes to the kext, and lock the surface then:
+//   - by an event the buffer signals, a shared one or a plain one, which another buffer waits for:
+//     such a buffer's writes are named before the host can see it, once, with nothing held and
+//     behind a held message, which then goes in a call of its own; one whose held message the kext
+//     refuses is not named, as it never goes;
+//   - by its scheduled handler: its writes are named before the handler runs.
+// A buffer that does neither is named as before, after its publish.
+void test_writes_are_named_before_a_program_can_be_told()
+{
+	struct Source {
+		std::mutex lock;
+		std::vector<uint64_t> named, retired; // the seqnos
+		std::vector<uint64_t> seen()
+		{
+			std::lock_guard<std::mutex> hold(lock);
+			return named;
+		}
+		static RgfxRegion::PagesAnswer pages(void *, const void *, uint64_t, uint64_t, uint32_t,
+		                                     bool, const RgfxSurfacePagesLayout *,
+		                                     uint64_t *offset, uint64_t *serial, bool *fresh,
+		                                     bool *cached)
+		{
+			*offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+			*serial = 9;
+			*fresh = true;
+			*cached = false;
+			return RgfxRegion::kPagesGiven;
+		}
+		static bool acquire(void *, const void *, uint64_t, uint64_t, uint64_t *, uint64_t *, bool *)
+		{
+			return false;
+		}
+		static void release(void *, uint64_t) {}
+		static void writes(void *c, uint64_t, uint64_t seqno, const uint64_t *, uint32_t)
+		{
+			Source *src = static_cast<Source *>(c);
+			std::lock_guard<std::mutex> hold(src->lock);
+			src->named.push_back(seqno);
+		}
+		static void retire(void *c, uint64_t, uint64_t seqno)
+		{
+			Source *src = static_cast<Source *>(c);
+			std::lock_guard<std::mutex> hold(src->lock);
+			src->retired.push_back(seqno);
+		}
+	};
+	// Never freed (OUTLIVING QUEUES).
+	TestRing &control = *new TestRing(0x8000);
+	RgfxRingWriter &direct = *new RgfxRingWriter(control.base(), control.dataSize,
+	                                             RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+	TestRing &submit = *new TestRing(0x8000);
+	PublishingKext &kext = *new PublishingKext{&direct, &control, &submit, false, {}, 0, 0};
+	RgfxRingWriter &writer = *new RgfxRingWriter(&PublishingKext::submitOne, &kext, 0x4000);
+	writer.setBatch(&PublishingKext::batch, 4096, 600ull * 1000000000);
+	writer.setBatchPublish(&PublishingKext::batchPublish);
+	RgfxIdSpace &ids = *new RgfxIdSpace();
+	ids.setResourceIdSource(&fourIdChunks, new int(0));
+	RgfxSerializer &ser = *new RgfxSerializer(writer, ids);
+	RgfxRingWriter &submitWriter =
+	    *new RgfxRingWriter(submit.base(), submit.dataSize, PublishingKext::kQueueRing,
+	                        &PublishingKext::doorbell, &kext);
+	TestRing &completion = *new TestRing(0x8000);
+	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
+	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
+	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
+	Source &src = *new Source();
+	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	region.setSurfacePagesSource(&Source::pages, 16, &src);
+	region.setSurfaceWriteSource(&Source::writes, &Source::retire, &src);
+	control.setConsumerIdle(1);
+	submit.setConsumerIdle(RGFX_CONSUMER_ASLEEP);
+	@autoreleasepool {
+		RgfxCommandQueue *queue = nil;
+		@autoreleasepool {
+			queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
+			                                 submitOffset:PublishingKext::kQueueRing
+			                               completeOffset:0
+			                             completeDataSize:0
+			                                          ids:&ids
+			                                     maxCount:0
+			                                       device:nil
+			                                   serializer:&ser];
+		}
+		CHECK(queue != nil);
+		queue.replyReader = &reader;
+		queue.region = &region;
+		(void)expectQueueCreate(control);
+		IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+			(id)kIOSurfaceWidth : @16,
+			(id)kIOSurfaceHeight : @16,
+			(id)kIOSurfaceBytesPerElement : @4,
+			(id)kIOSurfacePixelFormat : @(static_cast<uint32_t>('BGRA')),
+		});
+		CHECK(surface != nullptr);
+		MTLTextureDescriptor *td =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:16
+		                                                      height:16
+		                                                   mipmapped:NO];
+		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		id<MTLTexture> target = [RgfxIOSurfaceTexture textureWithDescriptor:td
+		                                                          iosurface:surface
+		                                                              plane:0
+		                                                             region:&region
+		                                                             device:nil
+		                                                         serializer:&ser];
+		RgfxSharedEvent *shared = [RgfxSharedEvent sharedEventWithInitialValue:0
+		                                                                device:nil
+		                                                            serializer:&ser];
+		RgfxEvent *plain = [RgfxEvent eventWithDevice:nil serializer:&ser];
+		CHECK(target != nil && shared != nil && plain != nil);
+		MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+		hd.size = 0x10000;
+		hd.storageMode = MTLStorageModePrivate;
+		RgfxHeap *heap = [RgfxHeap heapWithDescriptor:hd device:nil serializer:&ser];
+		CHECK(heap != nil);
+		auto draw = [&](id<MTLEvent> event) {
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			rp.colorAttachments[0].texture = target;
+			rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+			[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+			if (event != nil)
+				[cb encodeSignalEvent:event value:1];
+			return cb;
+		};
+		auto fresh = [&](bool behind) {
+			CHECK(ser.postHeldCreates());
+			drainRing(control);
+			if (behind)
+				CHECK(ser.destroy(0x101));
+			kext.calls.clear();
+			std::lock_guard<std::mutex> hold(src.lock);
+			src.named.clear();
+			src.retired.clear();
+		};
+		auto taken = [&] {
+			RgfxMsgHeader h = {};
+			std::vector<uint8_t> bytes;
+			CHECK(submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
+			return h.seqno;
+		};
+		auto complete = [&](id<MTLCommandBuffer> cb, uint64_t seqno) {
+			RgfxCbComplete done = {};
+			done.header.type = RGFX_EVT_CB_COMPLETE;
+			done.header.size = sizeof(done);
+			done.header.seqno = seqno;
+			done.cb_obj_id = ((RgfxResource *)cb).rgfxObjId;
+			done.status = RGFX_CB_OK;
+			CHECK(completion.postFromHost(&done, sizeof(done)));
+			reader.pump();
+			[cb waitUntilCompleted];
+			CHECK(cb.status == MTLCommandBufferStatusCompleted);
+			// Named once in all.
+			std::lock_guard<std::mutex> hold(src.lock);
+			CHECK(src.retired == std::vector<uint64_t>({seqno}));
+			CHECK(src.named == std::vector<uint64_t>({seqno}));
+		};
+
+		// Signalling: named by the time its doorbell rings, with nothing held and behind a held
+		// destroy, whose call the kext gets on its own.
+		for (id<MTLEvent> event : {(id<MTLEvent>)shared, (id<MTLEvent>)plain}) {
+			for (bool behind : {false, true}) {
+				id<MTLCommandBuffer> cb = draw(event);
+				fresh(behind);
+				uint64_t seqno = 0;
+				std::vector<uint64_t> atDoorbell;
+				kext.rung = [&] {
+					seqno = taken();
+					atDoorbell = src.seen();
+				};
+				[cb commit];
+				CHECK(kext.calls == (behind ? "BD" : "D"));
+				CHECK(seqno != 0 && atDoorbell == std::vector<uint64_t>({seqno}));
+				complete(cb, seqno);
+			}
+		}
+
+		// Signalling, behind a create the kext refuses: its event alone goes, and it names nothing,
+		// which would hold the surface's locks for a write that never comes.
+		{
+			fresh(false);
+			kext.refuse = true;
+			id<MTLBuffer> untaken = [heap newBufferWithLength:256
+			                                          options:MTLResourceStorageModePrivate];
+			CHECK(untaken != nil);
+			id<MTLCommandBuffer> cb = draw(plain);
+			kext.calls.clear();
+			[cb commit];
+			CHECK(kext.calls == "BD");
+			failsWithItsEventSignalled(cb, plain, 1, submit, completion);
+			CHECK(src.seen().empty());
+			kext.refuse = false;
+			CHECK(ser.postHeldCreates());
+		}
+
+		// Signalling nothing: named after its doorbell, or in the call that publishes it.
+		{
+			id<MTLCommandBuffer> cb = draw(nil);
+			fresh(false);
+			uint64_t seqno = 0;
+			std::vector<uint64_t> atDoorbell;
+			kext.rung = [&] {
+				seqno = taken();
+				atDoorbell = src.seen();
+			};
+			[cb commit];
+			CHECK(kext.calls == "D" && seqno != 0 && atDoorbell.empty());
+			complete(cb, seqno);
+			cb = draw(nil);
+			fresh(true);
+			[cb commit];
+			CHECK(kext.calls == "PKN" && src.seen().empty());
+			seqno = taken();
+			CHECK(kext.namedSeqno == seqno);
+			{
+				std::lock_guard<std::mutex> hold(src.lock);
+				src.named.push_back(seqno);
+			}
+			complete(cb, seqno);
+		}
+
+		// Scheduled as its doorbell rings, on another thread: named before its handler runs. No
+		// publish goes to the kext here, whose call holds the handler until it has named them.
+		writer.setBatchPublish(nullptr);
+		{
+			id<MTLCommandBuffer> cb = draw(nil);
+			dispatch_semaphore_t ran = dispatch_semaphore_create(0);
+			std::vector<uint64_t> atHandler;
+			std::vector<uint64_t> *const at = &atHandler;
+			Source *const source = &src;
+			[cb addScheduledHandler:^(id<MTLCommandBuffer> c) {
+				(void)c;
+				*at = source->seen();
+				dispatch_semaphore_signal(ran);
+			}];
+			fresh(false);
+			uint64_t seqno = 0;
+			bool inPost = false;
+			std::thread scheduler;
+			kext.rung = [&] {
+				seqno = taken();
+				RgfxCbScheduled s = {};
+				s.header.type = RGFX_EVT_CB_SCHEDULED;
+				s.header.size = sizeof(s);
+				s.header.seqno = seqno;
+				s.cb_obj_id = ((RgfxResource *)cb).rgfxObjId;
+				CHECK(completion.postFromHost(&s, sizeof(s)));
+				scheduler = std::thread([&] { reader.pump(); });
+				inPost = dispatch_semaphore_wait(
+				             ran, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+			};
+			[cb commit];
+			scheduler.join();
+			CHECK(inPost && atHandler == std::vector<uint64_t>({seqno}));
+			complete(cb, seqno);
+		}
+		writer.setBatchPublish(&PublishingKext::batchPublish);
+		drainRing(control);
+		CFRelease(surface);
 	}
 }
 
@@ -5667,6 +5985,7 @@ void rgfxProtocolTests(const char *self)
 	test_commit_hands_its_publish_to_the_held();
 	test_a_buffer_held_on_one_thread_goes_before_a_commit_on_another();
 	test_a_publish_names_the_surfaces_its_buffer_writes();
+	test_writes_are_named_before_a_program_can_be_told();
 	rgfxRunFairShare(self, "--protocol-fair-share", "commit-counts-only-the-held-it-posted");
 	test_doorbell_page_rings_at_its_first_byte();
 	test_render_barriers();

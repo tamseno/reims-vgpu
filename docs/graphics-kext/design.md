@@ -4653,7 +4653,8 @@ instead, and a wheel's notches do in an arm64 guest ("An arm64 guest" below):
   60 points an event went back a page, and any slower swipe lifted it by a hair
   and let it spring back, however far it went. A gesture counts as sideways
   while it has gone further sideways than up or down, and one told already until
-  it has gone twice as far.
+  it has gone twice as far. A host's window sends the scroller none that begins
+  sideways where the guest has a trackpad ("The guest's trackpad").
 - **The device.** From a guest's `SCROLL_DEVICES` to its next reset, a
   window's scroll (`PointerLink::scroll`) is owed as a `SCROLL_STEP`, or as a
   `SCROLL` where the guest names no `RGFX_SCROLL_DEVICE_GLIDE`, and posted
@@ -4685,8 +4686,8 @@ instead, and a wheel's notches do in an arm64 guest ("An arm64 guest" below):
   | host | what the window is told | source | in the guest |
   |---|---|---|---|
   | macOS | the gesture's phases, and the system's own momentum with its phases | AppKit's `NSEvent` (`phase`, `momentumPhase`) | only arm64 guests run there, and get both through their virtual tablet, not through this kext |
-  | Linux, Wayland | that the fingers scroll and that they lift (`wl_pointer.axis_source`, `axis_stop`); no momentum, which is left to the client | the protocol's text (`wayland.xml`, version 5). SDL 3.4.22 drops both events (read, `SDL_waylandevents.c`), so the window listens beside it (`native/linux/fingers.rs`) | the gesture, then the guest's own coast |
-  | Linux, an X server's touchpad on libinput | that a touchpad scrolls (the driver's `libinput Tapping Enabled` property, which it gives no other device) and that the fingers lift (a scroll event whose valuators have not changed); no momentum | read, not run with fingers on a touchpad: the X server's libinput driver posts libinput's last event of a scroll as it is (`xf86libinput_handle_axis`), and GTK 3 takes it for the end. SDL 3.4.22 sends on each change of the valuators and nothing else (`SDL_x11xinput2.c`), so the window reads the events in SDL's hook ahead of it (`native/linux/x11_fingers.rs`) | the gesture, then the guest's own coast |
+  | Linux, Wayland | that the fingers scroll and that they lift (`wl_pointer.axis_source`, `axis_stop`); no momentum, which is left to the client | the protocol's text (`wayland.xml`, version 5). SDL 3.4.22 drops both events (read, `SDL_waylandevents.c`), so the window listens beside it (`native/linux/fingers.rs`) | up and down, the gesture, then the guest's own coast; sideways, two fingers on the guest's trackpad ("Linux's swipes") |
+  | Linux, an X server's touchpad on libinput | that a touchpad scrolls (the driver's `libinput Tapping Enabled` property, which it gives no other device) and that the fingers lift (a scroll event whose valuators have not changed); no momentum | read, not run with fingers on a touchpad: the X server's libinput driver posts libinput's last event of a scroll as it is (`xf86libinput_handle_axis`), and GTK 3 takes it for the end. SDL 3.4.22 sends on each change of the valuators and nothing else (`SDL_x11xinput2.c`), so the window reads the events in SDL's hook ahead of it (`native/linux/x11_fingers.rs`) | as under Wayland |
   | Linux, XWayland, or an X server's touchpad on another driver | distance alone, as SDL's event has it | read: XWayland sends the event of the lift too, but shows every pointer as one device of its own, a wheel among them, without the property (`xwayland-input.c`) | the distance |
   | Windows 11 with the touchpad calls (`RegisterTouchpadCapableWindow`), a precision touchpad | each finger of a gesture of two, with its place on the touchpad | measured on 26H2 with fingers the system injects (`native/windows/touchpad.rs`), and with none on a touchpad: the lab's Windows host has none | the fingers themselves, on the guest's trackpad ("The guest's trackpad"); no scroll |
   | Windows, any other | distance alone, as SDL's event has it, the system's own coasting among it | `WM_MOUSEWHEEL` and `WM_MOUSEHWHEEL` carry an amount (`SDL_windowsevents.c`); they are what Windows makes of a gesture a window does not take (measured, 26H2) | the distance |
@@ -4755,8 +4756,8 @@ settings.
 - **When it is there.** A guest shows its Trackpad settings for as long as it
   has a trackpad, so the kext makes it only for a host that has a touchpad: at
   the first `TOUCHES`, one of no finger, which the window has sent as the
-  pointer first moves over it, on Linux once a touchpad has scrolled or
-  pinched there, on a Mac once fingers have rested, pinched or twisted there
+  pointer first moves over it, on Linux once a touchpad has scrolled, pinched
+  or swiped there, on a Mac once fingers have rested, pinched or twisted there
   (`PointerLink::has_touchpad`), and which each start of the
   guest gets again. Windows is asked for its touchpads as the window opens: the
   first gesture on one plugged in later scrolls by the wheel, and has the guest
@@ -4775,15 +4776,43 @@ settings.
   (Wayland's `zwp_pointer_gesture_pinch_v1`, the X server's
   `XI_GesturePinchUpdate`, both by SDL): the window puts two fingers of its
   own in the middle of the trackpad and moves them apart and together by as
-  much (`touch::apart`). AppKit tells a Mac's window of a pinch and of a twist
-  (`magnifyWithEvent:`, `rotateWithEvent:`), and the two fingers turn as far
-  too (`touch::Turning`).
-- **Linux's sideways swipe** stays a scroll ("Scrolling"), though on this
-  trackpad it could go back in a browser, as macOS then sets how far it
-  scrolls. Fingers on this trackpad scroll 170 points for 30 mm in 1.5 s, 230
-  in 0.6 s, 530 in 0.25 s and 2300 in 0.1 s, the coast included (measured,
-  26.7.2). Linux's scrolling gives 350 points for them at any speed (worked
-  out from libinput's scale), so a slow swipe would go half as far as it does.
+  much (`touch::turned`). Wayland's compositor also tells how far they turned,
+  which SDL 3.4.22 leaves out (read from its code) and the window hears itself
+  (`native/linux/gestures.rs`), and they turn around each other by as much.
+  AppKit tells a Mac's window of a pinch and of a twist (`magnifyWithEvent:`,
+  `rotateWithEvent:`), and the two fingers turn as far too (`touch::Turning`).
+- **Linux's swipes** are told as how far the fingers went, never where they
+  are. The window puts a row of its own on this trackpad for them, which begins
+  with room ahead of it and goes as far (`touch::Row`). libinput gives 0.9 x
+  0.2968 of each 1000th of an inch, whatever the pointer's speed is set to
+  (`touchpad_constant_filter`, read from its code, 1.15 to 1.29).
+  - *Two fingers that begin more sideways than up or down* go there to the
+    lift, so a browser can follow them back and forward, and the window scrolls
+    nothing beside them. By the scroller it can't ("Scrolling").
+  - *Two fingers that begin up or down* stay the scroller's in an x86-64 guest.
+    It coasts and stretches pages there already, and macOS sets how far fingers
+    on this trackpad scroll: 170 points for 30 mm in 1.5 s, 230 in 0.6 s, 530 in
+    0.25 s and 2300 in 0.1 s, the coast included (measured, 26.7.2). Linux's
+    scrolling gives 315 points for them at any speed (worked out from
+    libinput's scale), so a slow swipe would go about half as far as it does.
+    An arm64 guest has no precise scroller, and the host's tablet knows no
+    gesture of Linux's, so there they go to this trackpad too.
+  - *Three fingers and four* go there under Wayland, while the guest gets the
+    shell's keys and from a beginning over the image, where the compositor
+    passes them on (`zwp_pointer_gesture_swipe_v1`). GNOME's shell acts on them
+    over any window, so the window does not ask for them where
+    `XDG_CURRENT_DESKTOP` names GNOME. libinput speeds these up with the hand
+    above 130 mm a second and by the pointer's speed setting
+    (`touchpad_accel_profile_linear`), so the guest's fingers then go farther
+    than the hand.
+  - *A finger more or less* makes another gesture of one under way: libinput
+    ends the first before it begins the second. The window lifts the first one's
+    fingers before the next one's touch, also where it hears of the second
+    first, as SDL's events of a pass come before the gestures'.
+
+  All of this is read from the code of the parties and tested with events
+  written by hand. No real touchpad has been tried, and which desktops pass
+  which gestures on has not been.
 - **A Mac's sideways swipe** goes to this trackpad, and the rest of a Mac's
   scrolling to vmapple's tablet. By the tablet no browser follows a swipe: macOS
   takes the first step of its sideways gesture and drops the rest, and Safari
@@ -4796,18 +4825,22 @@ settings.
 - **Coasting.** macOS coasts on from the gesture by itself, until a finger
   touches the trackpad. The host's window knows how long that is from the speed
   the fingers lifted at (`Gesture::coast`, from times measured on 11.7.11,
-  14.8.9 and 26.7.2), and has Windows tell it of a touch meanwhile, or sees it
-  among the Mac's fingers. It then rests a finger on the guest's trackpad for
+  14.8.9 and 26.7.2), and has Windows tell it of a touch meanwhile, sees it
+  among the Mac's fingers, or hears from a Wayland compositor that fingers rest
+  on the touchpad (`zwp_pointer_gesture_hold_v1`), which ends the scroller's
+  coast too. It then rests a finger on the guest's trackpad for
   half a second: macOS stops at once, and makes no click of a touch that long
   with tapping to click on (measured, from 0.4 s).
 - **One movement, one way.** The window decides for each of the touchpad's
   movements, as it begins, whether its fingers go to the guest's trackpad or
   its distance scrolls the guest, and Windows sends a window that takes a
   gesture's fingers no scroll of it. AppKit tells of both, and the window drops
-  the scroll of a swipe whose fingers it sends. An arm64 guest's scrolling is
+  the scroll of a swipe whose fingers it sends. Linux tells of the scroll alone,
+  which becomes one or the other, and a swipe the window ended early stays off
+  both until the fingers lift. An arm64 guest's scrolling is
   vmapple's tablet's, not the kext's: the kext names its trackpad alone, so the
-  device refuses the window's scroll and the window sends it to the tablet, and
-  no scroll and no finger goes both ways.
+  device refuses the window's scroll and the window sends it to the tablet, or a
+  Linux touchpad's to the trackpad, and no scroll and no finger goes both ways.
 - **No finger left behind.** A guest that starts again has a new trackpad with
   none on it, and the device forgets at the guest's reset what it owed the last
   one. A VM that comes back from a suspension has lost the window whose lift
@@ -5205,7 +5238,12 @@ after it is posted and before its commit returns (selector 0x10c: the queue,
 the buffer's seqno, and a pair of the block's offset and the surface's
 IOSurfaceID for each surface), or in the call by which the kext publishes it ("A
 commit behind held messages is one call"), and its completion retires the
-queue's writes up to it once any copy is written back (selector 9). Only a
+queue's writes up to it once any copy is written back (selector 9). Where the
+host finishes the buffer before the commit has named it, the completion names
+its writes, then retires them: a CPU lock asks for a download only after a write
+the kext was told of. A buffer that signals an event names them before it is
+posted, as a program may lock the surface once the event is at its value, and
+one with a scheduled handler before that handler runs. Only a
 holder of a block names it, only for one of its own queues, and the kext keeps a
 block's surface only where the surface's memory holds the block's pages, so no
 process makes another's locks wait (§14, "CPU locks").
@@ -5819,6 +5857,33 @@ device's life, and the kext reads it once.
   none, which fails its command buffer as out of memory. The rings, command buffers' bodies,
   surface copy blocks, the scanout and the cursor stay in the region, and
   the ICB slots where they were (the kext's chunks, else the region).
+- **Where a Shared heap's bytes lie.** Over its block, as made, and where
+  the GPU has memory of its own (`hasUnifiedMemory` NO), in that memory from
+  the post of the first command buffer that names the heap or a buffer in it
+  until an app asks for what only the block can give: a buffer's `contents`,
+  a GPU address in the heap, a texture in it. macOS 27's MPSGraph keeps a
+  graph's intermediates in Shared heaps and never asks, and over the block
+  every kernel read and write of them crosses the PCIe link. The bundle makes
+  the heap again under its own id, `HEAP_CREATE` as a Private one and later
+  `HEAP_OVER_POOL` over its block, and each buffer in it with
+  `BUFFER_AT_OFFSET`, so the host sees only commands it had: it lets go of
+  what an id named before once nothing uses that any more. The heap reads zero
+  there, as the host zeroes each heap it makes in a Private block ("A block's
+  bytes", below). The first ask waits
+  for the command buffers in flight that name the heap, has the bytes copied
+  once into the block and leaves the heap there for good, so the CPU and the
+  GPU never have two copies to keep in step. A heap goes to the GPU's memory
+  only while the process's such heaps take at most half of
+  `recommendedMaxWorkingSetSize` and all it holds at most the whole, and only
+  by a command buffer that cannot wait for the app: one that waits for an
+  event not yet at its value, and any posted while the process has such a one
+  posted, runs with the heaps it names over their blocks. A heap that hadn't
+  gone yet goes at the next commit that names it once none before it is in
+  flight and nothing waits, with one copy of the bytes the GPU wrote; one that
+  had is back over its block for good, so none goes back and forth. A process that
+  asked for eight such heaps' bytes, and for more than half of all that went,
+  keeps its next heaps over their blocks. The block stays the heap's
+  throughout (`RgfxHeapHome.hpp`).
 - **Empty slabs kept.** A class keeps two empty slabs of the pool, and
   large buffers' own slabs are cached, as the region's are ("Shared and
   Managed buffers lie in slabs", above), each for 2 s at most, the cache up
@@ -5865,6 +5930,13 @@ its kext sets that bit and the device took the feature.
   nothing and keeps no list of blocks: the host holds each against the
   context. The take happens on the thread whose create found no room, and
   only then.
+- **A block's bytes.** Neither a take nor a give zeroes a block, so it comes
+  with what another process may have left in it, and a range used again with
+  what its last object did. The host zeroes the range of each buffer and heap
+  it makes there, with a GPU fill that nothing waits for: after the work that
+  named the range's last object, whose destroy comes only once that work has
+  completed, and before every command buffer the guest posts after the create,
+  on any queue.
 - **What a block holds.** A take says what the context will place in its block,
   the `PRIVATE_TAKE`'s `holds`: `RGFX_PRIVATE_HOLDS_BUFFERS`, buffers alone, or
   `RGFX_PRIVATE_HOLDS_ANYTHING`. The bundle takes one kind for its Private
@@ -5887,22 +5959,30 @@ its kext sets that bit and the device took the feature.
   where its desktop alone held no more (**measured** on an Iris Xe, a macOS
   14.8.10 guest). On a host that mixes, the same program held what it did before
   the two kinds (**measured** on a Radeon RX 7900 XTX: 561 MiB of blocks at
-  most, and 674 MiB kept apart). In ordinary use, on a card that needs them
-  apart, it is 32 to 64 MiB of blocks (**measured** on a GeForce RTX 2080 of 8
-  GiB, a macOS 14.8.10 guest, the memory read at the same moments of both runs):
+  most, and 674 MiB kept apart).
 
-  | in use | blocks before, now | the process's memory by the driver's account before, now |
-  |---|---|---|
-  | the desktop | 160, 208 MiB | 609, 657 MiB |
-  | and Safari with three pages | 768, 832 MiB | 822, 928 MiB |
-  | and a full-HD film in a fourth, after 20 s | 784, 848 MiB | 1073, 1173 MiB |
-  | after 45 s | 784, 816 MiB | 1073, 1153 MiB |
-  | after 70 s | 784, 816 MiB | 1076, 1156 MiB |
+  A host keeps the kinds apart only where rt has other memory for the buffers
+  (its `Device::keeps_buffer_blocks_apart`): on an NVIDIA card with resizable
+  BAR on, from driver 580, whose memory that the host sees is on the card's main
+  heap and is never compressed. With resizable BAR off, blocks of both kinds
+  would come of one memory, and the host mixes. In ordinary use keeping them
+  apart took about 32 to 64 MiB of blocks (**measured** on a GeForce RTX 2080 of
+  8 GiB with resizable BAR off, which was told to keep them apart until the host
+  took rt's word, a macOS 14.8.10 guest, one boot of each):
 
-  It was one boot of each. At the desktop two boots of one version differed by
-  as much as 48 MiB, and the build of before was older in more than this,
-  metal2vulkan's version too, so not all of the difference need be the two
-  kinds'.
+  | in use | blocks before the two kinds | kept apart | mixed again |
+  |---|---|---|---|
+  | the desktop | 160 MiB | 208 MiB | 176 MiB |
+  | and Safari with three pages | 768 MiB | 832 MiB | 720 MiB |
+  | and a full-HD film in a fourth, after 20 s | 784 MiB | 848 MiB | 752 MiB |
+  | after 45 s | 784 MiB | 816 MiB | 752 MiB |
+  | after 70 s | 784 MiB | 816 MiB | 752 MiB |
+
+  The figures compare only roughly: at the desktop two boots of one version
+  differed by as much as 48 MiB, the first build was older in more than this,
+  metal2vulkan's version too, and in the last boot each moment is counted from
+  the page being drawn, not from its opening. The driver's account of the
+  process was 30 to 180 MiB below the boot kept apart at the same moments.
 
   The word is a promise that lets the host give the buffers' blocks memory that
   a texture of the GPU's own layout cannot lie in. The textures over a buffer's
@@ -6425,6 +6505,15 @@ a texture's a Shared buffer of the slabs where the device takes
   which the runtime announces. `BUFFER_DID_MODIFY_RANGE` is the platform's
   `didModifyRange:` of the range, and a blit's synchronize of the buffer the
   platform's own.
+  The runtime takes a range at the commit of a command buffer whose encoders
+  name the buffer, as a discrete Mac GPU does. A residency set's buffer is
+  reached by its address with nothing naming it, so on the arm64 device a
+  command buffer that uses a set, or is committed to a queue that holds one,
+  names in a compute pass after its last encoder each Managed buffer that
+  joined the set or was told changed since a buffer named it
+  (`RgfxResidentChanges.hpp`). It names it written, so that later ranges go
+  over alone and undo no write of a kernel's beside them. A commit asks a
+  set's list for its count and walks nothing where it is empty.
 - **A texture** takes its form from the platform's answer of whether the GPU
   shares the CPU's memory:
   - **Shared memory:** one copy. A one-level 2D texture of one slice and
@@ -6462,6 +6551,11 @@ a texture's a Shared buffer of the slabs where the device takes
     that drew it, as vertices or indices, with no question asked of it, draws
     from a Managed buffer the bundle makes over the same bytes
     (`MANAGED_BUFFER_CREATE`), and so does each one after.
+  - Which image that is: WebKit's `libANGLE-shared.dylib`, and the
+    `libGLESv2.dylib` of an app built on Chromium. Since Chrome 152 Chromium links
+    ANGLE into the browser's framework, whose name is the product's. So a
+    framework of an app's is taken for ANGLE's in the process Chromium starts with
+    `--type=gpu-process`, where ANGLE runs in every product.
   - Every CPU write of ANGLE's comes with a question of the buffer: its
     `contents` before, its `storageMode` after. One asked before there is a copy
     starts the count again; one asked later puts the buffer back in place for

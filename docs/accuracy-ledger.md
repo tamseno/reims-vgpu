@@ -56,6 +56,7 @@ code.
 | A blit's copy between a buffer and a multisampled colour texture of another format than `R8Uint`, `R16Uint`, `R32Uint`, `RG32Uint` and `RGBA32Uint`, made without `PixelFormatView` usage | the samples pass through one image copy of the device's, which may write another code of the same value: an `R8Snorm` -1 of code 0x80 came in as 0x81 on a Radeon RX 7900 XTX (metal2vulkan's measurement) |
 | The device's `AVERAGE` resolve of a multisampled colour attachment whose format has Metal's resolve rule | at 2 and 4 samples a unorm, snorm or packed 16-bit channel within one code of Metal's and an sRGB one within two (NVIDIA at 4 samples; one elsewhere) on RADV, ANV, NVIDIA and lavapipe, each rounding an 8-bit tie down; a float channel in its last bits, unbounded; wholly at a NaN or infinite sample |
 | A render pass whose `visibilityResultType` is `Accumulate` | each `Counting` mode's result is added into the low 32 bits of the word at its offset, its high 32 bits kept, and each `Boolean` one ORed into its word, as Metal on an Apple M3 Max (macOS 27.0.1) does; Metal on a Radeon Pro 5300M and a UHD Graphics 630 (macOS 26.7.1) writes each result in place of the word, as a `Reset` pass writes it (rt's measurement, its `VisibilityResultType` docs). So an x86 guest whose device presents as a discrete GPU reads the sum where that GPU's own Metal writes in place |
+| A render pass whose last `setVisibilityResultMode:offset:` is `Disabled`, at a word the pass did not count | the word keeps its value. On an Apple M3 Max (macOS 27.0.1) Metal left 0 there in 27 such rows of metal2vulkan's case, over an older pass's count or the program's own bytes, in a pass of the `Reset` type that had set a mode before; in 48 others it kept the word, so no program can rely on either (metal2vulkan's measurement) |
 | A fragment function's read of its own colour attachment (`[[color(n)]]`) on a device whose attachment feedback loop and coherent tile-image colour reads rt takes (`VK_EXT_shader_tile_image`; the `rt capabilities:` line at the device's open names it, `tile_image_color_read`), which reads the attachment's tile image in place, with no barrier, rt's static note `PrecisionNote::UndefinedFetchInHelpers` (`metal2vulkan-degrade-undefined-fetch-in-helpers`) | in a helper invocation the value read is undefined where the device's `shaderTileImageReadFromHelperInvocation` is false, so a derivative of a value computed from it can differ from Metal's at a primitive's edge, where Metal's helper threads read the attachment's value; elsewhere the value is Metal's. Not measured on rt. A device without the form reads through the feedback loop or its input attachments, defined in a helper, under rt's `UnorderedFetchWithinDraw` note instead (metal2vulkan's `docs/API.md`, read) |
 | A fragment function's read of its own colour attachment past the device's input attachments, on a device without the attachment feedback loop that takes fewer than 8 (`[[color(7)]]` where they take 7, as Intel's Windows driver reports) | reads a copy of the attachment made before the draw, so where triangles of one draw overlap it reads what the attachment held before the draw, and Metal what the triangle under it left. A device with the loop, or with 8, has none of it (metal2vulkan's runtime README, read) |
 | The device's copy of 32-bit float depth values into a `Depth32Float` texture or `Depth32Float_Stencil8`'s depth (`replaceRegion:`, a Managed texture's upload, a blit copy from a buffer), rt's static note `PrecisionNote::RestrictedDepthUpload` | within [0, 1] exact, but a device may store a denormal or -0.0 as +0.0; outside [0, 1] the device's: RADV and ANV (Mesa 26.2.6, the 780M and Iris Xe) clamp to [0, 1] and store a NaN as +0.0, NVIDIA (620.70.06, the RTX 3090) keeps every bit, and a comparison reads what was stored; Metal keeps all 16 probe values bit for bit and compares them unclamped (M3 Max, Radeon Pro 5300M, UHD 630); measured on rt by metal2vulkan at 64be1d50ae |
@@ -318,8 +319,8 @@ codes raw, does not keep. A write with blending off is made. Since metal2vulkan 
 with a `BGR10_XR_sRGB` attachment is made with its fetch and its blend, as for `BGR10_XR` below, and
 since metal2vulkan 1c5575f35c so is one with a `BGRA10_XR_sRGB` attachment, whose alpha is linear:
 the fetch decodes the attachment's signed sRGB codes, and the function blends in linear light, a
-blend whose colour term needs the blend colour or a second source refused (`Translation-Format`);
-since metal2vulkan f3f9a26e03 that
+blend whose colour term needs a second source refused (`Translation-Format`; one by the blend
+colour too, before metal2vulkan ad56a54459); since metal2vulkan f3f9a26e03 that
 blend first clamps its source and the attachment's colour to `[-0.7529, 1.2510]`, as Metal does,
 and rounds at each draw's store, where Metal keeps `half` through the pass. A pass that resolves
 into a texture of either averages the linear values, by a draw of rt's behind the pass, within 3
@@ -345,6 +346,44 @@ code). Since metal2vulkan 2d78d33a4a, a `BGR10_XR` blend with a destination colo
 reverse subtraction, refused before (`Translation-Format`), is made too: the function computes it
 over a read of the attachment, as the next blend below, on the decoded values and with a destination
 alpha of one (read from code).
+Since metal2vulkan ad56a54459, three kinds of blend refused before are made (its measurements
+against an M3 Max, and read from code). A blend by the encoder's blend colour or its alpha, on
+`BGR10_XR`, `BGRA10_XR` and their `_sRGB` twins, is computed by the function, but for a fade (the
+source times the colour and the destination times one minus it, or the other way round) on the two
+linear formats, which is the device's own: Vulkan clamps the colour to `[0, 1]` there, where Metal
+takes the format's whole range, so a fade by a colour outside it stores a code up to 439 from
+Metal's (`metal2vulkan-degrade-extended-range-blend-window`). A blend of `BGR10_XR` or `BGRA10_XR`
+that would need a second output, at an attachment other than 0 or beside another one the function
+writes, is computed by the function too. So is the colour of a blend of `RGB10A8_2P_XR10` by the
+destination's alpha, the saturated source alpha, the source's colour as the destination's factor,
+the destination's colour outside a multiply, the blend colour or a reverse subtraction. The
+function reads two planes for the destination's alpha, and overlapping fragments of one draw have no
+order through the feedback loop, so such a blend can mix an older colour with a newer alpha. A
+factor of the function's own second output stays refused (`Translation-Format`).
+
+A fragment function's `[[stencil]]` output is the fragment's own stencil reference where the
+driver lists `VK_EXT_shader_stencil_export`, as in Metal. NVIDIA's drivers don't list it, and the
+runtime does without (metal2vulkan's README and code; its measurements, on an RTX 2080). A
+function that writes a stencil, or a stencil and a depth, and nothing else is drawn once for each
+bit, and fragments of one draw that meet at a sample leave the OR of their values, where Metal
+keeps the last one's. Since metal2vulkan caac229c99, one that writes a colour or memory beside it
+is drawn once and its values are stored behind it, as Metal's come out; its pipeline was refused
+before (`Translation-StencilExport`), and all its draws were lost. Refused there now: at the draw,
+which the encoder skips (rt's `Draw` gap of `StencilOutput`), a stencil compare that the output
+decides and, beside a colour or memory, faces that replace other bits, a `Replace` where a test
+fails and any other change of the stencil beside a `Replace`; and as the state is made, eight
+colours, a blend of two sources, a logic operation, mesh pipelines whose function writes the
+stencil alone, and indirect command buffers. The draws added are counted (`rt-stencil-bit-draws`).
+
+On a Radeon of the RDNA 3 generation under Mesa's RADV, a blended draw, a draw without blending and
+a blended draw over the same pixels, with no barrier between them, can leave a few pixels where the
+last blended over what lay there before the second (metal2vulkan's measurements, with a plain Vulkan
+program on an integrated one whose clock was low; whether the driver or the card does it is open).
+RADV clears a small colour target of one sample by such a draw. A pass that begins with a clear
+waits for the blended draws before it on every RADV device since metal2vulkan 8b666ee684. The three
+draws inside one pass can still come out so, where the second covers a few hundred pixels at most
+and its fragments read no texture and no memory. Metal keeps their order.
+
 Since metal2vulkan 3369f2f19a, the runtime takes a device without Vulkan's `dualSrcBlend`.
 There the function computes a `BGR10_XR` blend whose colour's destination factor is the source's
 colour or one minus it, over a read of the attachment, which the attachment feedback loop orders
@@ -382,7 +421,11 @@ second lowering, where Metal makes none. The padded 10-bit planes, `R10Unorm_X6`
 metal2vulkan 9a44008f05, by a function lowered again while one that shaders may reach lives; the
 handle's upper half names the format, which the guest's bundle writes (`RgfxManagedLayout.hpp`).
 Work encoded while none lived, which then reaches one so, reads values Vulkan leaves undefined,
-where Metal's reads the codes (read from code). Since metal2vulkan 37c2dccc50, a view of an `RGB10A8_2P_XR10` texture in
+where Metal's reads the codes (read from code). A linear sample of a `BGRA10_XR` texture filters
+its texels' alphas as they are and clamps the sum to `[0, 1]`, where Metal clamps each texel's
+first: up to 0.36 apart in a texture of random bytes (metal2vulkan's measurement against an M3
+Max). Only bytes the program wrote itself hold an alpha outside that range: a pass and a
+function's write clamp it. Since metal2vulkan 37c2dccc50, a view of an `RGB10A8_2P_XR10` texture in
 that format, over a texture that holds its alpha plane, is made too: it takes that plane of its
 own levels and slices. Since metal2vulkan 37fb6b7e91, so is a view in that format of a texture over a surface's two planes: it takes both planes of the surface, and rt's copies of them where it copies them. Since metal2vulkan ea3ae5c095, a texture of it over plane 0 of a two-plane
 IOSurface that is not a view of a shape's image of the surface's device cache is rt's texture over
@@ -427,15 +470,22 @@ is refused elsewhere (`Translation-SubgroupOperations`): metal2vulkan measured K
 the M3 Max and the UHD 630's Windows driver without it, and RADV, ANV, NVIDIA and lavapipe with
 it.
 
-A residency set, which only arm64 guests make, tells the host of its textures over an IOSurface and
-its buffers over the app's own memory, and of nothing else it holds (read from code). Its buffers
-need no telling, as the GPU reaches them by address, and its indirect command buffers are
-`rt-unbuilt-icb`'s. Three kinds of texture that a shader reaches through a handle, with neither
-`useResource:usage:` nor `useHeap:`, differ from Metal's, with nothing refused or counted. In a
-format the device has no storage images of (an sRGB, a 5-bit or a shared-exponent one), a write is
-lost and a read answers zeros. A render target the device keeps in a layout of its own is read in
-that layout, which Vulkan leaves undefined. And a heap's texture placed over another resource's
-bytes, first reached so, may be read before the GPU has made it ready.
+A residency set, which only arm64 guests make, tells the host of what it holds that the host works
+on only where a command buffer names it (read from code): its textures over an IOSurface, its
+buffers over the app's own memory, and its Managed buffers as they join it and at each
+`didModifyRange:` (`RgfxResidentChanges.hpp`). A texture over a buffer whose texels the device keeps
+in an image of their own (rows it doesn't take, or an app's own memory on a GPU with memory of its
+own), reached through a set and a handle alone, reads old bytes over a Shared buffer, and a kernel's
+write of one never reaches the buffer (measured on an RTX 2080 in a macOS 27.3 guest,
+`guest/bundle/tools/residency_probe.m`). `useResource:usage:` in the encoder makes both right by the
+runtime's rule for its copies (read from code). The rest needs no telling, as the GPU reaches it by
+address, and its indirect command buffers are `rt-unbuilt-icb`'s. Three kinds of texture that a
+shader reaches through a handle, with neither `useResource:usage:` nor `useHeap:`, differ from
+Metal's, with nothing refused or counted. In a format the device has no storage images of (an sRGB,
+a 5-bit or a shared-exponent one), a write is lost and a read answers zeros. A render target the
+device keeps in a layout of its own is read in that layout, which Vulkan leaves undefined. And a
+heap's texture placed over another resource's bytes, first reached so, may be read before the GPU
+has made it ready.
 
 A compute pipeline state whose kernel calls through a visible function table is made, whether the
 kernel takes its table at a buffer index or from an argument buffer, and its handles and tables are
@@ -533,6 +583,7 @@ that takes a Mac's for granted meets the difference (the M3 Max's answers:
 | `maxBufferLength` is at most 2 GiB, and a longer buffer or heap is nil. An M3 Max answers 41,747,087,360 | `BUFFER_LENGTH_CAP`, `crates/reims-vgpu/src/graphics/device_info.rs` |
 | `maxThreadgroupMemoryLength` is 32,752 on a GPU of 32,768 bytes of shared memory, where a Mac answers 32,768: a kernel that takes the last 16 bytes runs at whole threadgroups, and a dispatch of its with threadgroups cut at the grid's edge is refused | `crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`, the module doc |
 | A texture buffer's offset is a multiple of the host GPU's own alignment (`minimumTextureBufferAlignmentForPixelFormat:`), or it is refused. A Mac takes any multiple of 16, so it differs only on a GPU that answers more | `crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`, the module doc |
+| On a GPU with memory of its own, a Shared heap lies in that memory from the first commit that names it, where nobody asked for its bytes or an address in it by then, until the first such ask (`contents` of a buffer in it, a `gpuAddress`, a texture in it). That ask waits until the command buffers in flight that name the heap have ended, where a Mac answers at once, and the CPU and the GPU share the bytes from then on. A kernel that spins on a word of the heap until the CPU writes it, which Metal doesn't promise to work, so spins until the host ends the work as hung, and the ask answers then; one whose app asked before the first commit gets the word, as on a Mac | `guest/bundle/src/RgfxHeapHome.hpp` |
 
 ## The loss of the device
 

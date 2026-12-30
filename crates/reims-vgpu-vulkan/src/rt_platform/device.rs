@@ -66,6 +66,7 @@ use crate::core::platform::device::{
 };
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::icb::{KeptCommands, LiveStates};
+use crate::core::platform::os::Clock as _;
 use crate::core::platform::stage::StageFills;
 use crate::core::platform::types::{ArgumentLayout, NsErrorText, PixelFormatInfo, SizeAndAlign};
 use crate::core::platform::values::{
@@ -1899,7 +1900,7 @@ fn facts(
         // SAFETY: as above.
         device_local: unsafe { identity::device_local_bytes_of(instance, physical) },
         shared_limit: None,
-        buffers_apart: (floor.driver_bugs).contains(&rt::floor::DriverBug::AliasCompression),
+        buffers_apart: device.keeps_buffer_blocks_apart(),
         page_size,
         heap_buffer_page_private: {
             let sized = device.heap_buffer_size_and_align(page_size, STORAGE_PRIVATE);
@@ -2826,6 +2827,23 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
             log::error!("the wait for the GPU's work to end failed: {error}");
             false
         })
+    }
+
+    /// rt makes a Shared allocation of 16 MiB on a thread of its own once a take left it no wholly
+    /// free one, and tells of its end by its bytes alone: idle, as no block lies in it. A take
+    /// lowers them before it answers, so memory taken before this call is not counted as ready. Where
+    /// rt makes none, as for want of memory, this waits `within`.
+    fn wait_shared_ready(&self, within: std::time::Duration) -> bool {
+        let clock = crate::os::OsClock::new();
+        let began = clock.now_mono();
+        let unit = rt::MemoryClass::Shared.block_len();
+        while self.rt().counters().gauges().shared_idle_bytes < unit {
+            if clock.now_mono().saturating_duration_since(began) >= within {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
     }
 
     /// rt's `Device::settle_managed_copies`.

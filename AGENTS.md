@@ -131,15 +131,15 @@ don't run it. The table has those a landing runs here
 compiles, clippy, the tests of what changed, each once on one machine, and what
 GitHub's runners cannot do. **GitHub's CI runs the rest after the push**: the
 library's tests that need no GPU on Linux, macOS and Windows, its device tests
-on lavapipe, all of reims-ctl's tests on the three, rustdoc, the guest's tests,
-and QEMU's build and tests ([docs/development.md](docs/development.md), "CI"). A
+on lavapipe, all of reims-ctl's tests on the three, the Mac's rustdoc, the guest's
+tests, and QEMU's build and tests ([docs/development.md](docs/development.md), "CI"). A
 red run there is mended forward at once, before the next landing. Measured on
 the M3 Max on 2026-11-20, the workspace's tests take 13 s of GPU time after
 their build (`cargo nextest run --workspace`, 2260 tests).
 
 | the change touches | check it with |
 |---|---|
-| the library (`crates/reims-vgpu*`), the C API or its header | while the change is being made, `cargo xtask check --since development`, which lints and tests only the crates it reaches; for its landing, `cargo xtask check --lints` on Linux, and `scripts/internal/mac-lints.sh library` where a file of the Mac's own changes; where a crate whose tests make a GPU device changes (`reims-vgpu`, `-vulkan`, `-c`, `-graphics`, `-video`), the workspace's tests on a GPU of each kind, AMD, NVIDIA, Intel and the Mac's, there but for those that open a window (`scripts/internal/test-archive.sh`, `mac-tests.sh`) |
+| the library (`crates/reims-vgpu*`), the C API or its header | while the change is being made, `cargo xtask check --since development`, which lints and tests only the crates it reaches; for its landing, `cargo xtask check --lints` and rustdoc, as GitHub's CI runs it, on Linux, and `scripts/internal/mac-lints.sh library` where a file of the Mac's own changes; where a crate whose tests make a GPU device changes (`reims-vgpu`, `-vulkan`, `-c`, `-graphics`, `-video`), the workspace's tests on a GPU of each kind, AMD, NVIDIA, Intel and the Mac's, there but for those that open a window (`scripts/internal/test-archive.sh`, `mac-tests.sh`) |
 | what the Vulkan platform ends the process on, or what device info, GPU families or feature queries answer | the library's checks; before it lands, a cold boot of each guest the change can reach (1) |
 | a `.metal` source of the Vulkan crate, `shaders.metal` among them | `cargo xtask metallibs` on a Mac, committing the metallibs it writes with the change; then the library's checks |
 | the video crate (`crates/reims-vgpu-video`), or its arms in `reims-vgpu` | the library's checks; both crates' ignored tests of the arms on an AMD, an Intel and an NVIDIA card (2); where the `vaapi` module's decoders change, the conformance suite, `crates/reims-vgpu-video/tools/h264-check.sh` and `hevc-check.sh`, on a VA-API host (2); where the `videotoolbox` module or its arm changes, `crates/reims-vgpu-video/tools/vt-check.sh` on a Mac (3) |
@@ -480,7 +480,7 @@ concurrent work.
 - **potluck is the only scheduler.** Every build, test, boot and copy on a
   machine shared with other projects is a potluck job, and what it asks for is
   the only lock and the only order: no permit, token, booking or fence beside
-  it, and no waiting for another session's word. Two full checks at once can
+  it but a lane's hold (below), and no waiting for another session's word. Two full checks at once can
   exceed a machine's RAM, so each job reserves what it takes. `--gpu` holds a
   GPU for the job, `--exclusive` gives a timing run the whole machine
   (`--hold-line` keeps later jobs from starting beside it), and `--ram`
@@ -496,6 +496,13 @@ concurrent work.
   our jobs without a GPU at a time is `land.atmost` there: a refused one goes
   to another machine, and with 0 it takes only jobs that hold a GPU. One that
   overheats gives each of our jobs so many CPUs alone, `land.cpus`.
+  A lane that measures on a machine holds it with `scripts/internal/hold.py
+  MACHINE LANE 90m`, for 3 hours at most: until then only jobs with its label
+  `lane=LANE` go there, and landings take another machine or wait. It is the one
+  booking beside potluck, and binds our jobs alone. No job of ours starts beside
+  another lane's job labelled `timed=yes`, of any project: the script refuses
+  it, but where both lanes agreed on it, with `--beside JOB`. So a job that
+  measures time has that label.
 - **Stop only the processes you started**, by their pids.
 
 ## Conventions

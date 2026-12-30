@@ -317,6 +317,7 @@ use super::copied::Kind;
 use super::descriptor::rt_texture_descriptor;
 use super::device::{OVER_ROWS, RtDevice};
 use super::diag::{Call, ImportPath, InBuffer, Made, Shape};
+use super::known_range::{Bytes, KnownRange};
 use super::texture::{self, RtTexture, refused_metal};
 use super::tiled::{self, Tiled};
 use super::unbuilt::{Unbuilt, refuse, rt_refused, rt_refused_nil};
@@ -1643,15 +1644,15 @@ pub(super) enum Naming {
     Bytes(HostPtr),
 }
 
-/// The known block of `class` that holds the `length` bytes at GPU address `pin` and is the one
-/// `naming` names, and their offset in it.
+/// The `length` bytes at GPU address `pin`, where a known block of `class` holds them that is the
+/// one `naming` names.
 pub(super) fn known_at(
     device: &RtObj<RtDevice>,
     pin: u64,
     length: u64,
     class: rt::MemoryClass,
     naming: Naming,
-) -> Option<(rt::Block, u64)> {
+) -> Option<KnownRange> {
     let known = device.known_blocks();
     let (block, offset) = known.at(pin, length)?;
     let named = match naming {
@@ -1661,7 +1662,7 @@ pub(super) fn known_at(
             first.and_then(|first| first.checked_add(offset)) == Some(at.addr().to_u64())
         }
     };
-    (block.class == class && named).then_some((block, offset))
+    (block.class == class && named).then(|| KnownRange::new(block, offset, length))
 }
 
 /// The buffer at `pin` of `length` bytes and options `o`, where the range lies in the known block
@@ -1681,7 +1682,8 @@ fn in_known(
         Storage::Managed => return None,
     };
     let named = Naming::Block(pin.block?);
-    let (block, offset) = known_at(device, pin.at, length, class, named)?;
+    let range = known_at(device, pin.at, length, class, named)?;
+    let (block, offset) = range.kept(Bytes::WrittenByTheMake);
     match device.rt().new_buffer(block.id, offset, length, zero_from) {
         // In a copy's block, the buffer holds the copy and syncs it, as the copy's own buffer
         // does (the module's docs, "A copy at the refusal point").
@@ -1739,6 +1741,7 @@ pub(super) fn take(
     length: u64,
     holds: BlockHolds,
 ) -> Result<rt::Block, NilCause> {
+    super::overlap::asking(sel, class, length);
     let taken = match holds {
         BlockHolds::Anything => device.rt().take_block(class, length),
         BlockHolds::Buffers => device.rt().take_buffer_block(class, length),
@@ -1908,9 +1911,13 @@ fn no_copy(
     let (shared, private) = (rt::MemoryClass::Shared, rt::MemoryClass::Private);
     let copy = pin.filter(|_| two_copies).and_then(|pin| {
         let named = Naming::Block(pin.block?);
-        known_at(device, pin.at, length, private, named)
+        let range = known_at(device, pin.at, length, private, named)?;
+        Some(range.kept(Bytes::WrittenByTheMake))
     });
-    let at = |pin: Pin| known_at(device, pin.at, length, shared, Naming::Bytes(first));
+    let at = |pin: Pin| {
+        let range = known_at(device, pin.at, length, shared, Naming::Bytes(first))?;
+        Some(range.kept(Bytes::TheObjects))
+    };
     // Whether the block was known before this make: not a copy made for it.
     let (block, offset, deallocator, known) = match pin.filter(|_| !two_copies).and_then(at) {
         Some((block, offset)) => (block, offset, Some(Arc::clone(slot)), true),
@@ -3993,6 +4000,17 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         self.host_contents()
     }
 
+    /// Of a buffer rt maps the bytes of, a touch of each stretch the kernel maps at once
+    /// (`crate::os`'s `fault_in`), on Linux. Of any other, nothing.
+    #[cfg(target_os = "linux")]
+    fn map_pages(&self) {
+        let rt = self.rt.get();
+        if let Some((first, rt)) = rt.and_then(|rt| Some((rt.contents()?, rt))) {
+            // SAFETY: rt keeps the buffer's bytes mapped while the buffer lives.
+            unsafe { crate::os::fault_in(first, rt.length()) };
+        }
+    }
+
     /// Of a Managed buffer, rt's, which copies the range into its device copy at the next commit,
     /// or the whole of a short buffer whose device copy the GPU wrote nothing of (rt's
     /// `Buffer::did_modify_range`), as an AMD Mac does
@@ -5561,6 +5579,67 @@ mod tests {
         assert_eq!(taken(), [false], "a heap's own block");
         assert!(!refuses(heap.id, 0, 0x1000), "a heap's own block");
         assert!(known.forget(guest.id).is_some());
+    }
+
+    /// On the GPU the test holds: once the wait for ready Shared memory ends, rt holds a unit of 16
+    /// MiB no block lies in, though the takes ahead of it left none, so the next take makes nothing
+    #[test]
+    fn shared_memory_is_ready_after_the_wait_for_it_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let unit = rt::MemoryClass::Shared.block_len();
+        let scratch = || (device.new_scratch_buffer_of_length(unit, 0)).expect("a scratch buffer");
+        let taken: Vec<_> = (0..4).map(|_| scratch()).collect();
+        assert!(device.wait_shared_ready(std::time::Duration::from_secs(10)));
+        assert!(device.rt().counters().gauges().shared_idle_bytes >= unit);
+        let made = pool_allocations_here();
+        let next = scratch();
+        assert_eq!(pool_allocations_here(), made, "the next take makes nothing");
+        drop((taken, next));
+    }
+
+    /// Once its pages are mapped, a write to each page of a scratch buffer waits for nothing: on the
+    /// GPU the test holds, in 16 MiB nobody touched, it faults on fewer than one page in 64, where a
+    /// driver that maps 16 at a fault takes one in 16. Such a fault beside a make of the driver's can
+    /// hold every vCPU (`os/linux/first_touch.rs`). No claim for a CPU device, whose memory is the
+    /// process's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scratch_buffer_s_mapped_pages_take_writes_without_a_fault_on_vulkan() {
+        const PAGE: usize = 4 << 10;
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let raw = device.rt().raw();
+        // SAFETY: the instance and physical device are rt's, read only, while the device lives.
+        let properties =
+            unsafe { (raw.instance).get_physical_device_properties(raw.physical_device) };
+        if properties.device_type == ash::vk::PhysicalDeviceType::CPU {
+            return;
+        }
+        let faults = || {
+            // SAFETY: `rusage` is plain numbers, all zeros valid, and the call fills it.
+            unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &mut usage), 0);
+                usage.ru_minflt + usage.ru_majflt
+            }
+        };
+        let len = rt::MemoryClass::Shared.block_len();
+        let piece = (device.new_scratch_buffer_of_length(len, 0)).expect("a scratch buffer");
+        piece.map_pages();
+        let first = piece.contents().as_ptr::<u8>();
+        assert!(!first.is_null());
+        let before = faults();
+        for at in (0..len.to_usize()).step_by(PAGE) {
+            // SAFETY: a byte of the buffer, which nothing else uses.
+            unsafe { first.add(at).write_volatile(1) };
+        }
+        let took = faults() - before;
+        let pages = len.to_usize() / PAGE;
+        assert!(
+            took < i64::try_from(pages / 64).unwrap(),
+            "{took} faults over {pages} pages"
+        );
     }
 
     /// On the GPU the test holds: a scratch buffer is a Shared buffer of the length asked,

@@ -148,7 +148,7 @@ use reims_vgpu_vulkan::core::platform::{Handle, Platform};
 use reims_vgpu_vulkan::core::present_call;
 use reims_vgpu_vulkan::core::raise::{Raise, RaiseId, RaiseResult};
 use reims_vgpu_vulkan::core::sync::Mutex;
-use reims_vgpu_vulkan::core::work::SerialQueue;
+use reims_vgpu_vulkan::core::work::{SerialQueue, standby};
 use reims_vgpu_vulkan::first_time;
 use reims_vgpu_vulkan::rt_platform::RestoreFence;
 use reims_vgpu_vulkan::rt_platform::device::serves_a_device;
@@ -760,6 +760,8 @@ pub struct GraphicsDevice<P: ApiPlatform = DefaultPlatform> {
     awaits: Awaits<P>,
     /// The guest, which what writes its memory back as it found it holds meanwhile.
     _guest: reims_vgpu_vulkan::guest_hold::Guest,
+    /// The threads that stand ready for what the guest asks, on the process's own platform.
+    _ready: Option<standby::Ready>,
 }
 
 /// What a device made to load a snapshot ([`GraphicsConfig::loads_snapshot`]) puts off until the
@@ -790,6 +792,13 @@ pub const LET_GO_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 /// before it is refused. A command buffer that waits for an event the guest signals never ends
 /// while the VM is stopped.
 pub(crate) const GPU_IDLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a load waits for the platform to have Shared memory ready for the guest's first takes
+/// ([`GpuDevice::wait_shared_ready`]). A make took up to 1.6 s on a Radeon 780M (measured, 12-28).
+/// The VM's picture stands still for the wait, as it would for the make once the guest runs.
+///
+/// [`GpuDevice::wait_shared_ready`]: reims_vgpu_vulkan::core::platform::device::GpuDevice::wait_shared_ready
+const SHARED_READY_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a snapshot's save, and a quiesce for one, waits for the pipelines being compiled before
 /// it is refused. A cold compile can take a minute, and the VM's picture stands still meanwhile.
@@ -951,6 +960,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// (none, or one its driver refused).
     pub fn with_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
         entry::run(|| {
+            // Before the GPU's driver is loaded.
+            let ready = P::is_process(&platform).then(standby::keep_ready);
             let count = display_count(&config)?;
             let pool_host = pool_host(&config)?;
             let pool_host_memory = config.pool_host_memory;
@@ -1703,6 +1714,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     video: Mutex::new(awaited_video),
                 },
                 _guest: guest,
+                _ready: ready,
             })
         })
     }
@@ -2990,8 +3002,28 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 }
             }
 
+            // The memory the guest's first copies of its surfaces take, made while nothing of the
+            // guest's is submitted: a driver may hold every submission for the whole of a make. Of
+            // 32 makes of 20 ms or more after a resume, 23 came within 2 s of it, most at these
+            // pieces, and held up command buffers for 55 to 190 ms (measured, 12-29). The save says
+            // whether the device had any: a guest whose surfaces lie in place needs none.
+            let clock = control.platform.clock();
+            let began = clock.now_mono();
+            if snap.live_values.copy_pieces {
+                control.decoder().make_staging_pieces_now(&control.device);
+            }
+            let ready = !blocks || control.device.wait_shared_ready(SHARED_READY_WITHIN);
+            // Last, as nothing makes memory now: on Linux a page's first touch beside a make can hold
+            // up every thread that asks for the address space, the vCPUs among them, until the make
+            // ends. In 37 resumes on a Radeon 780M the vCPUs stood so three times, for 68 to 80 ms,
+            // about when the first copies wrote into these pieces (measured, 12-30). Left to those
+            // copies where the platform still makes memory: a touch would wait for that make.
+            if snap.live_values.copy_pieces && ready {
+                control.decoder().map_staging_pieces();
+            }
+
             log::info!(
-                "snapshot_load summary: dev_queues={} surface_pages={} records={} presented={:?} events={} shared_events={} bufs={} caches={}",
+                "snapshot_load summary: dev_queues={} surface_pages={} records={} presented={:?} events={} shared_events={} bufs={} caches={}, the first copies' memory {} in {} ms",
                 dev_snap.queues.len(),
                 n_surface_pages,
                 n_records,
@@ -3000,8 +3032,20 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 snap.live_values.shared_events.len(),
                 snap.live_values.buffers.len(),
                 snap.live_values.surface_caches.len(),
+                if snap.live_values.copy_pieces {
+                    "made"
+                } else {
+                    "not needed"
+                },
+                clock
+                    .now_mono()
+                    .saturating_duration_since(began)
+                    .as_millis(),
             );
             Self::gpu_idle(&control, Refused::load)?;
+            for presented in &control.presented {
+                presented.answers.loaded();
+            }
             self.go_on();
             control.decoder().post_owed(&snap.shares);
             self.device.resumed();
@@ -4053,6 +4097,9 @@ impl<P: Platform> Presented<P> {
             Shows::Surface(id, texture) => self.swap(id, texture),
         };
         self.changed();
+        if anew {
+            self.say_first_since_load(taken);
+        }
         // The texture shown before, where a release of its block waits for it, is handed over
         // once the display no longer shows it, and the window asked for a look: a plane that
         // still shows it takes it off at that look, whether or not the window draws (`direct`,
@@ -4096,6 +4143,21 @@ impl<P: Platform> Presented<P> {
             None => self.answers.answered_at_show(answer, taken),
         }
         hold
+    }
+
+    /// The display shows a picture of a present `taken` then: the first since the VM's load has a
+    /// line, which tells a report how long the person looked at the picture of the save, and whether
+    /// the guest was late with a new one or its drawing took long
+    /// ([`PresentAnswers::first_since_load`]).
+    fn say_first_since_load(&self, taken: present::Taken) {
+        if let Some([came, shown]) = self.answers.first_since_load(taken) {
+            log::info!(
+                "the guest's first picture since the VM's load is shown {} ms after the load ended: \
+                 the guest presented it after {} ms",
+                shown.as_millis(),
+                came.as_millis()
+            );
+        }
     }
 
     /// The display shows `texture` (the surface `id`'s), or the scanout for `None`: the hold of

@@ -33,6 +33,11 @@ pub fn free_memory_beside_guest() -> Option<u64> {
 pub fn free_memory() -> Option<u64> {
     compile_helper::free_memory()
 }
+/// What the host has available now, in bytes, whatever caps the process (Linux's `MemAvailable`):
+/// for a line that says how full the host was; `None` where the OS does not say.
+pub(crate) fn available_memory() -> Option<u64> {
+    compile_helper::available_memory()
+}
 /// The host's physical memory, in bytes; `None` where the OS does not say.
 pub fn host_memory() -> Option<u64> {
     compile_helper::host_memory()
@@ -114,6 +119,11 @@ pub(crate) use host_os::allocate_aliasable;
 /// (`os/macos/hints.rs`, "The wake path").
 #[cfg(target_os = "macos")]
 pub use host_os::ask_wake_slice;
+/// Maps the pages of a mapping of the GPU's memory before anybody writes there, on Linux, where a
+/// first touch beside a make of the driver's can hold every thread of the process that asks for
+/// the address space (`os/linux/first_touch.rs`).
+#[cfg(target_os = "linux")]
+pub(crate) use host_os::fault_in;
 /// Asks for the wake slice for the process's threads of a name, on Linux (`os/linux/hints.rs`).
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::give_wake_slice;
@@ -146,10 +156,17 @@ pub(crate) use host_os::keep_thread_name;
 /// more is followed by a trim of the heap on another, which hands back to Linux the memory the
 /// make's translation left free (`os/linux/heap_trim.rs`). Nothing on other hosts.
 pub use host_os::make_ended;
+/// The calling thread takes a name, for the system's tools and, on Linux, the pacing line, in place
+/// of the one it was started with (`os/<os>/threads.rs`, `os/linux/thread_times.rs`).
+pub(crate) use host_os::name_this_thread;
 /// How many files the process may have open, which a dma-buf's import takes one of for as long as it
 /// lives (`os/linux.rs`).
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::open_file_limit;
+/// The calling thread has the destructor of the thread-local variable that gives its whole name back
+/// registered now, on Linux (`os/linux/thread_times.rs`; `crate::core::work::thread`).
+#[cfg(target_os = "linux")]
+pub(crate) use host_os::register_thread_name;
 /// The CPU time of the calling thread, in nanoseconds, by which `rt_platform::overlap` tells a
 /// slow make that waited from one that worked: `CLOCK_THREAD_CPUTIME_ID` on Linux and macOS
 /// (`os/<os>/clock.rs`), `GetThreadTimes` on Windows (`os/windows/thread_times.rs`).

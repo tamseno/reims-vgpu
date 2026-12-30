@@ -460,6 +460,7 @@ use reims_vgpu_vulkan::core::platform::values::{BufferDesc, OptionSet, PagesAcce
 use reims_vgpu_vulkan::core::platform::{Handle, HostRange, Platform};
 use reims_vgpu_vulkan::core::raise::refusals;
 use reims_vgpu_vulkan::core::sync::{Mutex, MutexGuard};
+use reims_vgpu_vulkan::core::work::thread_name;
 
 use crate::platform::{KnownSwitch, ViewImports, ViewRunImports};
 use crate::polled::polled;
@@ -684,7 +685,7 @@ impl<P: Platform> Drop for HeldViews<'_, P> {
                 held.as_micros(),
                 self.by.file(),
                 self.by.line(),
-                std::thread::current().name().unwrap_or("a thread with no name")
+                thread_name().as_deref().unwrap_or("a thread with no name")
             );
         }
     }
@@ -3280,7 +3281,7 @@ impl<P: Platform> SurfaceViews<P> {
                 took.as_micros(),
                 by.file(),
                 by.line(),
-                std::thread::current().name().unwrap_or("a thread with no name")
+                thread_name().as_deref().unwrap_or("a thread with no name")
             );
         }
         known
