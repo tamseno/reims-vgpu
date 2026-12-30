@@ -394,6 +394,10 @@ fn optp(p: &Path) -> String {
     opt(&p.to_string_lossy())
 }
 
+/// The last option of reims-ctl's own in a VM's command: what follows its value is the VM's extra
+/// arguments, as a suspend tells them apart ([`crate::suspend`]).
+pub const LAST: &str = "-pidfile";
+
 pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
     let c = &vm.config;
     let mut a: Vec<String> = Vec::new();
@@ -1656,7 +1660,7 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         push(&["-global", &format!("usb-kbd.layout={}", kind.as_str())]);
     }
     push(&["-trace", SHUTDOWN_TRACE]);
-    push(&["-pidfile", &vm.pidfile().to_string_lossy()]);
+    push(&[LAST, &vm.pidfile().to_string_lossy()]);
     Ok(())
 }
 
@@ -1679,6 +1683,17 @@ impl Invocation {
             cmd.env(k, v);
         }
         cmd
+    }
+
+    /// An error that names the argument or the variable with a NUL in it, where one has: no program
+    /// can be given it, and the system's own error does not say which it is.
+    pub fn no_nul(&self) -> Result<()> {
+        let env = self.env.iter().map(|(k, v)| format!("{k}={v}"));
+        let mut given = self.args.iter().cloned().chain(env);
+        match given.find(|a| a.contains('\0')) {
+            Some(a) => bail!("QEMU can't be given {a:?}: a NUL character is in it"),
+            None => Ok(()),
+        }
     }
 
     /// A POSIX shell script that runs it, an option and its value to a line, after making the
@@ -1921,7 +1936,7 @@ pub(crate) mod tests {
     use crate::vm::*;
     use std::collections::BTreeMap;
 
-    fn linux() -> Host {
+    pub(crate) fn linux() -> Host {
         Host {
             os: Os::Linux,
             arch: Arch::X86_64,
@@ -2053,7 +2068,7 @@ pub(crate) mod tests {
         vm
     }
 
-    fn arm64_ctx(host: Host) -> Ctx {
+    pub(crate) fn arm64_ctx(host: Host) -> Ctx {
         Ctx {
             graphics_rom: std::path::PathBuf::new(),
             arm64: Some(Arm64Boot {
@@ -3299,14 +3314,15 @@ pub(crate) mod tests {
             os: Os::Linux,
             arch: crate::host::Arch::X86_64,
         };
-        let serial = |vm: &Vm, host| {
-            let args = invocation(vm, &arm64_ctx(host)).unwrap().args;
+        let serial_in = |vm: &Vm, ctx: &Ctx| {
+            let args = invocation(vm, ctx).unwrap().args;
             let after = |flag: &str| {
                 let at = args.iter().position(|a| a == flag);
                 at.map(|at| args[at + 1].clone())
             };
             (after("-serial").unwrap(), after("-chardev"))
         };
+        let serial = |vm: &Vm, host| serial_in(vm, &arm64_ctx(host));
         let buffer = "ringbuf,id=console,size=1048576";
         let log = vm.serial_log().display().to_string();
         let console = || String::from("chardev:console");
@@ -3319,11 +3335,7 @@ pub(crate) mod tests {
         // Where the counter is faster than a Mac's, it goes to the log.
         let mut ctx = arm64_ctx(linux);
         ctx.arm64.as_mut().unwrap().fast_counter = true;
-        let file = format!("file:{log}");
-        assert!(has(
-            &invocation(&vm, &ctx).unwrap().args,
-            &["-serial", &file]
-        ));
+        assert_eq!(serial_in(&vm, &ctx), (format!("file:{log}"), None));
         for f in [EACS_ISC, EACS_AUX] {
             std::fs::write(vm.dir.join(f), "").unwrap();
         }
@@ -3721,6 +3733,25 @@ pub(crate) mod tests {
             )
         );
         assert!(!cpu(false).contains("vmx"));
+    }
+
+    /// A NUL in an argument or a variable is said with the text it is in.
+    #[test]
+    fn a_nul_in_an_argument_is_named() {
+        let mut inv = Invocation {
+            program: "qemu".into(),
+            args: vec!["-cpu".into(), "max,model-id=A B".into()],
+            env: vec![("X".into(), "1".into())],
+            unset: Vec::new(),
+            dirs: Vec::new(),
+        };
+        inv.no_nul().unwrap();
+        inv.env[0].1.push('\0');
+        let said = inv.no_nul().unwrap_err().to_string();
+        assert!(said.contains(r#""X=1\0""#), "{said}");
+        inv.args[1].push_str("\0C");
+        let said = inv.no_nul().unwrap_err().to_string();
+        assert!(said.contains(r#""max,model-id=A B\0C""#), "{said}");
     }
 
     /// The guest's CPU gives the host CPU's brand string as its own (`model-id`), its commas

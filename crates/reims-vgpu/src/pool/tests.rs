@@ -1760,6 +1760,126 @@ fn a_take_that_uses_a_headroom_piece_has_the_next_made_at_once() {
     );
 }
 
+/// A pool on a clock the test moves, its headroom whole, whose guest presents: the pool, its
+/// blocks, its ledger and the clock.
+fn drawing(host: &Arc<Host>) -> (Pool, Arc<HostBlocks>, PoolLedger, Hand) {
+    let hand = Hand::default();
+    hand.on(Duration::from_secs(1));
+    let (pool, blocks) = pool_at(range(64), host, LONG, hand.clock());
+    let ledger = pool.ledger();
+    assert!(ledger.keep_headroom());
+    assert_eq!(host.wait_for(KEPT_CALLS), headroom_adds());
+    for (at, _) in headroom_pieces() {
+        pool.added(at).unwrap();
+    }
+    ledger.presented();
+    (pool, blocks, ledger, hand)
+}
+
+/// The range-specific target is used at startup and after a drawing pause.
+/// Advancing the test clock avoids waiting for the longer release delay.
+#[test]
+fn a_larger_reserve_is_replenished_at_the_first_drawing_pause() {
+    let host = Arc::new(Host::default());
+    let hand = Hand::default();
+    hand.on(Duration::from_secs(1));
+    let (pool, _) = pool_at(range(64), &host, LONG, hand.clock());
+    let extra = 2;
+    let kept = KEPT + extra;
+    pool.shared.state.lock().headroom = kept * BLOCK_LEN;
+    let ledger = pool.ledger();
+    assert!(ledger.keep_headroom());
+    let count = usize::try_from(kept).unwrap();
+    let adds: Vec<_> = (0..kept)
+        .map(|i| Call::Add(BASE + i * BLOCK_LEN, BLOCK_LEN))
+        .collect();
+    assert_eq!(host.wait_for(count), adds);
+    for i in 0..kept {
+        pool.added(BASE + i * BLOCK_LEN).unwrap();
+    }
+    ledger.presented();
+    assert_eq!(answer(&take(&ledger, 1, BLOCK_LEN)), Some((0, BLOCK_LEN)));
+    {
+        let mut st = pool.shared.state.lock();
+        assert_eq!(pool.shared.refill(&mut st), Some(REFILL_PAUSE));
+        assert!(st.asks.is_empty());
+    }
+    hand.on(REFILL_PAUSE);
+    pool.shared.wake();
+    assert_eq!(
+        host.wait_for(count + 1)[count],
+        Call::Add(BASE + kept * BLOCK_LEN, BLOCK_LEN)
+    );
+}
+
+/// While the guest draws, a take that uses a piece of the headroom has no block asked of the
+/// source, whose make can hold the display's submits, while [`DRAWING_HEADROOM`] is left; the
+/// piece short is asked for once the guest pauses
+#[test]
+fn a_headroom_piece_used_while_the_guest_draws_is_made_up_for_at_its_pause() {
+    let host = Arc::new(Host::default());
+    let (pool, blocks, ledger, hand) = drawing(&host);
+    let pieces = (HEADROOM - DRAWING_HEADROOM) / BLOCK_LEN;
+    for i in 0..pieces {
+        let rx = take(&ledger, 1, BLOCK_LEN);
+        assert_eq!(answer(&rx), Some((i * BLOCK_LEN, BLOCK_LEN)));
+    }
+    // Presents less than a gap apart, longer than a gap in all.
+    for _ in 0..3 {
+        hand.on(REFILL_PAUSE / 2);
+        ledger.presented();
+        pool.shared.wake();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(blocks.counts(), (KEPT_CALLS, 0));
+    assert_eq!(host.calls().len(), KEPT_CALLS);
+    // The pause wakes the pool's thread by itself, with no take, give or present.
+    hand.on(REFILL_PAUSE);
+    let calls = KEPT_CALLS + usize::try_from(pieces).unwrap();
+    let asked: Vec<Call> = (0..pieces)
+        .map(|i| Call::Add(PAST + i * BLOCK_LEN, BLOCK_LEN))
+        .collect();
+    assert_eq!(host.wait_for(calls)[KEPT_CALLS..], asked[..]);
+}
+
+/// A piece the guest used and emptied again while it drew leaves the headroom whole, so its pause
+/// has no block asked of the source: a desktop's windows, which open and close, make none
+#[test]
+fn a_headroom_piece_used_and_emptied_while_the_guest_draws_has_no_block_made() {
+    let host = Arc::new(Host::default());
+    let (_pool, blocks, ledger, hand) = drawing(&host);
+    assert_eq!(answer(&take(&ledger, 1, BLOCK_LEN)), Some((0, BLOCK_LEN)));
+    let Give::Given(carve) = ledger.give(1, 0, BLOCK_LEN, |_, _| false) else {
+        panic!("not given");
+    };
+    ledger.free(&[carve]);
+    hand.on(REFILL_PAUSE);
+    // Longer than the pool's thread sleeps until a pause.
+    std::thread::sleep(REFILL_PAUSE + Duration::from_millis(200));
+    assert_eq!(blocks.counts(), (KEPT_CALLS, 0));
+    assert_eq!(host.calls().len(), KEPT_CALLS);
+}
+
+/// A guest that draws and takes past [`DRAWING_HEADROOM`] has a block asked for at once for each
+/// piece short of it, and no more, so its takes still find pieces made ahead
+#[test]
+fn a_guest_that_draws_keeps_the_drawing_headroom() {
+    let host = Arc::new(Host::default());
+    let (_pool, blocks, ledger, _hand) = drawing(&host);
+    let pieces = (HEADROOM - DRAWING_HEADROOM) / BLOCK_LEN;
+    for i in 0..=pieces {
+        let rx = take(&ledger, 1, BLOCK_LEN);
+        assert_eq!(answer(&rx), Some((i * BLOCK_LEN, BLOCK_LEN)));
+    }
+    assert_eq!(
+        host.wait_for(KEPT_CALLS + 1)[KEPT_CALLS],
+        Call::Add(PAST, BLOCK_LEN)
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(blocks.counts(), (KEPT_CALLS + 1, 0));
+    assert_eq!(host.calls().len(), KEPT_CALLS + 1);
+}
+
 /// A source whose takes wait until the test opens its gate.
 struct Gated {
     blocks: HostBlocks,

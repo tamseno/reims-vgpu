@@ -1096,12 +1096,17 @@ line names the form taken (`graphics.rs`, `PoolMemory`). Its known gap is [qemu.
 itself is one of metal2vulkan-runtime's units, 16 MiB (`BLOCK_LEN`, read from rt), and a take longer
 than a unit has a piece of its own length. A piece's length is its block's, the source's rounding of
 the length asked (rt's 64 KiB, or the GPU's `bufferImageGranularity` where larger), and need not be whole 2 MiB: pieces start 2 MiB-aligned (`PIECE_ALIGN`),
-and carves stay on 64 KiB. The pool keeps 64 MiB of empty pieces as headroom
-(`HEADROOM`), from the guest driver's take of `POOL` on (`Host::pool_taken`), so the guest's first
-takes find them, and gives a piece above them that stays empty past `RELEASE_DELAY` back to the
-source, which keeps it ready or frees it. While the guest draws, those pieces stay until its first
-half second with no present and no commit, or 5 minutes, as a driver's free may hold a frame's
-submits (`pool.rs`, "While the guest draws"). Before a block goes back the pool takes its piece out of
+and carves stay on 64 KiB. When the driver takes `POOL`, the pool requests a reserve of
+empty pieces scaled to its address range, from 64 MiB to 256 MiB. Allocating a block can stall
+GPU submissions. During presentation the pool replenishes only the shortfall below 32 MiB
+(`DRAWING_HEADROOM`). After 500 ms without a present, the pool checks the full target again.
+Pieces the guest has already returned count towards it.
+
+Releasing a block also risks delaying a frame. A piece outside the reserve must remain empty
+for `RELEASE_DELAY` before the pool returns it to the source. By default the pool waits for
+five seconds without a present or a commit before releasing all eligible pieces. Under
+continuous drawing it keeps them up to five minutes (see `pool.rs`, “While the guest draws”).
+Before a block goes back the pool takes its piece out of
 the lookups, asks the host to remove it (`pool_remove`) once the device's holds on it are gone, and
 gives the block back once the host says it is out (`pool_removed`), its thread waiting for neither
 meanwhile, so the source may free any block it gets back at once: no guest access and no thread

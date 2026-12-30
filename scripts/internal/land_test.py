@@ -512,6 +512,26 @@ class Ctl(Origin):
         self.assertIn("-E 'test(/^install::/)'", plan.ctl)
         self.assertIn("-E 'test(/^view::/)'", self.plan("Makefile").ctl)
 
+    def test_the_tests_that_read_every_source_run_for_a_change_to_any(self):
+        self.commit("one that reads them", {"crates/reims-ctl/src/testenv.rs": 'fn a(e: &str) -> bool { (e == "rs") }\n',
+                                            "crates/reims-restore/apfs/src/tree.rs": "// none\n"})
+        plan = self.plan("crates/reims-ctl/src/suspend/tests.rs")
+        self.assertEqual(plan.legs, ["ctl-lints", "ctl-sources", "ctl-tests"])
+        self.assertIn("-E 'test(/^testenv::/)'", plan.sources)
+        self.assertNotIn("testenv", plan.ctl)
+        self.assertEqual(len(plan.sources.splitlines()), 1)
+        self.assertIn("ctl-sources", self.plan("crates/reims-restore/apfs/src/tree.rs").legs)
+        self.assertNotIn("ctl-sources", self.plan("scripts/b.sh", LIBRARY).legs)
+
+    def test_a_landing_never_leaves_those_out(self):
+        self.commit("one that reads them", {CTL: 'fn a(e: &str) -> bool { (e == "rs") }\n'})
+        for words in (("--skip", "ctl-sources=run by its author"), ("--green", "ctl-sources=n-123456")):
+            said = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(said):
+                self.land(*words, "change")
+            self.assertIn(f"{words[0]} ctl-sources: ", said.getvalue())
+            self.assertEqual(self.runs, [])
+
     def test_none_where_no_module_changed(self):
         self.assertEqual(self.plan("crates/reims-ctl/Cargo.lock", "scripts/b.sh").legs, ["ctl-lints"])
 
@@ -705,6 +725,29 @@ class RedRun(Origin):
         self.assertEqual(code, 0)
         self.at(later)
         self.assertEqual(self.push(), (2, later))
+
+
+class Empty(Origin):
+    """A branch that adds nothing to what is on origin, beside one that does."""
+
+    def refused(self, *words):
+        said = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(said):
+            self.land(*words)
+        self.assertEqual(self.runs, [])
+        self.assertEqual(self.git("ls-remote", self.origin, "development").split()[0],
+                         self.git("rev-parse", "origin/development"))
+        return said.getvalue()
+
+    def test_one_that_was_reset_stops_the_landing_with_its_name(self):
+        self.git("branch", "mend", "origin/development")
+        self.assertIn("mend, at ", self.refused("--push", "--fixes-ci", "mend", "change"))
+        self.assertEqual(list(self.main.glob(f"target/land/*/{land.MENDS}")), [])
+
+    def test_so_does_one_whose_commit_landed_already(self):
+        self.assertEqual(self.land("--push", "change"), 0)
+        self.git("fetch", "-q", "origin")
+        self.assertIn("change, at ", self.refused("change"))
 
 
 class Behind(Origin):
@@ -1020,6 +1063,17 @@ class Here(unittest.TestCase):
         self.assertEqual([s for s in said if "cancel" in s], ["cancel a-1", "cancel a-3"])
         self.assertIn("wait -q --max-wait 30s a-2", said)
         self.assertEqual((self.root / f"{'0' * 12}-ctl-lints.on").read_text(), "node=n1")
+
+    def test_the_lints_find_their_tools_on_a_machine_without_them(self):
+        landing, sent = self.landing(), []
+        landing.send = lambda line, answer: sent.append(line[-1]) or ("a-1", mock.Mock())
+        for tools in ("/shared/tools", ""):
+            config = lambda *words, tools=tools, **_: types.SimpleNamespace(stdout=tools if "land.tools" in words else "")
+            with mock.patch.object(land, "git", config):
+                for name in ("lints", "ctl-lints"):
+                    landing.job(name, 1, land.LEGS[name], land.LEGS[name].steps[0], ["node=n0"])
+        first = 'PATH="$PATH:/shared/tools"\n'
+        self.assertEqual([text.startswith(first) for text in sent], [True, False, False, False])
 
     def one_job(self, *answers):
         """What a leg on the Mac came to and said, with ANSWERS dispatch.sh's: whom it names, or None once it sends."""
