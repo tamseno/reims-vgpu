@@ -1,0 +1,144 @@
+import unittest
+
+import numpy as np
+
+from analyze import compare
+from feed import assets, movement, travel
+from pauses import breakdown
+from pulse import classify
+from vision import match_original, measure_arrivals
+
+
+class BenchChecks(unittest.TestCase):
+    def test_scroll_requires_agreement(self):
+        rng = np.random.default_rng(26)
+        a = rng.integers(0, 256, (224, 360), dtype=np.uint8)
+        b = np.roll(a, -9, axis=0)
+        self.assertEqual(movement(b, a)[0], 9)
+        b[:, 120:] = a[:, 120:]
+        self.assertEqual(movement(b, a)[0], 0)
+        self.assertEqual(movement(a, a)[0], 0)
+        b[:, 120:240] = np.roll(a[:, 120:240], -9, axis=0)
+        self.assertEqual(movement(b, a)[0], 9)
+
+    def test_unfilled_and_prefetched_tiles(self):
+        rows = [[i, 1, 2, 3, 4, 110, 1, 140, 16, 1] for i in range(80)]
+        rows[1][5] = 0
+        sample = dict(
+            visibleHeight=100,
+            offsets=[[10, 0], [110, 0], [210, 4000], [220, 4000]],
+            rects=[[0, 0, 0, 40, 100], [1, 50, 0, 40, 100]],
+            assets=rows,
+            height=4100,
+            width=100,
+            end=220,
+            reads=80 * 16,
+            decoded=79,
+        )
+        a = assets(sample, 0)
+        self.assertEqual(a["visible_tiles"], 2)
+        self.assertEqual(a["missed_tiles"], 1)
+        self.assertEqual(a["blank_area_pct"], 75)
+        self.assertEqual(a["visible_wait_p95"], 200)
+        sample["reads"] -= 1
+        with self.assertRaises(RuntimeError):
+            assets(sample, 0)
+
+    def test_scroll_time_includes_stalls_excludes_idle_after_threshold(self):
+        t = [10, 40, 60, 675, 695, 705, 800]
+        frames = [[2.0, v] for v in [20, 50, 50, 0, 60, 60, -50]]
+        r = travel(t, frames, 0, 1250, 0.1)
+        self.assertEqual(r["sustained_motion_ms"], 10)
+        self.assertEqual(r["distance_2400_ms"], 705)
+        self.assertEqual(r["travel_gap_max"], 635)
+        self.assertEqual(r["travel_over100"], 1)
+        self.assertEqual(r["full_motion_over100"], 2)
+        self.assertIsNone(travel(t, frames, 0, 695, 0.1)["distance_2400_ms"])
+
+    def test_samples_must_be_inside_pause(self):
+        samples = [
+            dict(
+                at=t, stats=[round(t * 1e9), 0, 0, i * 16], nic=[i * 512], events=i * 5
+            )
+            for i, t in enumerate([0, 0.1, 0.2, 0.3, 0.4, 0.5])
+        ]
+        d = dict(
+            inputs=[0, 601],
+            times=[99, 399, 450],
+            frames=[[3, 1], [3, 800], [3, 3]],
+            window_size=[1680, 944],
+            samples=samples,
+        )
+        x = breakdown(d)[0]
+        self.assertEqual(
+            (x["app_cpu_ms"], x["app_read_bytes"], x["nic_rx_kib"], x["guest_events"]),
+            (200, 32, 1, 10),
+        )
+
+    def test_comparison_retains_stalled_runs(self):
+        def row(dist, ok, gap=50):
+            return dict(
+                protocol="p",
+                store=dict(
+                    route_ok=ok, distance_2400_ms=dist, gap_max=gap, window_size=[10, 9]
+                ),
+            )
+
+        a = [row(2500, True), row(None, False, 1200)]
+        b = [row(2000, True)]
+        report = compare(a, b)[0]
+        self.assertEqual(report["before"]["metrics"]["gap_max"]["median"], 625)
+        self.assertEqual(report["before"]["valid"], 1)
+        self.assertEqual(report["before"]["n"], 2)
+        self.assertEqual(report["changes"]["distance_2400_ms"]["pct"], -20.0)
+        self.assertEqual(report["changes"]["distance_2400_ms"]["flag"], "few")
+        b[0]["store"]["window_size"] = [20, 18]
+        with self.assertRaises(ValueError):
+            compare(a, b)
+
+    def test_state(self):
+        def row(cpu, reads, ok=True):
+            return dict(
+                cpu=[cpu * 1000000, 0],
+                counts={"rt-shape-downloads": reads},
+                verified=ok,
+                n=18,
+            )
+
+        before = row(700, 72)
+        self.assertEqual(classify(before, row(1, 0)), "reused")
+        self.assertEqual(classify(before, row(630, 71)), "redrawn")
+        self.assertEqual(classify(before, row(280, 32)), "mixed")
+        self.assertEqual(classify(before, row(630, 0)), "unknown")
+        self.assertEqual(classify(before, row(1, 0, False)), "invalid")
+        self.assertEqual(classify(row(5, 0), row(5, 0)), "unknown")
+
+    def test_terminal_frame_and_reversion(self):
+        bad = [30.0] * 18
+        good = [0.0] * 18
+        frames = [bad, good, good, bad, good]
+        self.assertEqual(
+            measure_arrivals([-10, 50, 90, 200, 210], frames, good, 315)[2]["by"], 210
+        )
+        self.assertIsNone(
+            measure_arrivals([-10, 50, 90, 200, 210], frames, good, 300)[2]["by"]
+        )
+        self.assertIsNone(
+            measure_arrivals([-10, 50, 90, 200, 210], frames, bad, 410)[1]["by"]
+        )
+        self.assertIsNone(measure_arrivals([-10, 50], [bad, bad], good, 300)[1]["by"])
+        with self.assertRaises(RuntimeError):
+            measure_arrivals([10, 9], [bad, good], good, 99)
+
+    def test_order_is_part_of_the_contract(self):
+        rng = np.random.default_rng(189)
+        rgba = rng.integers(0, 256, (18, 96, 96, 4), dtype=np.uint8)
+        visible = rgba[:, 16:-16, 16:-16, :3][:, :, :, ::-1].copy()
+        self.assertEqual(match_original(visible, rgba)["bad"], [])
+        visible[[6, 11]] = visible[[11, 6]]
+        visible[2] = 0
+        self.assertEqual(match_original(visible, rgba)["bad"], [2, 6, 11])
+
+
+if __name__ == "__main__":
+    unittest.main()
