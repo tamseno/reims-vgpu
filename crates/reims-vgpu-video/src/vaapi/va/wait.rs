@@ -233,6 +233,7 @@ pub(crate) fn wait_for_delayed(
     what: &str,
     delay: Delay,
 ) -> Result<(), Error> {
+    let from = display.runtime().now();
     let mut late = None;
     let answer = device_wait::poll_until(&**display.runtime(), deadline, || {
         if delay.holds() {
@@ -249,6 +250,7 @@ pub(crate) fn wait_for_delayed(
     if let Some(error) = late {
         return Err(error);
     }
+    display.settle(from);
     match (answer, work) {
         (None, _) => Err(Error::Stalled(what.to_owned())),
         (Some(ffi::VA_STATUS_ERROR_UNIMPLEMENTED), Work::Surface(surface)) => {
