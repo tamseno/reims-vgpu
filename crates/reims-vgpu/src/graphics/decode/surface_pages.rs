@@ -336,8 +336,9 @@
 //! completion (metal2vulkan-runtime's, its `buffer` module's docs, "Read-only memory"), so a GPU
 //! write through its buffers never reaches the pages, as Metal's GPU drops it. The platform makes
 //! that copy from the pages' runs where they lie in the guest's RAM ([`ViewRunImports`]), but for a
-//! long view whose copy it reads again at each commit ([`copied_from_runs`]). A view copied so maps
-//! nothing: no one address has its bytes ([`SurfaceView::first`]), and a buffer over the block that
+//! long view read again at each commit whose runs cost more to read separately
+//! ([`copied_from_runs`]). A view copied so maps nothing: no one address has its bytes
+//! ([`SurfaceView::first`]), and a buffer over the block that
 //! the platform keeps outside the import is made over the runs mapped for it alone
 //! ([`super::GraphicsDecoder::pages_buffer`]). A view of a read-only block is cached apart: such a
 //! block takes only a cached view whose import drops the GPU's writes,
@@ -2380,7 +2381,7 @@ impl<P: Platform> SurfaceViews<P> {
         // Its import must see those writes, including when a cached import is rebuilt.
         let stage_ok = !late && imports.is_some() && stages_small_pages_for::<P>(length);
         let scattered_made = if !late
-            && (copied_from_runs(access, length)
+            && (copied_from_runs(access, length, &runs)
                 || (stage_ok && !access.read_only() && runs.len() > 1))
             && !copies
             && let Some(run_imports) = &run_imports
@@ -3349,7 +3350,7 @@ fn in_order<P: Platform>(memory: &MemoryMap<P>, key: &[(u64, u64)]) -> Option<Ve
     Some(runs)
 }
 
-/// The longest view of a read-only block the platform's copy is made of the runs of, 1 MiB, where
+/// Up to 1 MiB, read a read-only block from its runs however short they are, even where
 /// the copy is read again at each commit that uses it ([`copied_from_runs`]).
 const RUNS_READ_AGAIN: u64 = 1 << 20;
 
@@ -3360,10 +3361,20 @@ const RUNS_READ_AGAIN: u64 = 1 << 20;
 /// commits take back what the mapping cost: **measured** 2026-12-27 on a Radeon 780M, of single 4 KiB
 /// pages, 5 us a commit either way for 64 KiB, 24 against 29 us for 1 MiB, whose mapping took 130
 /// us, and 1.0 against 2.2 ms for 16 MiB, whose mapping took 1.9 ms.
-fn copied_from_runs(access: PagesAccess, length: u64) -> bool {
+/// Windows must split a placeholder and map and later unmap a section per piece. For runs
+/// averaging at least four guest pages, take the copy from RAM directly there. Keep the
+/// mapping for scattered single pages and preserve its refusal of physical address zero.
+fn copied_from_runs(access: PagesAccess, length: u64, runs: &[(u64, u64)]) -> bool {
     match access {
         PagesAccess::Writable => false,
-        PagesAccess::ReadOnly => length <= RUNS_READ_AGAIN,
+        PagesAccess::ReadOnly => {
+            length <= RUNS_READ_AGAIN
+                || (cfg!(windows)
+                    && runs.len().to_u64() <= length / (4 * GUEST_PAGE)
+                    && runs.iter().all(|&(address, _)| address != 0)
+                    // A failed run import could consume the saved address before the mapped retry.
+                    && reims_vgpu_vulkan::core::platform::made_again::import_asked().is_none())
+        }
         PagesAccess::Unchanging { .. } => true,
     }
 }
@@ -8892,13 +8903,17 @@ pub(in crate::graphics) mod tests {
     }
 
     /// The platform's copy of a read-only block's pages is made of their runs, with nothing mapped,
-    /// where it reads them once, however long the block, or where the block is short; a long one
-    /// read again at each commit is mapped ([`copied_from_runs`]), as any block the process may
-    /// write is.
+    /// where it reads them once, however long the block, or where the block is short. Long
+    /// views made of isolated pages keep one mapping for every subsequent read.
     #[test]
-    fn a_long_read_only_view_read_at_each_commit_is_mapped() {
+    fn a_long_read_only_view_of_single_pages_is_mapped() {
         let from_runs = |access| {
-            [RUNS_READ_AGAIN, RUNS_READ_AGAIN + 4096].map(|length| copied_from_runs(access, length))
+            [RUNS_READ_AGAIN, RUNS_READ_AGAIN + GUEST_PAGE].map(|length| {
+                let runs: Vec<_> = (1..=length / GUEST_PAGE)
+                    .map(|i| (2 * i * GUEST_PAGE, GUEST_PAGE))
+                    .collect();
+                copied_from_runs(access, length, &runs)
+            })
         };
         assert_eq!(from_runs(PagesAccess::ReadOnly), [true, false]);
         assert_eq!(from_runs(PagesAccess::Writable), [false, false]);
@@ -8908,6 +8923,37 @@ pub(in crate::graphics) mod tests {
                 [true, true]
             );
         }
+    }
+
+    /// A read-only block of long runs takes no extra mapping on Windows. The same run list
+    /// cannot change the choice for writable pages or bypass the mapping's address check.
+    #[test]
+    fn long_read_only_runs_can_supply_the_copy_directly() {
+        let len = 4 * RUNS_READ_AGAIN;
+        let mut runs: Vec<_> = (1..=len / (4 * GUEST_PAGE))
+            .map(|i| (8 * i * GUEST_PAGE, 4 * GUEST_PAGE))
+            .collect();
+        assert_eq!(
+            copied_from_runs(PagesAccess::ReadOnly, len, &runs),
+            cfg!(windows)
+        );
+        assert!(!copied_from_runs(PagesAccess::Writable, len, &runs));
+        use reims_vgpu_vulkan::core::platform::made_again::{self, ImportCapture, Number};
+        let saved = ImportCapture {
+            imported: false,
+            alloc_len: len,
+            offset: 0,
+            len,
+            gpu_address: 0x6_0000_0000,
+            opaque_buffer_address: 1,
+            opaque_memory_address: 2,
+        };
+        made_again::with(Some(Number::Import(saved)), || {
+            assert!(!copied_from_runs(PagesAccess::ReadOnly, len, &runs));
+            assert_eq!(made_again::import_asked(), Some(saved));
+        });
+        runs[1].0 = 0;
+        assert!(!copied_from_runs(PagesAccess::ReadOnly, len, &runs));
     }
 
     /// On the rt platform, multi-run read-only and unchanging pages blocks are imported directly

@@ -606,8 +606,8 @@ pub(super) unsafe fn import(
 /// A copy of the `len` bytes laid across the host page runs `runs`, made on `device` (as
 /// [`import`]), reading and merging directly against each 4 KiB page in `runs` without remapping
 /// them into a contiguous host virtual range. A single contiguous run uses [`Home::Contiguous`]
-/// directly with no page-pointer table; multiple runs store one 4 KiB pointer per chunk
-/// ([`Home::Scattered`]).
+/// directly. On Windows a mutable read-only copy of long runs can keep the runs themselves.
+/// Other copies take one pointer per chunk for random access ([`Home::Scattered`]).
 ///
 /// # Safety
 ///
@@ -627,6 +627,13 @@ pub(super) unsafe fn import_runs(
         .ok_or(Uncopied::NoMemory)?;
     let home = match runs {
         &[(ptr, run_len)] if run_len == len => Home::Contiguous(ptr),
+        _ if cfg!(windows)
+            && kind == Kind::Drops
+            && again.is_none()
+            && runs.len() <= total_chunks / 4 =>
+        {
+            Home::runs(runs, len).ok_or(Uncopied::NoMemory)?
+        }
         _ => {
             let mut pages = Vec::new();
             pages
@@ -2008,16 +2015,87 @@ mod base {
 
 use base::Base;
 
-/// Where a [`Copied`]'s host pages live: one contiguous virtual range, or one 4 KiB pointer per
-/// chunk directly into non-contiguous guest RAM runs.
+/// One mapped run, and the position of its end in the logical buffer.
+struct Run {
+    first: NonNull<u8>,
+    end: usize,
+}
+
+/// Where a [`Copied`]'s host pages live.
 enum Home {
     /// One contiguous mapping starting at the first byte.
     Contiguous(NonNull<u8>),
     /// One 4 KiB (`CHUNK`) pointer per chunk directly into guest RAM.
     Scattered(Box<[NonNull<u8>]>),
+    /// Guest RAM runs, in logical order. No two separate runs are treated as one allocation.
+    Runs(Box<[Run]>),
 }
 
 impl Home {
+    /// A list of whole runs spanning exactly `len` bytes. The end of each in the
+    /// logical buffer locates partial reads without a per-page table.
+    fn runs(runs: &[(NonNull<u8>, u64)], len: u64) -> Option<Self> {
+        let mut listed = Vec::new();
+        listed.try_reserve_exact(runs.len()).ok()?;
+        let mut end = 0_usize;
+        for &(first, bytes) in runs {
+            let n = usize::try_from(bytes).ok()?;
+            if n == 0 || !n.is_multiple_of(CHUNK) {
+                return None;
+            }
+            end = end.checked_add(n)?;
+            listed.push(Run { first, end });
+        }
+        (end != 0 && end.to_u64() == len).then(|| Self::Runs(listed.into_boxed_slice()))
+    }
+
+    /// Fill a range of whole chunks, clipping its first and last runs to that range.
+    ///
+    /// # Safety
+    ///
+    /// `at` and `past` are chunk boundaries within the home. Each source run is readable
+    /// and the target is the copy's own mapping, separate and writable to `past`.
+    unsafe fn copy_into(&self, copy: NonNull<u8>, at: usize, past: usize) {
+        // SAFETY: all offsets lie within the source run and destination the caller holds.
+        unsafe {
+            match self {
+                Self::Contiguous(first) => {
+                    std::ptr::copy_nonoverlapping(
+                        first.as_ptr().add(at),
+                        copy.as_ptr().add(at),
+                        past - at,
+                    );
+                }
+                Self::Scattered(pages) => {
+                    for chunk in at / CHUNK..past / CHUNK {
+                        std::ptr::copy_nonoverlapping(
+                            pages.get_unchecked(chunk).as_ptr(),
+                            copy.as_ptr().add(chunk * CHUNK),
+                            CHUNK,
+                        );
+                    }
+                }
+                Self::Runs(runs) => {
+                    let i = runs.partition_point(|r| r.end <= at);
+                    let mut start = if i == 0 { 0 } else { runs[i - 1].end };
+                    for run in &runs[i..] {
+                        let from = at.max(start);
+                        let end = past.min(run.end);
+                        std::ptr::copy_nonoverlapping(
+                            run.first.as_ptr().add(from - start),
+                            copy.as_ptr().add(from),
+                            end - from,
+                        );
+                        if end == past {
+                            break;
+                        }
+                        start = run.end;
+                    }
+                }
+            }
+        }
+    }
+
     /// Pointer to the first byte of `chunk` (`chunk < len / CHUNK`).
     ///
     /// # Safety
@@ -2030,6 +2108,13 @@ impl Home {
             Home::Contiguous(first) => unsafe { first.as_ptr().add(chunk * CHUNK) },
             // SAFETY: `chunk < pages.len()`, checked at construction.
             Home::Scattered(pages) => unsafe { pages.get_unchecked(chunk).as_ptr() },
+            Home::Runs(runs) => {
+                let at = chunk * CHUNK;
+                let i = runs.partition_point(|r| r.end <= at);
+                let start = if i == 0 { 0 } else { runs[i - 1].end };
+                // SAFETY: the selected run contains the whole chunk.
+                unsafe { runs[i].first.as_ptr().add(at - start) }
+            }
         }
     }
 }
@@ -2145,10 +2230,10 @@ impl Copied {
             return None;
         }
         let total_chunks = len / CHUNK;
-        if let Home::Scattered(pages) = &home
-            && pages.len() != total_chunks
-        {
-            return None;
+        match &home {
+            Home::Scattered(pages) if pages.len() != total_chunks => return None,
+            Home::Runs(runs) if runs.last().is_none_or(|r| r.end != len) => return None,
+            _ => {}
         }
         let chunks = match kind {
             Kind::Drops | Kind::Unchanging { .. } => 0,
@@ -2158,20 +2243,7 @@ impl Copied {
         // SAFETY: the pages' `len` bytes are readable, and the copy's `cap` bytes memory of the
         // copy's own (the caller's).
         unsafe {
-            match &home {
-                Home::Contiguous(first) => {
-                    std::ptr::copy_nonoverlapping(first.as_ptr(), copy.as_ptr(), len);
-                }
-                Home::Scattered(pages) => {
-                    for (chunk, &page) in pages.iter().enumerate() {
-                        std::ptr::copy_nonoverlapping(
-                            page.as_ptr(),
-                            copy.as_ptr().add(chunk * CHUNK),
-                            CHUNK,
-                        );
-                    }
-                }
-            }
+            home.copy_into(copy, 0, len);
             copy.as_ptr().add(len).write_bytes(0, cap - len);
         }
         Some(Copied {
@@ -2315,27 +2387,7 @@ impl Copied {
             // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
             // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
             // write at any time is read.
-            unsafe {
-                match &self.home {
-                    Home::Contiguous(first) => {
-                        std::ptr::copy_nonoverlapping(
-                            first.as_ptr().add(at),
-                            self.copy.as_ptr().add(at),
-                            past - at,
-                        );
-                    }
-                    Home::Scattered(pages) => {
-                        let end_chunk = past / CHUNK;
-                        for chunk in run.start..end_chunk {
-                            std::ptr::copy_nonoverlapping(
-                                pages.get_unchecked(chunk).as_ptr(),
-                                self.copy.as_ptr().add(chunk * CHUNK),
-                                CHUNK,
-                            );
-                        }
-                    }
-                }
-            }
+            unsafe { self.home.copy_into(self.copy, at, past) };
             written += (past - at).to_u64();
         }
         (written, written)
@@ -2401,22 +2453,7 @@ impl Copied {
         // SAFETY: the pages' `len` bytes are readable until the copy goes (`new`'s contract), and
         // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
         // read.
-        unsafe {
-            match &self.home {
-                Home::Contiguous(first) => {
-                    std::ptr::copy_nonoverlapping(first.as_ptr(), self.copy.as_ptr(), self.len);
-                }
-                Home::Scattered(pages) => {
-                    for (chunk, &page) in pages.iter().enumerate() {
-                        std::ptr::copy_nonoverlapping(
-                            page.as_ptr(),
-                            self.copy.as_ptr().add(chunk * CHUNK),
-                            CHUNK,
-                        );
-                    }
-                }
-            }
-        }
+        unsafe { self.home.copy_into(self.copy, 0, self.len) };
         self.len.to_u64()
     }
 }
@@ -4133,6 +4170,58 @@ mod tests {
             assert!(base.of(0).is_none(), "untouched chunk 0 has no base");
             assert!(base.of(2).is_none(), "untouched chunk 2 has no base");
         }
+        Ok(())
+    }
+
+    /// The partial copy starts and ends inside runs. Two appearances of the same source page
+    /// must see the same later CPU byte. A GPU write still forces the entire copy to be restored.
+    #[test]
+    fn dropping_runs_keep_their_edges_aliases_and_whole_restores() -> Result<(), &'static str> {
+        let mut a = chunks(4);
+        let mut b = chunks(4);
+        let mut c = chunks(12);
+        let first = NonNull::new(a.as_mut_ptr().cast::<u8>()).ok_or("first")?;
+        let second = NonNull::new(b.as_mut_ptr().cast::<u8>()).ok_or("second")?;
+        let copy = NonNull::new(c.as_mut_ptr().cast::<u8>()).ok_or("copy")?;
+        let span = 4 * CHUNK;
+        let len = 3 * span;
+        let src = [first, second, first].map(|ptr| (ptr, span.to_u64()));
+        assert!(Home::runs(&src, (len - CHUNK).to_u64()).is_none());
+        assert!(Home::runs(&[(first, 1)], 1).is_none());
+        let home = Home::runs(&src, len.to_u64()).ok_or("runs")?;
+        // SAFETY: each run and the separate copy are the test's and live past the import.
+        let copied = unsafe { Copied::new_home(home, len, Kind::Drops, (copy, len, None)) }
+            .ok_or("run copy")?;
+        // SAFETY: in the source runs. The first is used twice.
+        unsafe {
+            first.as_ptr().write_bytes(1, span);
+            second.as_ptr().write_bytes(2, span);
+        }
+        let sync = |range| copied.copy_drops(std::iter::once(range), false);
+        let part = (8 * CHUNK).to_u64();
+        assert_eq!(sync(2..10), (part, part));
+        let mut want = vec![0; len];
+        want[2 * CHUNK..span].fill(1);
+        want[span..2 * span].fill(2);
+        want[2 * span..10 * CHUNK].fill(1);
+        assert_eq!(bytes(copy, len), want);
+        // SAFETY: the last byte of the first run.
+        unsafe { first.as_ptr().add(span - 1).write(3) };
+        let page = CHUNK.to_u64();
+        assert_eq!(sync(3..4), (page, page));
+        assert_eq!(sync(11..12), (page, page));
+        want[11 * CHUNK..len].fill(1);
+        want[span - 1] = 3;
+        want[len - 1] = 3;
+        assert_eq!(bytes(copy, len), want);
+        let _ = copied.copy_drops(std::iter::once(0..1), true);
+        // SAFETY: a simulated GPU write in the middle run.
+        unsafe { copy.as_ptr().add(span).write(9) };
+        assert_eq!(sync(0..1), (len.to_u64(), len.to_u64()));
+        want[..2 * CHUNK].fill(1);
+        want[10 * CHUNK..len - 1].fill(1);
+        assert_eq!(bytes(copy, len), want);
+        assert_eq!(bytes(second, span), vec![2; span]);
         Ok(())
     }
 
