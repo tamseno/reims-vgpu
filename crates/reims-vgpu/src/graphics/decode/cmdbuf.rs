@@ -261,7 +261,7 @@ use super::commit_order::Until;
 use super::completions::{CompletionTurn, Completions};
 use super::early::{Early, Recording};
 use super::early_copy::EarlyCopy;
-use super::helpers::{Hand, Slots, WalkGuard};
+use super::helpers::{Hand, Siblings, Slots, WalkGuard};
 use super::lane::{Lane, Turn};
 use super::own_copy::Place;
 use super::prepass::{Ahead, state_named, states_named};
@@ -4255,14 +4255,41 @@ impl<P: Platform> GraphicsDecoder<P> {
         let slots = Slots::new(n);
         let clock = self.shared.platform.clock();
         let handed = clock.now_mono();
-        let job = {
-            // The helper's chunks, copied: a hand outlives no borrow of the message.
-            let transferred = if wide {
-                ops.len() - chunks[0].len()
-            } else {
-                ops.len() / 2 + 1
+        let hand = if wide {
+            // Independent suffixes can be read at once. Each job owns just its bytes.
+            let mut siblings = Siblings::default();
+            let mut theirs = theirs.into_iter();
+            let Some((index, part)) = theirs.next() else {
+                unreachable!("a wide deal has at least two helper chunks");
             };
-            let mut bytes = Vec::with_capacity(transferred);
+            let first = ops[chunks[index].clone()].to_vec();
+            for (slot, (i, part)) in siblings.hands.iter_mut().zip(theirs) {
+                let twin = self.twin();
+                let slots = Arc::clone(&slots);
+                let bytes = ops[chunks[i].clone()].to_vec();
+                *slot = Some(Hand::new(Box::new(move || {
+                    crate::entry::run_within(|| {
+                        twin.walk_chunks(&bytes, [(i, 0..bytes.len(), part)], &slots, handed);
+                        drop(twin);
+                    });
+                })));
+            }
+            let twin = self.twin();
+            let slots = Arc::clone(&slots);
+            self.shared.helpers.together(siblings, |others| {
+                Box::new(move || {
+                    crate::entry::run_within(|| {
+                        let ending = slots.ending();
+                        // On unwind join the other hands before the slots signal their end.
+                        let join = others;
+                        twin.walk_chunks(&first, [(index, 0..first.len(), part)], &slots, handed);
+                        join.join();
+                        drop((twin, ending));
+                    });
+                })
+            })
+        } else {
+            let mut bytes = Vec::with_capacity(ops.len() / 2 + 1);
             let theirs: Vec<Theirs<P>> = (theirs.into_iter())
                 .map(|(i, part)| {
                     let at = bytes.len();
@@ -4272,20 +4299,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .collect();
             let twin = self.twin();
             let slots = Arc::clone(&slots);
-            // Part of this walk's entry, which waits for it ([`crate::entry::run_within`]).
-            move || {
+            self.shared.helpers.hand(Box::new(move || {
                 crate::entry::run_within(|| {
                     let ending = slots.ending();
-                    if wide {
-                        twin.walk_siblings(bytes, theirs, &slots, handed);
-                    } else {
-                        twin.walk_chunks(&bytes, theirs, &slots, handed);
-                    }
+                    twin.walk_chunks(&bytes, theirs, &slots, handed);
                     drop((twin, ending));
                 });
-            }
+            }))
         };
-        let hand = self.shared.helpers.hand(Box::new(job));
         let walking = WalkGuard(&hand, &slots);
         #[cfg(test)]
         if self.shared.helper_first.load(Ordering::Relaxed) {
@@ -4426,38 +4447,6 @@ impl<P: Platform> GraphicsDecoder<P> {
             began,
             walk,
         }
-    }
-
-    /// A helper can give its last one or two independent encoders' chunks to
-    /// other helpers in the same bounded pool. The lane still owns the first
-    /// chunk and commits every result in stream order. The primary helper
-    /// owns the end guard until all work is joined, including on a fault.
-    fn walk_siblings(
-        &self,
-        bytes: Vec<u8>,
-        chunks: Vec<Theirs<P>>,
-        slots: &Arc<Slots<Walked<P>>>,
-        handed: MonoTime,
-    ) {
-        let mut chunks = chunks.into_iter();
-        let Some(first) = chunks.next() else {
-            return;
-        };
-        let bytes = Arc::new(bytes);
-        let mut siblings = super::helpers::Siblings::default();
-        for (at, chunk) in chunks.enumerate() {
-            let bytes = Arc::clone(&bytes);
-            let slots = Arc::clone(slots);
-            let twin = self.twin();
-            siblings.hands[at] = Some(self.shared.helpers.hand(Box::new(move || {
-                crate::entry::run_within(|| {
-                    twin.walk_chunks(&bytes, [chunk], &slots, handed);
-                    drop(twin);
-                });
-            })));
-        }
-        self.walk_chunks(&bytes, [first], slots, handed);
-        siblings.join();
     }
 
     /// A helper's walk of its chunks of a buffer dealt to two threads ([`Self::walk_dealt`]), on

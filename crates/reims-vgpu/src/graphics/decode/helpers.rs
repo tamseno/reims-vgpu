@@ -6,9 +6,9 @@
 //!   [`HELPERS_MOST`] across the device. Chunks no helper has started when the lane's thread first
 //!   needs one are taken back ([`Hand::take_back`]) and walked there, as a buffer walked whole is:
 //!   so a walk never waits for a helper to come free, and one with none spare is walked as it was.
-//!   For a dense walk the first helper may give each remaining chunk
-//!   to another helper. Those jobs have no children. The first helper
-//!   runs any unclaimed jobs itself before waiting for the ones taken.
+//!   A dense walk queues its independent chunks together. The first hand owns the rest:
+//!   taking it back cancels the whole group. Its helper walks any unclaimed siblings itself
+//!   before waiting for the ones taken.
 //! - **Chunks.** A helper publishes each chunk as it has walked it, to the chunk's slot
 //!   ([`Slots`]); the lane's thread takes them in the buffer's order, waiting for one only where
 //!   it is next to commit and not yet walked ([`Slots::wait_for`]), and may ask the helper to start
@@ -56,7 +56,7 @@ pub(crate) struct Helpers {
 #[derive(Default)]
 struct State {
     /// The hands no helper has taken yet, in the order they came.
-    hands: VecDeque<Arc<Hand>>,
+    hands: VecDeque<Queued>,
     /// The helpers running.
     threads: usize,
     /// The helpers waiting for a hand.
@@ -68,6 +68,12 @@ struct State {
 pub(crate) struct Hand {
     state: Mutex<HandState>,
     done: Condvar,
+}
+
+/// A group occupies consecutive places in the queue. Only the first hand owns siblings.
+struct Queued {
+    hand: Arc<Hand>,
+    siblings: usize,
 }
 
 enum HandState {
@@ -108,30 +114,51 @@ impl Helpers {
     /// [`HELPERS_MOST`] run; else it waits for the first to come free, unless it is taken back
     /// first. Waits for nothing.
     pub(crate) fn hand(self: &Arc<Self>, job: Job) -> Arc<Hand> {
-        let hand = Arc::new(Hand {
-            state: Mutex::new(HandState::Waiting(job)),
-            done: Condvar::new(),
-        });
+        self.together(Siblings::default(), |_| job)
+    }
+
+    /// Publish the group before waking anyone. The first hand owns the join guard, so a
+    /// lane can still withdraw the entire walk until that hand has been claimed.
+    pub(crate) fn together(
+        self: &Arc<Self>,
+        siblings: Siblings,
+        primary: impl FnOnce(Siblings) -> Job,
+    ) -> Arc<Hand> {
+        let others = siblings.hands.clone();
+        let hand = Hand::new(primary(siblings));
         let mut state = self.state.lock();
-        state.hands.push_back(Arc::clone(&hand));
-        if state.hands.len() <= state.idle {
-            self.work.notify_one();
-            return hand;
-        }
-        if state.threads >= HELPERS_MOST {
-            return hand;
-        }
-        state.threads += 1;
+        let count = others.iter().flatten().count();
+        state.hands.push_back(Queued {
+            hand: Arc::clone(&hand),
+            siblings: count,
+        });
+        state.hands.extend(
+            others
+                .into_iter()
+                .flatten()
+                .map(|hand| Queued { hand, siblings: 0 }),
+        );
+        let ready = (count + 1).min(state.idle);
+        let start = state
+            .hands
+            .len()
+            .saturating_sub(state.idle)
+            .min(count + 1)
+            .min(HELPERS_MOST - state.threads);
+        state.threads += start;
         drop(state);
-        let helpers = Arc::clone(self);
-        let spawned =
-            crate::singleton::start_waited("reims-vgpu.graphics-helper", move || helpers.serve());
-        if spawned.is_err() {
-            self.state.lock().threads -= 1;
-            log::warn!(
-                "no helper thread could be started: a command buffer's chunks are walked on one \
-                 thread"
-            );
+        for _ in 0..ready {
+            self.work.notify_one();
+        }
+        for _ in 0..start {
+            let helpers = Arc::clone(self);
+            let spawned = crate::singleton::start_waited("reims-vgpu.graphics-helper", move || {
+                helpers.serve()
+            });
+            if spawned.is_err() {
+                self.state.lock().threads -= 1;
+                log::warn!("no helper thread could be started for a command buffer's chunks");
+            }
         }
         hand
     }
@@ -144,9 +171,15 @@ impl Helpers {
         }
         let mut state = self.state.lock();
         loop {
-            if let Some(hand) = state.hands.pop_front() {
+            if let Some(Queued { hand, siblings }) = state.hands.pop_front() {
+                // Claim before unlocking. No sibling can start if the lane won the race
+                // for the first hand, even when it has not dropped the withdrawn job yet.
+                let Some(job) = hand.claim() else {
+                    state.hands.drain(..siblings);
+                    continue;
+                };
                 drop(state);
-                hand.run(self);
+                hand.run(self, job);
                 state = self.state.lock();
                 continue;
             }
@@ -374,17 +407,25 @@ impl Drop for Siblings {
 
 impl Hand {
     /// Runs the job, where it was not taken back.
-    fn run(&self, pool: &Helpers) {
-        let job = {
-            let mut state = self.state.lock();
-            match std::mem::replace(&mut *state, HandState::Running) {
-                HandState::Waiting(job) => job,
-                other => {
-                    *state = other;
-                    return;
-                }
+    pub(crate) fn new(job: Job) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(HandState::Waiting(job)),
+            done: Condvar::new(),
+        })
+    }
+
+    fn claim(&self) -> Option<Job> {
+        let mut state = self.state.lock();
+        match std::mem::replace(&mut *state, HandState::Running) {
+            HandState::Waiting(job) => Some(job),
+            other => {
+                *state = other;
+                None
             }
-        };
+        }
+    }
+
+    fn run(&self, pool: &Helpers, job: Job) {
         let _running = Running { hand: self, pool };
         #[cfg(test)]
         self.done.notify_all();
@@ -434,6 +475,55 @@ mod tests {
 
     /// A helper whose job unwinds ends its hand, for a wait of it to go on, and leaves its place
     /// to another.
+    #[test]
+    fn taking_back_the_first_hand_withdraws_its_whole_group() {
+        let helpers = Helpers::new(None);
+        let held = helpers.hold_all();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut siblings = Siblings::default();
+        for next in &mut siblings.hands {
+            let ran = Arc::clone(&ran);
+            *next = Some(Hand::new(Box::new(move || {
+                ran.fetch_add(1, Ordering::Relaxed);
+            })));
+        }
+        let first = helpers.together(siblings, |others| Box::new(move || others.join()));
+        let withdrawn = first.take_back().expect("all helpers occupied");
+        drop(held);
+        // Keep the withdrawn job alive until every helper has passed its queue entry.
+        let again = helpers.hold_all();
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+        drop(withdrawn);
+        drop(again);
+    }
+
+    #[test]
+    fn siblings_can_run_before_the_first_hand_releases_its_own_work() {
+        let helpers = Helpers::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut siblings = Siblings::default();
+        for next in &mut siblings.hands {
+            let tx = tx.clone();
+            *next = Some(Hand::new(Box::new(move || {
+                let _ = tx.send(());
+            })));
+        }
+        let (sent, events) = std::sync::mpsc::channel();
+        let first = helpers.together(siblings, |others| {
+            Box::new(move || {
+                for _ in 0..HELPERS_MOST - 2 {
+                    if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                        return;
+                    }
+                }
+                others.join();
+                let _ = sent.send(());
+            })
+        });
+        events.recv_timeout(Duration::from_secs(10)).unwrap();
+        first.wait();
+    }
+
     #[test]
     fn an_unwinding_helper_finishes_its_hand_and_releases_its_place() {
         let helpers = Helpers::new(None);
