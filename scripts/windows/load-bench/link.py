@@ -12,10 +12,10 @@ if not __debug__:
 
 
 def ssh(command, lab=True):
-    user = os.environ.get("W8ACCOUNT", os.environ.get("USERNAME", "").lower())
+    user = os.environ["W8ACCOUNT"]
     if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,31}", user):
         raise ValueError("account")
-    key = os.environ.get("W8KEY", str(Path.home() / ".ssh/id_ed25519"))
+    key = os.environ["W8KEY"]
     if lab:
         base = os.environ["W8GUESTLAB"]
         if not re.fullmatch("/Users/Shared/reims-load-[0-9A-Za-z]{10}", base):

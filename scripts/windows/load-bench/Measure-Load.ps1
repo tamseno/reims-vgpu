@@ -6,8 +6,8 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[A-Za-z][A-Za-z0-9_-]{0,31}$')][string]$Account,
   [Parameter(Mandatory)][string]$LabDirectory,
   [string]$SccacheArchive='',
-  [string]$KeyFile=(Join-Path $HOME '.ssh\id_ed25519'),
-  [ValidateSet('setup','quick','feed','store','verify','assets','icons','media','visual','motion','all','clean','compare')][string]$Test='quick',
+  [Parameter(Mandatory)][string]$KeyFile,
+  [ValidateSet('setup','quick','detail','feed','store','verify','assets','icons','media','visual','motion','all','clean','compare')][string]$Test='quick',
   [ValidateSet('idle','utility','equal','read','login')][string]$Load='utility',
   [ValidateSet('fast','daily')][string]$Pace='fast',
   [ValidateSet('finder','workspace')][string]$Api='finder',
@@ -77,7 +77,11 @@ try {
         $tag=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
         $env:W8RESULTS=Join-Path $work $tag
         if ($proc.HasExited) {throw 'VM exited'}
-        & $Python -B -X utf8 "$PSScriptRoot\launch.py" $Test.ToLowerInvariant() --rounds $Rounds --load $Load.ToLowerInvariant() --api $Api.ToLowerInvariant() --pace $Pace.ToLowerInvariant()
+        if ($Test -eq 'detail') {
+            & $Python -B -X utf8 "$PSScriptRoot\detail.py"
+        } else {
+            & $Python -B -X utf8 "$PSScriptRoot\launch.py" $Test.ToLowerInvariant() --rounds $Rounds --load $Load.ToLowerInvariant() --api $Api.ToLowerInvariant() --pace $Pace.ToLowerInvariant()
+        }
         $code=$LASTEXITCODE
         if ($code -notin @(0,43)) {throw 'Load test incomplete. Keep the result out of comparisons.'}
         if (Test-Path -LiteralPath "$env:W8RESULTS\store.json") {

@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>首次滚动测量 · macOS Tahoe</title>
+<style>
+  :root{color-scheme:light dark;--paper:light-dark(#f4f6fa,#11151b);--ink:light-dark(#192638,#edf2f8);--muted:light-dark(#536277,#abb7cb);--panel:light-dark(#fff,#1a2029);--line:color-mix(in srgb,var(--ink) 14%,transparent);--move:light-dark(#006c77,#52d8c9);--cpu:light-dark(#4354b2,#a4aeff);--events:light-dark(#5c5896,#cbc2eb);--stall:light-dark(#a6380f,#ffad83)}
+  *{box-sizing:border-box}
+  body{background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;margin:0;font-variant-numeric:tabular-nums}
+  main{max-width:1000px;margin:auto;padding:clamp(14px,3vw,38px)}
+  h1,h2,p{margin:0} h1{font-size:clamp(23px,3vw,30px);font-weight:680;letter-spacing:-.02em}h2{font-size:15px}
+  small,.note,summary{color:var(--muted);font-size:13px}.kicker{font-size:12px;font-weight:650;letter-spacing:.16em;color:var(--move);margin-bottom:4px}
+  header,.row,.key{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px}
+  header{margin-bottom:18px}label{max-width:100%}select{font:inherit;max-width:100%;width:100%;min-height:44px;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:7px 10px}
+  .sheet{padding:clamp(14px,3vw,26px);border:1px solid var(--line);border-radius:16px;background:var(--panel);margin-bottom:16px}
+  .big{font-size:clamp(22px,4vw,34px);font-weight:660;letter-spacing:-.03em}
+  #summary{color:var(--stall)}#status{font-size:14px;font-weight:540}
+  .key{justify-content:flex-start;font-size:13px;margin-top:18px}
+  .key i{display:inline-block;margin-right:6px;border-radius:2px;width:11px;height:11px;background:var(--stall)}
+  .key i.move{background:var(--move)}.key i.events{background:var(--events)}.key i.cpu{background:var(--cpu)}
+  svg{display:block;width:100%;height:306px;overflow:visible;margin-top:5px}
+  svg text{fill:var(--muted);font-size:12px;pointer-events:none}
+  .cursor{stroke:var(--ink);stroke-dasharray:3 3;stroke-width:1}
+  .rule{stroke:var(--line);stroke-width:1}
+  .numbers{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(136px,100%),1fr));gap:12px;margin-top:12px}
+  .numbers strong{display:block;font-size:19px;font-weight:620}
+  input[type=range]{accent-color:var(--move);width:100%;min-height:32px;margin:0}
+  details{margin-top:16px}summary{cursor:pointer;min-height:35px}details p{font-size:14px;margin:4px 0 10px}
+  @media(max-width:620px){header{display:block}header label{display:block;margin-top:12px}.numbers{grid-template-columns:1fr 1fr}.key{gap:6px 10px}svg text{font-size:11px}}
+</style>
+<main id="loadbench-timeline">
+  <header><div><div class="kicker">REIMS · TAHOE 4K</div><h1>App Store 首次滚动</h1><p id="context" class="note"></p></div><label><small>选择实测记录</small><select id="pick"></select></label></header>
+  <section class="sheet">
+    <div class="row"><div><h2>前 2,400 点内最长未识别到下移的间隔</h2><div id="summary" class="big"></div></div><div id="status"></div></div>
+    <div id="coverage" class="note"></div>
+    <div class="key"><span><i class="move"></i>识别到的累计下移</span><span><i class="events"></i>客机滚动事件</span><span><i class="cpu"></i>进程 CPU</span><span><i></i>最长停顿</span></div>
+    <svg id="plot" role="img" aria-label="从首个滚轮输入起，依次显示累计下移距离、每秒滚动事件数和进程累计 CPU 与时长之比"></svg>
+    <div class="row"><label for="inspect">查看时间段</label><output id="time"></output></div>
+    <input id="inspect" type="range" min="0" step="1" value="0">
+    <div class="numbers" aria-live="polite" id="readout"></div>
+  </section>
+  <section class="sheet"><h2>从启动到看见内容</h2><div id="loading" class="numbers"></div>
+    <details><summary>指标与局限</summary>
+      <p>窗口和图文时间从启动进程计起。图文时间按内容区的色彩和边缘变化估算。位移时间从首个滚轮输入计起，三列里至少两列的移动量相符才计入。大跳跃或低纹理区可能漏检，结果不能换算成屏幕帧率。</p>
+      <p>阴影标出首次滚过 2,400 点前的最长停顿，路径未完成时覆盖整个输入阶段。图中读盘只统计应用进程，网卡接收量涵盖全客机。读盘为零仍可能使用文件缓存或其他进程。CPU 为多线程累计时间，可能超过墙钟时间。</p>
+      <p>样本按首个滚轮输入对时。覆盖数据只计入完全处于停顿内部的采样区间。客机事件包含平滑滚动插值，和物理滚轮格数不同。短测重开真实应用并保留系统缓存，冷启动记录单独标明。</p>
+    </details>
+  </section>
+</main>
+<script type="application/json" id="records">__RECORDS__</script>
+<script>
+(() => {
+  const root=document.getElementById('loadbench-timeline')
+  const el=id=>root.querySelector('#'+id)
+  const rows=JSON.parse(document.getElementById('records').textContent)
+  const pick=el('pick'), slider=el('inspect'), plot=el('plot')
+  const ms=t=>t==null?'未测到':Math.round(t).toLocaleString('zh-CN')+' ms'
+  const sec=t=>(t/1000).toFixed(2)+' s'
+  const fixed=(v,d=1)=>Number(v).toFixed(d)
+  const size=b=>b===null?'无记录':b>1048576?fixed(b/1048576,2)+' MiB':b>1024?fixed(b/1024)+' KiB':b+' B'
+  const nums=(box,items)=>{box.replaceChildren();for(const [label,v] of items){const a=document.createElement('div'),b=document.createElement('small'),c=document.createElement('strong');b.textContent=label;c.textContent=v;a.append(b,c);box.append(a)}}
+  const svg=(tag,attrs,t)=>{const node=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))node.setAttribute(k,String(v));if(t!=null)node.textContent=t;plot.append(node);return node}
+  let r, X, cursor
+  function selectTime(){
+    const i=+slider.value, block=r.bins[i]
+    if(!block)return
+    el('time').textContent=sec(block[0])+' – '+sec(block[1])
+    const x=X((block[0]+block[1])/2)
+    cursor.setAttribute('x1',x);cursor.setAttribute('x2',x)
+    nums(el('readout'),[['识别到的下移',Math.round(block[2])+' pt'],['客机滚动事件',block[3]+' 次'],['应用 CPU',ms(block[4])],['应用读盘',size(block[5])],['客机接收',size(block[6])]])
+  }
+  function draw(){
+    plot.replaceChildren()
+    const W=plot.clientWidth, L=8, R=W-8
+    X=t=>L+Math.min(1,Math.max(0,t/r.duration))*(R-L)
+    const ya=[30,153,235],heights=[84,43,43]
+    const limits=[Math.max(3000,Math.ceil(r.distance/1000)*1000),Math.max(160,...r.bins.map(b=>Math.ceil(b[3]*1000/(b[1]-b[0])))),Math.max(2,...r.bins.map(b=>Math.ceil(b[4]/(b[1]-b[0]))))]
+    const titles=['累计下移 · pt','客机事件 · 次/秒','应用 CPU · 核']
+    const line=(x1,y1,x2,y2,cl)=>svg('line',{x1,y1,x2,y2,class:cl})
+    for(let i=0;i<3;i++){
+      const y=ya[i], h=heights[i]
+      svg('text',{x:L,y:y-10},titles[i])
+      svg('text',{x:R,y:y-10,'text-anchor':'end'},'0 – '+limits[i])
+      line(L,y+h,R,y+h,'rule')
+      if(r.pause)svg('rect',{x:X(r.pause[0]),width:X(r.pause[1])-X(r.pause[0]),y,height:h,fill:'var(--stall)',opacity:.17})
+    }
+    for(let t=0;t<=Math.floor(r.duration/1000);t+=W<430?2:1){
+      const x=X(t*1000)
+      for(let i=0;i<3;i++)line(x,ya[i],x,ya[i]+heights[i],'rule')
+      svg('text',{x,y:299,'text-anchor':t===0?'start':R-x<18?'end':'middle'},t+' s')
+    }
+    const py=v=>ya[0]+heights[0]*(1-v/limits[0])
+    let path='M'+X(0)+' '+py(0)
+    for(const [t,d] of r.points)path+=' H'+X(t)+' V'+py(d)
+    path+=' H'+X(r.duration)
+    svg('path',{d:path,fill:'none',stroke:'var(--move)','stroke-width':2.5,'stroke-linejoin':'round'})
+    for(let i=1;i<3;i++)for(const b of r.bins){
+      const value=i===1?b[3]*1000/(b[1]-b[0]):b[4]/(b[1]-b[0]), h=heights[i]*value/limits[i]
+      svg('rect',{x:X(b[0]),width:Math.max(1,X(b[1])-X(b[0])-1.6),y:ya[i]+heights[i]-h,height:h,fill:i===1?'var(--events)':'var(--cpu)',opacity:.88,rx:1.3})
+    }
+    cursor=line(0,28,0,278,'cursor')
+    selectTime()
+  }
+  function choose(){
+    r=rows[+pick.value]
+    el('context').textContent=r.refresh+' Hz · '+r.wheel+' 格滚轮 · 宿主 CPU '+fixed(r.host)+'% · I/O 间隔 '+r.tiers.join('/')+' ms'
+    el('summary').textContent=r.pause?ms(r.pause[1]-r.pause[0]):'未检出 ≥100 ms 的停顿'
+    el('status').textContent=r.valid?'2,400 pt 用时 '+sec(r.travel):'未通过路程校验 · 识别到 '+Math.round(r.distance)+' pt'
+    el('coverage').textContent=r.pause?'滚动后 '+sec(r.pause[0])+' – '+sec(r.pause[1])+(r.overlap?'，其中 '+sec(r.overlap[0])+' 内收到 '+r.overlap[1]+' 个事件，应用读盘 '+size(r.overlap[2])+'，CPU '+ms(r.overlap[3]):'，区间内采样不足'):''
+    nums(el('loading'),[['首窗',ms(r.shell)],['首批图文估计',ms(r.texture)],['输入到持续下移',ms(r.sustain)],['进程总读盘',size(r.bytes)],['整轮计时',fixed(r.wall,2)+' s']])
+    slider.max=r.bins.length-1
+    const goal=r.pause?(r.pause[0]+r.pause[1])/2:r.duration/2
+    slider.value=Math.max(0,r.bins.findIndex(b=>b[1]>=goal))
+    draw()
+  }
+  rows.forEach((d,i)=>pick.add(new Option(d.name,String(i))))
+  pick.addEventListener('change',choose)
+  slider.addEventListener('input',selectTime)
+  plot.addEventListener('pointermove',event=>{
+    if(event.pointerType==='touch')return
+    const t=(event.clientX-plot.getBoundingClientRect().left-8)/(plot.clientWidth-16)*r.duration
+    const i=r.bins.findIndex(b=>b[1]>=t)
+    slider.value=i<0?r.bins.length-1:i
+    selectTime()
+  })
+  choose()
+  new ResizeObserver(draw).observe(plot)
+})()
+</script>
+</html>

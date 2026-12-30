@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from analyze import compare
+from detail import measure
 from feed import assets, movement, travel
 from pauses import breakdown
 from pulse import classify
@@ -95,6 +96,33 @@ class BenchChecks(unittest.TestCase):
         b[0]["store"]["window_size"] = [20, 18]
         with self.assertRaises(ValueError):
             compare(a, b)
+
+    def test_peak_is_one_thread_across_the_whole_pause(self):
+        def sample(t, u, v, w):
+            return dict(
+                time=t,
+                cpu=(u + v) * 1000000,
+                ready=(u + v + 100) * 1000000,
+                reads=t,
+                faults=0,
+                pageins=0,
+                switches=0,
+                us=120,
+                threads=[[1, u * 1000000, 0, 1], [2, v * 1000000, 0, 3], w],
+            )
+
+        rows = [
+            sample(0, 0, 0, [3, 0, 0, 1]),
+            sample(0.1, 70, 0, [3, 100000000, 0, 1]),
+            sample(0.2, 72, 70, [4, 200000000, 0, 1]),
+        ]
+        data = dict(rows=rows, initial_thread=1)
+        result = measure(data, 0, 0.2)
+        self.assertEqual(result["max_single_thread_pct"], 36)
+        self.assertEqual(result["initial_thread_ms"], 72)
+        self.assertEqual(result["long_lived"], 2)
+        self.assertTrue(result["initial_is_peak"])
+        self.assertEqual(measure(data, 0, 0.05), {})
 
     def test_state(self):
         def row(cpu, reads, ok=True):

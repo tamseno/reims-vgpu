@@ -68,6 +68,9 @@ def main(root):
     details = breakdown(d)
     with (root / "pauses.json").open("x", encoding="utf8") as stream:
         json.dump(details, stream, indent=2)
+    from timeline import save, trace
+
+    save([trace(root)], root / "Timeline.html")
     if details and "app_cpu_ms" in details[0]:
         x = details[0]
         print(
