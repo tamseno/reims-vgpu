@@ -265,7 +265,6 @@ counts! {
     // Rising with `rt-idle-frees-over-bound`: blocks a program takes and returns again and again,
     // each let go of between.
     "rt-shared-remade-after-frees" shared_remade_after_frees;
-    "rt-shared-long-reuses" shared_long_reuses;
     "rt-private-remade-after-frees" private_remade_after_frees;
     "rt-shared-long-reuses" shared_long_reuses;
     "rt-submit-barriers" submit_barriers;
