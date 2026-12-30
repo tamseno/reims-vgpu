@@ -55,7 +55,7 @@ impl LibraryFiles {
         visit: impl FnMut(LibraryKey, Vec<u8>) -> bool + Send + 'static,
     ) -> Option<Self> {
         let (sender, jobs) = mpsc::sync_channel::<Write>(8);
-        crate::singleton::spawn_off_wake_path("reims-vgpu.library-files", move || {
+        crate::singleton::start_waited("reims-vgpu.library-files", move || {
             let Some(dir) = directory() else { return };
             {
                 let Some(_making) = reims_vgpu_vulkan::exit_gate::making() else {

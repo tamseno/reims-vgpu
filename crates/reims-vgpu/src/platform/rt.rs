@@ -661,43 +661,42 @@ fn run_windows_import_probe(
     let writer_stop = Arc::clone(&stop);
     let writer_lost = Arc::clone(&lost_writes);
     let writer_total = Arc::clone(&total_writes);
-    let writer =
-        crate::singleton::spawn_off_wake_path("reims-vgpu.import-probe".to_owned(), move || {
-            let mut expected = [0u64; PAGES];
+    let writer = crate::singleton::start_waited("reims-vgpu.import-probe", move || {
+        let mut expected = [0u64; PAGES];
+        for (page, slot) in expected.iter_mut().enumerate() {
+            let init = (page as u64).wrapping_add(1);
+            let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
+            // SAFETY: `base_addr + page * PAGE_LEN` is 4 KiB-aligned inside `mem`.
+            unsafe { (&*word_ptr).store(init, Ordering::Relaxed) };
+            *slot = init;
+        }
+        let mut writes: u64 = 0;
+        while !writer_stop.load(Ordering::Relaxed) {
             for (page, slot) in expected.iter_mut().enumerate() {
-                let init = (page as u64).wrapping_add(1);
                 let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
-                // SAFETY: `base_addr + page * PAGE_LEN` is 4 KiB-aligned inside `mem`.
-                unsafe { (&*word_ptr).store(init, Ordering::Relaxed) };
-                *slot = init;
-            }
-            let mut writes: u64 = 0;
-            while !writer_stop.load(Ordering::Relaxed) {
-                for (page, slot) in expected.iter_mut().enumerate() {
-                    let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
-                    // SAFETY: `base_addr + page * PAGE_LEN` is 4 KiB-aligned inside `mem`,
-                    // kept live until after this thread is joined.
-                    let word = unsafe { &*word_ptr };
-                    let observed = word.load(Ordering::Relaxed);
-                    if observed != *slot {
-                        writer_lost.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let next = slot.wrapping_add(1);
-                    word.store(next, Ordering::Relaxed);
-                    *slot = next;
-                    writes = writes.wrapping_add(1);
-                }
-                writer_total.store(writes, Ordering::Release);
-            }
-            for (page, &slot) in expected.iter().enumerate() {
-                let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
-                // SAFETY: `mem` is still live until after this thread joins.
-                let observed = unsafe { (&*word_ptr).load(Ordering::Relaxed) };
-                if observed != slot {
+                // SAFETY: `base_addr + page * PAGE_LEN` is 4 KiB-aligned inside `mem`,
+                // kept live until after this thread is joined.
+                let word = unsafe { &*word_ptr };
+                let observed = word.load(Ordering::Relaxed);
+                if observed != *slot {
                     writer_lost.fetch_add(1, Ordering::Relaxed);
                 }
+                let next = slot.wrapping_add(1);
+                word.store(next, Ordering::Relaxed);
+                *slot = next;
+                writes = writes.wrapping_add(1);
             }
-        });
+            writer_total.store(writes, Ordering::Release);
+        }
+        for (page, &slot) in expected.iter().enumerate() {
+            let word_ptr = (base_addr + page * PAGE_LEN) as *const AtomicU64;
+            // SAFETY: `mem` is still live until after this thread joins.
+            let observed = unsafe { (&*word_ptr).load(Ordering::Relaxed) };
+            if observed != slot {
+                writer_lost.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
     let mut sampled = false;
     let mut import_failed = false;
     if let Ok(handle) = writer {

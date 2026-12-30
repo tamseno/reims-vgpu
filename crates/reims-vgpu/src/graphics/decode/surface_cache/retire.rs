@@ -184,8 +184,12 @@ impl Retire {
             wake: Condvar::new(),
         });
         let worker = Arc::clone(&shared);
-        if crate::singleton::spawn_off_wake_path("reims-vgpu.export-retire", move || work(&worker))
-            .is_ok()
+        if crate::singleton::spawn_unwaited(
+            "reims-vgpu.export-retire",
+            "the device starts this worker before serving guest requests",
+            move || work(&worker),
+        )
+        .is_ok()
         {
             self.shared = Some(shared);
         }
