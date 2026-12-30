@@ -664,6 +664,7 @@ impl Input {
                 self.wheel_target
                     .notch(self.smooth_scroll.is_active(), at.cursor, mode);
             }
+            let sign = f64::from(sign);
             let emitted = match self.smooth_scroll.push(
                 (sign * lines.0, -sign * lines.1),
                 now_ns,
