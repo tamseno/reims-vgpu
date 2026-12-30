@@ -192,6 +192,26 @@ impl RtBlitEncoder {
                 (None, None)
             }
             BlitCmd::CopyTextureToBuffer { source_texture, .. } => (source_texture, None),
+            // A distinct destination keeps its usual write tracking. With no copied
+            // backing it cannot alias the source, even through another texture view.
+            BlitCmd::CopyTextureRegion {
+                source_texture,
+                source_slice: 0,
+                source_level: 0,
+                source_origin,
+                source_size,
+                destination_texture,
+                ..
+            } if source_texture.copied().is_some()
+                && destination_texture.copied().is_none()
+                && destination_texture.rt().descriptor().pixel_format
+                    == source_texture.rt().descriptor().pixel_format
+                && self
+                    .note_blit_rows(source_texture, source_origin, source_size)
+                    .is_some() =>
+            {
+                (None, Some(destination_texture))
+            }
             BlitCmd::CopyTextureRegion {
                 source_texture,
                 destination_texture,

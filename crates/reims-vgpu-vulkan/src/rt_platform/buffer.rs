@@ -9899,6 +9899,59 @@ mod tests {
         let narrow = if placed { 34 * CHUNK.to_u64() } else { whole };
         blit(&image, false, narrow, 0x21);
         blit(&image, false, narrow, 0x31);
+        // A region copied into an independent private texture, then read back.
+        let temp_desc = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 128,
+            height: 17,
+            usage: 1,
+            resource_options: Some(0x20),
+            ..TextureDesc::default()
+        });
+        let temp = device.new_texture(&temp_desc).ok_or("private image")?;
+        let extent = MtlSize::new(128, 17, 1);
+        let first_byte = offset + 8 * pitch + 4 * 960;
+        // SAFETY: a texel inside the rectangle, after the previous blit completed.
+        unsafe {
+            pages
+                .wrapping_add(first_byte + 12 * pitch + 288)
+                .as_ptr::<u8>()
+                .write(0xfe);
+        }
+        let before = counted(code);
+        blit_and_wait(
+            &queue,
+            vec![
+                BlitCmd::CopyTextureRegion {
+                    source_texture: &image,
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(960, 8, 0),
+                    source_size: extent,
+                    destination_texture: &temp,
+                    destination_slice: 0,
+                    destination_level: 0,
+                    destination_origin: MtlOrigin::default(),
+                },
+                BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(&temp),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::default(),
+                    source_size: extent,
+                    destination_buffer: Some(&out),
+                    destination_offset: 0,
+                    destination_bytes_per_row: 512,
+                    destination_bytes_per_image: 0,
+                    options: None,
+                },
+            ],
+        );
+        assert_eq!(counted(code) - before, narrow);
+        let expected: Vec<_> = (0..17)
+            .flat_map(|dy| read(pages.wrapping_add(first_byte + pitch * dy), 512))
+            .collect();
+        assert_eq!(read(out.contents(), expected.len()), expected);
         blit(&view, false, whole, 0x41);
         blit(&image, true, whole, 0x51);
         drop(source);
