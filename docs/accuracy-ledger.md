@@ -40,6 +40,7 @@ code.
 |---|---|
 | The device's sampler (filter, footprint, level, anisotropy, sRGB, comparisons) | linear filter 1 code, sRGB 1.83; the rest unmeasured |
 | The device's conversion of a texel's codes | 1 f32 ulp (8/16-bit), 0.18 code (5/6-bit packed) |
+| A texel of an ASTC texture of 8 bits a channel that the device has no format for (NVIDIA's and AMD's cards), or whose blocks are 4 x 2 or 8 x 4 texels, which Vulkan has no format for: rt keeps the blocks, and beside them an `RGBA8` image that the GPU unpacks them into behind each copy into the texture, `rt-texture-unpacks` counting those dispatches | an sRGB texel holds Metal's code. A linear one holds Metal's 12 bits rounded to 8, so it is up to 1/510 off, and a filtered one likewise, beside the device's own filter. A view in the sibling format (the sRGB one of a linear texture, or the reverse) reads the codes of the texture's own format, up to 1/255 off. What a copy, `getBytes` or a suspend moves are the blocks, exactly. The texture takes the memory of its blocks and 4 bytes a texel more: 5 times Metal's for blocks of 4 x 4 texels, 17 times for 8 x 8 and 37 times for 12 x 12, and the guest's `allocatedSize` answers the blocks' alone (the bounds are metal2vulkan's, in its runtime's README, "Textures" and "Known gaps of textures") |
 | The device's fixed-function conversion of a normalized vertex attribute's codes (`UCharNormalized` through `Short4Normalized`, `UChar4Normalized_BGRA`, `Int1010102Normalized`, `UInt1010102Normalized`) | 1 f32 ulp at some codes on a driver whose conversion multiplies by the reciprocal; Metal's and Vulkan's rule is the correctly rounded quotient |
 | A `float` or `half` vertex attribute of a 32-bit integer format (`Int` to `Int4`, `UInt` to `UInt4`) | each component's integer value, rounded by the device where a float does not hold it. Apple's documentation allows the cast and does not say what it reads; Metal on an Apple M3 Max (macOS 27.0.1) makes no pipeline state of it, so there is no answer of Metal's to compare with (metal2vulkan's `docs/API.md`, section 10) |
 | Device maths library, division, fma | Vulkan's precision table (e.g. Atan 4096 ulp) against Metal's 4-6 |
@@ -94,7 +95,10 @@ code instead, `rt-refused-texture-format-<n>`; a pipeline state's imageblock len
 `rt-refused-imageblock-length`; a heap texture rt refuses on its place in its block,
 `rt-refused-heap-texture-place`; and a copy of whole slices and levels that pairs two levels of
 different sizes, which Metal leaves undefined and rt refuses whole,
-`rt-refused-copy-level-sizes`. rt's refusals (`Error::Refused`) are counted by the basis rt
+`rt-refused-copy-level-sizes`. On NVIDIA's and AMD's cards the formats refused so are ETC2, EAC,
+PVRTC and ASTC of half-float texels, and ASTC of 8 bits a channel only as a cube, as a 3D texture
+or in a heap: any other is unpacked ("The device's own answers").
+rt's refusals (`Error::Refused`) are counted by the basis rt
 declares for each (`Error::basis`, metal2vulkan-runtime's `error/basis.rs`;
 `RtRefusal::of_basis`): `rt-refused-metal` counts those of Metal's own rules, documented or
 measured, with the platform's own refusals of Metal's, and a heap texture's place that Metal's
@@ -507,6 +511,11 @@ a 5-bit or a shared-exponent one), a write is lost and a read answers zeros. A r
 device keeps in a layout of its own is read in that layout, which Vulkan leaves undefined. And a
 heap's texture placed over another resource's bytes, first reached so, may be read before the GPU
 has made it ready.
+Two textures over the same bytes of a heap that an encoder declares written both
+(`useResource:usage:`) keep what was written last. But where shaders go from one to the other
+through handles alone, the runtime can't tell when, so it makes no move of the image that Vulkan
+asks for there, and nothing promises what the second then holds; on a Radeon 780M, an RTX 2080 and
+an Iris Xe no texel was lost (metal2vulkan's measurements).
 
 A compute pipeline state whose kernel calls through a visible function table is made, whether the
 kernel takes its table at a buffer index or from an argument buffer, and its handles and tables are
