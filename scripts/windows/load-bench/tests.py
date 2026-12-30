@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -6,12 +7,31 @@ from analyze import compare
 from grab import capture_origin
 from detail import measure
 from feed import assets, movement, travel
+from link import summarize
 from pauses import breakdown
 from pulse import classify
 from vision import match_original, measure_arrivals
 
 
 class BenchChecks(unittest.TestCase):
+    def test_short_threads_count_even_between_cpu_timer_ticks(self):
+        q = SimpleNamespace(tids={1: "CPU 0/WHPX", 2: "worker", 3: "worker"})
+        a = [1, {}, {1: 0, 2: 4}, [2, 1, 5], {1: 88, 2: 99}, 1000, 4.0]
+        b = [2, {}, {1: 0, 2: 4.5}, [2, 2, 6], {1: 125, 3: 100}, 1345, 5.5]
+        result = summarize(a, b, q, {})
+        self.assertEqual(result["cycles"], {"vcpu": 37})
+        self.assertEqual(result["threads"], {"worker": 500})
+        self.assertEqual(result["process_cycles"], 345)
+        self.assertEqual(result["process_cpu_ms"], 1500)
+        self.assertEqual(result["host_pct"], 50)
+
+    def test_counter_reset_is_not_an_efficiency_gain(self):
+        q = SimpleNamespace(tids={})
+        a = [1, {}, {}, [2, 1, 5], {}, 200, 4.0]
+        b = [2, {}, {}, [3, 1, 6], {}, 199, 4.25]
+        with self.assertRaises(ValueError):
+            summarize(a, b, q, {})
+
     def test_capture_uses_physical_client_pixels(self):
         frame = (2063, 3588, 4)
         bounds = (3588, 2063)

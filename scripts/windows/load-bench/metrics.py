@@ -40,7 +40,7 @@ class QMP:
         self.threads()
 
     def threads(self):
-        k = c.WinDLL("kernel32")
+        k = c.WinDLL("kernel32", use_last_error=True)
         k.OpenThread.restype = c.c_void_p
         self.tids = {}
         self.handles = {}
@@ -132,12 +132,28 @@ class QMP:
             if ticks(h, y):
                 cycles[tid] = v[4]
         syscpu = psutil.cpu_times()
+        # Account for work by short-lived threads, including workers that
+        # exited between snapshots. GetThreadTimes alone can miss a whole
+        # burst when it falls between Windows' CPU accounting ticks.
+        self.api.OpenProcess.restype = c.c_void_p
+        process = c.c_void_p(self.api.OpenProcess(0x1000, False, self.proc.pid))
+        if not process:
+            raise c.WinError(c.get_last_error())
+        try:
+            if not self.api.QueryProcessCycleTime(process, y):
+                raise c.WinError(c.get_last_error())
+            if not self.api.GetProcessTimes(process, a, b, k, u):
+                raise c.WinError(c.get_last_error())
+        finally:
+            self.api.CloseHandle(process)
         return [
             time.perf_counter(),
             disk,
             th,
             [syscpu.user, syscpu.system, syscpu.idle],
             cycles,
+            v[4],
+            (v[2] + v[3]) / 1e7,
         ]
 
     def close(self):

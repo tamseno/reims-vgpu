@@ -114,6 +114,8 @@ def measure(task, index, level, refresh):
         passes_per_frame=counts["rt-passes"] / n,
         managed_kib_per_frame=counts["rt-managed-copy-bytes"] / 1024 / n,
         thread_ms_per_frame=measured,
+        process_ms_per_frame=host["process_cpu_ms"] / n,
+        process_cycles_per_frame=host["process_cycles"] / n,
         callback_hz=len(dt) / guest,
         callback_p99_ms=dt[math.ceil(len(dt) * 0.99) - 1],
         host_busy_pct=host["host_pct"],

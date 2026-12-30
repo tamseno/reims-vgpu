@@ -97,22 +97,32 @@ def summarize(before, after, q, counts):
     disk = delta(before[1], after[1])
     group = Counter()
     cycles = Counter()
-    for key, value in delta(before[2], after[2]).items():
-        if key not in before[2]:
-            continue
+    def thread_group(key):
         name = q.tids.get(key, "?")
-        name = (
+        return (
             "vcpu"
             if name.startswith("CPU ")
             else name.split("-0x")[0].replace("reims-vgpu.", "")
         )
-        group[name] += round(value * 1000, 3)
-        cycles[name] += after[4].get(key, 0) - before[4].get(key, 0)
+
+    for index, buckets in ((2, group), (4, cycles)):
+        for key in before[index].keys() & after[index].keys():
+            value = after[index][key] - before[index][key]
+            if value > 0:
+                buckets[thread_group(key)] += (
+                    round(value * 1000, 3) if index == 2 else value
+                )
+    process_cycles = after[5] - before[5]
+    process_cpu_ms = round((after[6] - before[6]) * 1000, 3)
+    if process_cycles < 0 or process_cpu_ms < 0:
+        raise ValueError("Process changed or CPU counters reset")
     u, s, i = [y - x for x, y in zip(before[3], after[3])]
     return dict(
         io=disk,
         threads=group,
         cycles=cycles,
+        process_cycles=process_cycles,
+        process_cpu_ms=process_cpu_ms,
         counts=counts,
         host_pct=round(100 * (u + s) / max(0.01, u + s + i), 2),
         interval=round((after[0] - before[0]) * 1000, 3),
