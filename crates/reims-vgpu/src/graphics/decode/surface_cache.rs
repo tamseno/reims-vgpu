@@ -14605,19 +14605,20 @@ impl<P: Platform> Spares<P> {
         let Some(ahead) = &self.ahead else {
             return;
         };
+        let most = self.most();
         {
             let mut kept = self.kept.lock();
             if kept.ahead {
                 while kept.ahead && !ahead.made.wait_for(&mut kept, AHEAD_WAIT).timed_out() {}
                 return;
             }
-            if kept.closed || kept.all >= self.most {
+            if kept.closed || kept.all >= most {
                 return;
             }
             kept.ahead = true;
             kept.all += 1;
         }
-        let size = (self.piece, self.most);
+        let size = (self.piece, most);
         make_ahead::<P>(&self.kept, &ahead.made, device, size, timed);
     }
 
