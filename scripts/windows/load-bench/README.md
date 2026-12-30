@@ -20,6 +20,8 @@ Run the two labeled commands on the builds being compared. Prefer an A/B/B/A seq
 
 This is a Windows lab tool for a disposable bench account. The VM must be a running Windows WHPX instance of the portable runtime in the isolated bench-data tree. The wrapper checks its PID file, executable, command line, private QMP path, loopback SSH forward, normal process priority and all 32 logical CPUs. Run it from PowerShell 7.3 or later. Use a Python environment with the packages in `requirements.txt`. The tested host used 64-bit Python 3.14. The guest needs an x86-64 macOS 26 console login, a 3840 × 2160 mode at 2×, Finder, Command Line Tools Python and key-only SSH access on port 2223. The host key must already be trusted.
 
+The launcher initializes SDL's client coordinates with one mouse-move message to the verified VM window. It also verifies guest wheel delivery. A missing input stream is reported separately and excluded from application latency summaries.
+
 Leave the VM window visible and unminimized with the original aspect ratio. Leave the guest desktop clear, quit the App Store first and keep other windows closed during the sweep. The App Store test requires the large Discover window with the right-hand content area under the pointer, the usual scroll direction on this VM, and a populated store. A changed storefront, login dialog, offline page, input from another user or a resized window can invalidate a comparison.
 
 ```powershell

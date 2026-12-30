@@ -29,6 +29,10 @@ def breakdown(d):
         # The first sample is queried just before the first wheel notch.
         return (r["at"] - events[0]["at"]) * 1000 + d["inputs"][0]
 
+    if not d.get("summary", {}).get(
+        "input_ok", d.get("summary", {}).get("events", 1) > 0
+    ):
+        return []
     answer = []
     for start, end in intervals(d):
         inside = [row for row in events if start <= clock(row) <= end]
@@ -70,7 +74,8 @@ def main(root):
         json.dump(details, stream, indent=2)
     from timeline import save, trace
 
-    save([trace(root)], root / "Timeline.html")
+    if d["summary"].get("events"):
+        save([trace(root)], root / "Timeline.html")
     if details and "app_cpu_ms" in details[0]:
         x = details[0]
         print(

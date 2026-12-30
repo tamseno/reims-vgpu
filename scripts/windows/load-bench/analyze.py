@@ -71,13 +71,15 @@ def groupkey(run, test):
 
 def fold(records, test):
     rows = [r[test] for r in records if test in r]
-    good = [r for r in rows if r.get("route_ok", True)]
+    observed = [r for r in rows if r.get("input_ok", r.get("events", 1) > 0)]
+    good = [r for r in observed if r.get("route_ok", True)]
     config = {tuple(r.get("configuration", {}).get("periods_ms", ())) for r in rows}
     if len(config) > 1:
         raise ValueError("label crosses multiple guest I/O settings")
     response = dict(
         n=len(rows),
         valid=len(good),
+        no_input=len(rows) - len(observed),
         periods_ms=list(next(iter(config), ())),
         metrics={},
     )
@@ -102,7 +104,7 @@ def fold(records, test):
             "visible_distance",
             "seconds",
         ):
-            add(key, rows)
+            add(key, observed)
         response.update(
             tail_unresolved=sum(bool(r.get("tail_unresolved")) for r in rows),
             missing_motion=sum(r.get("sustained_motion_ms") is None for r in rows),
@@ -236,6 +238,8 @@ def report(data):
             "->",
             str(b["valid"]) + "/" + str(b["n"]),
         )
+        if a["no_input"] or b["no_input"]:
+            print("input not delivered", a["no_input"], "->", b["no_input"])
         if a.get("tail_unresolved") or b.get("tail_unresolved"):
             print("unresolved tail", a["tail_unresolved"], "->", b["tail_unresolved"])
         print("metric                 median (MAD)    ->    median (MAD)       change")

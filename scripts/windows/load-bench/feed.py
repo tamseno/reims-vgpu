@@ -36,6 +36,15 @@ def pos(q):
     )
 
 
+def aim(h, size):
+    # SDL uses its last client pointer location to route wheel events. A QMP
+    # absolute move reaches the guest but cannot initialize that host state.
+    if guard() != h or win32gui.GetClientRect(h)[2:] != tuple(size):
+        raise RuntimeError("window changed")
+    x, y = int(size[0] * 0.67), int(size[1] * 0.61)
+    win32gui.PostMessage(h, 0x0200, 0, (x & 65535) | ((y & 65535) << 16))
+
+
 def wheel(h, size):
     point = win32gui.ClientToScreen(h, (int(size[0] * 0.67), int(size[1] * 0.61)))
     win32gui.PostMessage(
@@ -329,6 +338,7 @@ def run(tag, load="utility", pace="fast"):
                 start = go["t0"] + offset
                 if go["ready"] - go["t0"] > 6:
                     raise RuntimeError("catalog did not open in six seconds")
+                aim(h, cap.size)
                 pos(q)
                 g.ask("mark")
                 times = []
@@ -367,10 +377,15 @@ def run(tag, load="utility", pace="fast"):
         shell_ms=round(result["shown"] + base, 2),
         host=summarize(a, b, q, changes),
     )
+    if not result["wheel_events"]:
+        output.write_text(json.dumps(dict(input_ok=False, requested=notches, events=0)))
+        raise RuntimeError("no wheel input reached macOS")
     if [b[0] for b in result["batches"]] != [6, 10, 14, 18, 22]:
         raise RuntimeError("partial catalog, check wheel direction and window size")
     metrics = assets(result, base)
-    metrics.update(batch_ms=[round(b[2] - b[1], 2) for b in result["batches"]])
+    metrics.update(
+        input_ok=True, batch_ms=[round(b[2] - b[1], 2) for b in result["batches"]]
+    )
     metrics.update(frames(data, cap.samples, start, cap.size, step, "feed"))
     metrics.update(
         seconds=round(clock() - total, 2),

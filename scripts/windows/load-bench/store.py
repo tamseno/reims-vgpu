@@ -9,6 +9,7 @@ from feed import (
     QMP,
     Channel,
     Grab,
+    aim,
     clock,
     delta,
     frames,
@@ -86,6 +87,7 @@ def run(tag, rate=15, notches=None):
                     shell = (go["shell"] - go["t0"]) * 1000
                     if not guest.ask("front")[0]:
                         raise RuntimeError("App Store lost focus")
+                    aim(h, cap.size)
                     pos(q)
                     deadline = max(start + 1.0, clock() + 0.2)
                     time.sleep(max(0, deadline - clock() - 0.05))
@@ -159,6 +161,7 @@ def run(tag, rate=15, notches=None):
         view=view,
         window_size=cap.size,
     )
+    metrics["input_ok"] = metrics["events"] > 0
     metrics["route_ok"] = (
         metrics["visible_distance"] > 2400
         and metrics["input_gap_max"] < max(2 * 1000 / rate, 100)
@@ -191,7 +194,12 @@ def run(tag, rate=15, notches=None):
         metrics["route_ok"],
         flush=True,
     )
-    if not metrics["route_ok"]:
+    if not metrics["input_ok"]:
+        print(
+            "No wheel input reached macOS. Exclude from application latency statistics.",
+            flush=True,
+        )
+    elif not metrics["route_ok"]:
         print(
             "Partial route retained. Do not compare rates for incomplete travel.",
             flush=True,

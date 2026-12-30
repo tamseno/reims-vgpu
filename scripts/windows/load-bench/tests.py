@@ -124,6 +124,15 @@ class BenchChecks(unittest.TestCase):
         self.assertTrue(result["initial_is_peak"])
         self.assertEqual(measure(data, 0, 0.05), {})
 
+    def test_missing_input_cannot_count_as_a_pause(self):
+        empty = dict(
+            store=dict(route_ok=False, events=0, gap_max=5100), protocol="test"
+        )
+        live = dict(store=dict(route_ok=True, events=784, gap_max=90), protocol="test")
+        result = compare([empty, live], [live])[0]["before"]
+        self.assertEqual(result["metrics"]["gap_max"]["median"], 90)
+        self.assertEqual((result["valid"], result["n"], result["no_input"]), (1, 2, 1))
+
     def test_state(self):
         def row(cpu, reads, ok=True):
             return dict(
