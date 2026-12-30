@@ -3046,6 +3046,13 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
                 "{name}'s OpenCore image still names a Bluetooth adapter the VM doesn't have ({e:#})"
             )),
         }
+        match crate::opencore::match_io_periods(vm) {
+            Ok(true) => progress("its OpenCore image now matches macOS I/O periods to the disk"),
+            Ok(false) => {}
+            Err(e) => w.push(format!(
+                "{name}'s OpenCore image kept its previous I/O periods ({e:#})"
+            )),
+        }
         // macOS's TRIM of its free space, where the host gets it.
         let version = crate::vm::qcow2_version(&vm.disk());
         if crate::qemu::passes_trims(&vm.config, version, Host::current().os) {

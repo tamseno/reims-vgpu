@@ -320,6 +320,12 @@ pub fn file_id(_path: &Path, m: &std::fs::Metadata) -> Option<(u64, u64)> {
     Some((m.dev(), m.ino()))
 }
 
+/// Whether replacing the file leaves no other name pointing to the old one.
+pub(crate) fn single_link(_path: &Path, m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.nlink() == 1
+}
+
 /// Whether a QEMU has the disk image at `disk` open to write: whether the lock it then holds on the
 /// file, on byte 101 (block/file-posix.c, RAW_LOCK_PERM_BASE and BLK_PERM_WRITE), keeps another's
 /// off it, which is asked as QEMU asks (util/osdep.c, qemu_lock_fd_test) and takes none. It says so

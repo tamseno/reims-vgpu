@@ -8,8 +8,10 @@ use std::ptr::NonNull;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 
 mod link;
+mod nvme;
 mod socket;
 pub use link::{shortcut_target, write_shortcut};
+pub use nvme::local_nvme;
 pub use reims_apfs::file_at::FileAt as FileExt;
 pub use socket::UnixListener;
 pub use socket::UnixStream;
@@ -269,6 +271,19 @@ pub fn owned_by_me(_m: &std::fs::Metadata) -> bool {
 /// opens only with FILE_FLAG_BACKUP_SEMANTICS, which a file's open takes as well. None where the
 /// file cannot be opened to read its attributes.
 pub fn file_id(path: &Path, _m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    let info = file_information(path)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+/// Replacing one name of a hard-linked file leaves its other names unchanged.
+pub(crate) fn single_link(path: &Path, _m: &std::fs::Metadata) -> bool {
+    file_information(path).is_some_and(|info| info.nNumberOfLinks == 1)
+}
+
+fn file_information(
+    path: &Path,
+) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -285,8 +300,7 @@ pub fn file_id(path: &Path, _m: &std::fs::Metadata) -> Option<(u64, u64)> {
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
         return None;
     }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Some((u64::from(info.dwVolumeSerialNumber), index))
+    Some(info)
 }
 
 /// Whether this process may run the file `p`: only a Linux host's is asked about.

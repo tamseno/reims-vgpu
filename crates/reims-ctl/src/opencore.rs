@@ -40,6 +40,7 @@ use std::time::{Duration, SystemTime};
 mod nvram;
 mod sip;
 pub use nvram::Named;
+pub(crate) use nvram::match_io_periods;
 pub use sip::Sip;
 
 /// The kexts of reims-vgpu's own that images held before today's set, by bundle name: only

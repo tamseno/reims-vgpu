@@ -27,6 +27,9 @@ use super::{APPLE_NVRAM, Config};
 use anyhow::{Context, Result, bail, ensure};
 use std::ops::Range;
 
+mod io_periods;
+pub(crate) use io_periods::match_io_periods;
+
 /// The boot argument for USB, and the one for advertising sets, which goes before it. What is
 /// before the `=` tells one from the others whatever its value.
 const TRANSPORT: &str = "bt-transport-override=0";
