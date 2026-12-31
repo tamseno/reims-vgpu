@@ -6321,7 +6321,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             let alone = alone
                 && (small
                     || match &mut begun {
-                        Ok(Ok(b)) => b.keep_single(),
+                        Ok(Ok(b)) => b.keep_single(&message),
                         _ => false,
                     });
             let (ahead, waits) = read.unwrap_or_default();

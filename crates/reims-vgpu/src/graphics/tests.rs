@@ -6256,7 +6256,7 @@ fn a_lone_batch_stays_on_the_service_thread_while_helpers_are_deferred() {
     let raised = Arc::new(AtomicU32::new(0));
     let (device, platform, _guest, mut ring) = one_queue(&raised);
     let threads = walk_threads(&device);
-    let batch = |cb| empty_blits(cb, LONG_PASSES);
+    let batch = |cb| empty_blits(cb, LONG_PASSES * 2);
     assert!(batch(100).len() > super::INLINE_WALK_ALONE_MAX);
     let queue = obj(1, 1);
     let rate = Arc::clone(&device.control.decoder().queue_counts(queue).unwrap().rate);
@@ -6272,6 +6272,12 @@ fn a_lone_batch_stays_on_the_service_thread_while_helpers_are_deferred() {
         let done = RgfxCbComplete::read_from_bytes(&ring.event().unwrap()).unwrap();
         assert_eq!((done.cb_obj_id, done.status), (cb, RGFX_CB_OK));
     };
+    // Pass count alone does not make a batch eligible for a split.
+    defer();
+    ring.send(&device, empty_blits(99, LONG_PASSES));
+    complete(&mut ring, 99);
+    assert!(threads.lock()[0].starts_with("reims-vgpu.graphics-lane-"));
+    threads.lock().clear();
     defer();
     ring.send(&device, batch(100));
     complete(&mut ring, 100);

@@ -1241,8 +1241,17 @@ impl<P: Platform> Begun<P> {
     /// its begin. The take ruled out compute, video and event operations. A
     /// buffer kept whole behind an event, or one with early pieces, stays on
     /// the ordinary path.
-    pub(crate) fn keep_single(&mut self) -> bool {
+    pub(crate) fn keep_single(&mut self, message: &[u8]) -> bool {
         if self.whole || self.deal_passes == 0 {
+            return false;
+        }
+        // The take is only the first screen. Leave the exceptions that the
+        // full scan finds (indirect execution, residency and synchronization
+        // among them) on the lane, even while the queue defers helpers.
+        let Some(ops) = read::<RgfxCommandBuffer>(message).and_then(|m| ops_of(message, &m)) else {
+            return false;
+        };
+        if deal(ops, DEAL_MIN_BYTES, [DEAL_CHUNK_BYTES; 2], 2).is_none() {
             return false;
         }
         self.deal_passes = 0;
