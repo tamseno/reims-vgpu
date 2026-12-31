@@ -1691,11 +1691,15 @@ impl RtObj<RtCommandBuffer> {
         let taken = super::copied::take_named(&mut copies);
         super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
         let merges = super::copied::writes(&copies);
-        let flights = Arc::clone(&self.failure.loss.flights);
+        // Freeze after refining writes. A single compact slice holds the ranges for both
+        // setup and completion, even if take() just discarded many tiled reads.
+        let copies = (!copies.is_empty()).then(|| Arc::<[_]>::from(copies));
         // Listed as owed from here where it writes the pages, so what completes behind it on
         // the GPU finds it whichever of their handlers rt begins first (`super::owed_merges`).
         let mut listed = Vec::new();
-        if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
+        if let Some(copies) = &copies {
+            let flights = Arc::clone(&self.failure.loss.flights);
+            let merge = super::copied::merging(Arc::clone(copies), flights, self.resets);
             if merges {
                 let merge = Box::new(move |_made: &rt::CommandBuffer| merge());
                 let owing = self.device.owed_merges().owe(&self.rt, merge);
@@ -1771,7 +1775,9 @@ impl RtObj<RtCommandBuffer> {
                 Arc::clone(self.device.owed_merges()),
             ))?;
             super::copied::declare(&self.rt, &escaped, writes_unbound)?;
-            super::copied::copy_in(&copies).map_err(|no_base| no_base.error())?;
+            if let Some(copies) = &copies {
+                super::copied::copy_in(copies).map_err(|no_base| no_base.error())?;
+            }
             if let Err(NilCause::Memory) = self.kept.takes().take(&self.device) {
                 self.kept.0.failed.fail(ERROR_OUT_OF_MEMORY);
             }

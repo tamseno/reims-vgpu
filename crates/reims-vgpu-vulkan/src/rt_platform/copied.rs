@@ -965,7 +965,6 @@ impl<T> TileReads<(Arc<T>, Option<Span>)> {
 
 /// A copy a command buffer uses, and the bytes of it its uses can read and can write ([`Used`]),
 /// as ranges of the copy's bytes from its first, which is its block's.
-#[derive(Clone)]
 pub(super) struct CopyUse {
     /// The copy.
     copied: Arc<Copied>,
@@ -1608,6 +1607,17 @@ impl NoBase {
 #[derive(Clone, Copy)]
 struct Room(());
 
+impl Room {
+    /// Reserve all bases before any sync. Each allocation lasts as long as its copy, and
+    /// the uses cannot change between this check and the sync below.
+    fn for_writers(copies: &[CopyUse]) -> Result<Self, NoBase> {
+        for u in copies.iter().filter(|u| u.is_written()) {
+            u.copied.room()?;
+        }
+        Ok(Self(()))
+    }
+}
+
 /// [`copy_in`] at a commit (`commit`), counted as one, or before a write of the CPU's through rt
 /// ([`before_cpu_write`]), counted as a commit's copy in is, as no commit.
 fn sync_in(copies: &[CopyUse], commit: bool) -> Result<(), NoBase> {
@@ -1627,9 +1637,7 @@ fn sync_in(copies: &[CopyUse], commit: bool) -> Result<(), NoBase> {
         return Ok(());
     }
     // Every base's memory first, so a refused commit has synced nothing.
-    for u in copies.iter().filter(|u| u.is_written()) {
-        u.copied.room()?;
-    }
+    let room = Room::for_writers(copies)?;
     let clock = crate::os::OsClock::new();
     let began = clock.now_mono();
     let mut tally = Tally::default();
@@ -1646,10 +1654,7 @@ fn sync_in(copies: &[CopyUse], commit: bool) -> Result<(), NoBase> {
         // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
         // would see those bytes as CPU writes made during the submission.
         let chunks = u.reads.chunks(&u.writes, u.copied.len);
-        let writes = match u.is_written() {
-            true => Some((&u.writes, u.copied.room()?)),
-            false => None,
-        };
+        let writes = u.is_written().then_some((&u.writes, room));
         let copied_in = u.copied.copy_in_use(chunks, writes);
         tally.note(&u.copied, copied_in, (&clock, at));
         if matches!(u.reads, Ranges::Rows(_)) && copied_in.1 < u.copied.len.to_u64() {
@@ -1843,23 +1848,20 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
 /// The merge, to run first of a command buffer's completed handlers, that writes back into the
 /// pages of each of `copies`, those it uses, that a use of it can write the bytes the GPU changed in
 /// the copy, or writes the whole of one of unchanging pages again from them (the module's docs),
-/// and that holds every one of `copies` until it ran ("Released"); `None` where it uses none.
+/// and that holds every one of `copies` until it ran ("Released"). The caller passes
+/// the same nonempty slice to [`copy_in`] during setup.
 /// Where `flights`, its device's, has seen a reset begin or end since `resets`, the count as the
 /// command buffer was made, it writes nothing back into the pages ("Not after a reset").
 pub(super) fn merging(
-    copies: &[CopyUse],
+    copies: Arc<[CopyUse]>,
     flights: Arc<super::fault::Flights>,
     resets: u64,
-) -> Option<impl FnOnce() + Send + 'static> {
-    if copies.is_empty() {
-        return None;
-    }
-    let tracked = InFlightDrops::new(copies);
-    let copies = copies.to_vec();
-    Some(move || {
+) -> impl FnOnce() + Send + 'static {
+    let tracked = InFlightDrops::new(&copies);
+    move || {
         merge_back(&copies, flights.resets() != resets);
         drop(tracked);
-    })
+    }
 }
 
 /// Writes back into the pages of each of `copies` that a use of it can write the bytes the GPU
@@ -3179,6 +3181,76 @@ mod tests {
             };
             assert_eq!(uses[0].writes, expected);
         }
+        Ok(())
+    }
+
+    /// The submitted handler holds the use slice without taking a second reference to
+    /// every copy. It accepts setup's bytes only at completion, never after a reset.
+    #[test]
+    fn completion_shares_the_use_slice_and_observes_reset() -> Result<(), &'static str> {
+        let mut pages = chunks(3);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, 3 * CHUNK, Kind::Merges) }.ok_or("copy")?);
+        let flights = Arc::new(super::super::fault::Flights::default());
+        let used = Used::default();
+        for reset in [true, false] {
+            let end = (2 * CHUNK).to_u64();
+            used.add_ranges(&copied, true, 0, [0..1, end..end + 1]);
+            let uses: Arc<[_]> = used.take().into();
+            let done = merging(Arc::clone(&uses), Arc::clone(&flights), flights.resets());
+            assert_eq!(Arc::strong_count(&copied), 2);
+            assert_eq!(Arc::strong_count(&uses), 2);
+            copy_in(&uses).map_err(|_| "setup")?;
+            drop(uses);
+            assert_eq!(Arc::strong_count(&copied), 2);
+            // SAFETY: the two writes are inside the copy and the guest store is inside its pages.
+            unsafe {
+                copied.copy.as_ptr().write(0x11);
+                copied.copy.as_ptr().add(2 * CHUNK).write(0x22);
+                home.as_ptr().add(1).write(0x33);
+            }
+            if reset {
+                flights.reset_moves();
+            }
+            done();
+            assert_eq!(Arc::strong_count(&copied), 1);
+            let guest = bytes(home, 3 * CHUNK);
+            assert_eq!(guest[0], if reset { 0 } else { 0x11 });
+            assert_eq!(guest[1], 0x33);
+            assert_eq!(guest[2 * CHUNK], if reset { 0 } else { 0x22 });
+        }
+        Ok(())
+    }
+
+    /// A refused last writer leaves an earlier reader untouched and unwinds writer
+    /// tracking when the unrun handler is dropped.
+    #[test]
+    fn refusing_a_batch_precedes_sync_and_unwinds_tracking() -> Result<(), &'static str> {
+        let mut first = chunks(1);
+        let mut last = chunks(1);
+        let a = NonNull::new(first.as_mut_ptr().cast::<u8>()).ok_or("first")?;
+        let b = NonNull::new(last.as_mut_ptr().cast::<u8>()).ok_or("last")?;
+        // SAFETY: each set of pages outlives its copy.
+        let reader = Arc::new(unsafe { copy_of(a, CHUNK, Kind::Drops) }.ok_or("reader")?);
+        // SAFETY: as above.
+        let writer = Arc::new(unsafe { copy_of(b, CHUNK, Kind::Merges) }.ok_or("writer")?);
+        let used = Used::default();
+        used.add(Some(&reader), true);
+        used.add(Some(&writer), true);
+        let uses: Arc<[_]> = used.take().into();
+        let done = merging(Arc::clone(&uses), Arc::default(), 0);
+        assert_eq!(reader.writers_in_flight.load(Ordering::Acquire), 1);
+        // SAFETY: the first byte lies in the first set of pages.
+        unsafe { a.as_ptr().write(42) };
+        NO_MEMORY.set(true);
+        let result = copy_in(&uses);
+        NO_MEMORY.set(false);
+        assert!(result.is_err());
+        assert_eq!(bytes(reader.copy, 1), [0]);
+        drop(done);
+        assert_eq!(reader.writers_in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(Arc::strong_count(&uses), 1);
         Ok(())
     }
 
