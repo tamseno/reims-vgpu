@@ -8125,16 +8125,18 @@ impl Shared {
     }
 
     /// Whether a command buffer's thread may carry out ring-0 `message` of its context's lane
-    /// ([`Lanes::help`]): a `BUFFER_AT_OFFSET`, or an `OBJECT_DESTROY` of no queue, which the host
-    /// carries out with no thread of the device's to wait for. A queue's destroy routes its
-    /// doorbell (the host's lock) and ends a queue's thread, and a close, a block's release or a
-    /// create the host makes elsewhere may wait long or for a queue's buffers: each is left to
-    /// the lane's thread. The bundle holds these two kinds and posts them in one call ahead of
-    /// each command buffer it commits (docs/graphics-kext/design.md, "Destroys and creates no
-    /// one waits for go together"), so they are what a buffer finds left on its lane.
+    /// ([`Lanes::help`]): a `BUFFER_AT_OFFSET`, a `BUFFER_DID_MODIFY_RANGE`, or an `OBJECT_DESTROY`
+    /// of no queue, which the host carries out with no thread of the device's to wait for. A
+    /// queue's destroy routes its doorbell (the host's lock) and ends a queue's thread, and a
+    /// close, a block's release or a create the host makes elsewhere may wait long or for a
+    /// queue's buffers: each is left to the lane's thread. `BUFFER_DID_MODIFY_RANGE` is queued
+    /// non-blockingly behind earlier submitted work and holds the context's drain in ring order.
+    /// The bundle holds these kinds and posts them ahead of each command buffer it commits
+    /// (docs/graphics-kext/design.md, "Destroys and creates no one waits for go together"), so they
+    /// are what a buffer finds left on its lane.
     fn helps(&self, message: &Message) -> bool {
         match message.header.r#type {
-            RGFX_CMD_BUFFER_AT_OFFSET => true,
+            RGFX_CMD_BUFFER_AT_OFFSET | RGFX_CMD_BUFFER_DID_MODIFY_RANGE => true,
             RGFX_CMD_OBJECT_DESTROY => RgfxObjectDestroy::read_from_prefix(&message.bytes)
                 .is_ok_and(|(m, _)| !self.queues.lock().by_obj.contains_key(&m.obj_id)),
             _ => false,

@@ -1,7 +1,8 @@
 //! A command buffer's thread carries out the jobs of its context's lane it waits for (`lanes`, "A
-//! command buffer's thread"): a `BUFFER_AT_OFFSET` or an `OBJECT_DESTROY` of no queue that no
-//! thread of the lane's carries out yet. The lane keeps its order, each job is carried out once,
-//! and the buffer is handed over after every message of its context's published before its take.
+//! command buffer's thread"): a `BUFFER_AT_OFFSET`, a `BUFFER_DID_MODIFY_RANGE` or an
+//! `OBJECT_DESTROY` of no queue that no thread of the lane's carries out yet. The lane keeps its
+//! order, each job is carried out once, and the buffer is handed over after every message of its
+//! context's published before its take.
 //!
 //! It also takes the ring-0 messages it waits for where no thread takes ring 0
 //! (`Shared::take_for`), as the control thread would, while the next is one of a context's lane:
@@ -360,9 +361,49 @@ fn a_buffer_s_thread_leaves_other_kinds_to_the_lane_s_thread() {
     assert_eq!(ring0[1].thread.as_deref(), Some(RING0), "{ring0:?}");
 }
 
-/// What a command buffer's thread may carry out ([`Shared::helps`]): a `BUFFER_AT_OFFSET`, and an
-/// `OBJECT_DESTROY` of an object that is no live queue; not a queue's destroy, a destroy too short
-/// to name its object, nor any other kind.
+/// With ring 0's threads holding off, as threads not yet woken, a command buffer's thread carries
+/// out a `BUFFER_AT_OFFSET`, a `BUFFER_DID_MODIFY_RANGE` and a non-queue `OBJECT_DESTROY` published
+/// before the buffer itself, in ring order, each once, then hands the buffer over; the lane's
+/// thread, let go, finds nothing left.
+#[test]
+fn a_buffer_s_thread_carries_out_did_modify_range_in_order() {
+    let host = HelpHost::default();
+    let mut rig = queue_rig(&host);
+    let lanes = Arc::clone(&rig.device.shared.lanes);
+    lanes.hold_threads(true);
+    let sent: Vec<u64> = [
+        (RGFX_CMD_BUFFER_AT_OFFSET, object(2)),
+        (RGFX_CMD_BUFFER_DID_MODIFY_RANGE, object(2)),
+        (RGFX_CMD_OBJECT_DESTROY, object(2)),
+    ]
+    .into_iter()
+    .map(|(r#type, obj)| rig.send(object_message(r#type, obj)))
+    .collect();
+    publish_command_buffer(&rig, QUEUE, 101, 1, true);
+    let done = first_queue_completion(&rig).expect("the buffer waited for ring 0's threads");
+    assert_eq!(done.cb_obj_id, 101);
+
+    let ring0 = host.ring0(&sent);
+    assert_eq!(seqnos(&ring0), sent, "{ring0:?}");
+    assert!(ring0.iter().all(on_queue), "{ring0:?}");
+    let seen = host.seen();
+    let buffer = (seen.iter())
+        .position(|s| s.r#type == RGFX_CMD_COMMAND_BUFFER)
+        .expect("the buffer was handed over");
+    let last = (seen.iter())
+        .rposition(|s| s.r#type != RGFX_CMD_COMMAND_BUFFER && sent.contains(&s.seqno))
+        .unwrap();
+    assert!(last < buffer, "{seen:?}");
+
+    lanes.hold_threads(false);
+    assert!(eventually(|| lanes.idle()), "the lanes stayed busy");
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(host.ring0(&sent), ring0, "a job was carried out twice");
+}
+
+/// What a command buffer's thread may carry out ([`Shared::helps`]): a `BUFFER_AT_OFFSET`, a
+/// `BUFFER_DID_MODIFY_RANGE`, and an `OBJECT_DESTROY` of an object that is no live queue; not a
+/// queue's destroy, a destroy too short to name its object, nor any other kind.
 #[test]
 fn only_a_buffer_at_offset_and_a_destroy_of_no_queue_are_a_buffer_s_thread_s() {
     let host = HelpHost::default();
@@ -373,6 +414,10 @@ fn only_a_buffer_at_offset_and_a_destroy_of_no_queue_are_a_buffer_s_thread_s() {
     };
     let helps = |bytes: Vec<u8>| rig.device.shared.helps(&message(bytes));
     assert!(helps(object_message(RGFX_CMD_BUFFER_AT_OFFSET, object(2))));
+    assert!(helps(object_message(
+        RGFX_CMD_BUFFER_DID_MODIFY_RANGE,
+        object(2)
+    )));
     assert!(helps(object_message(RGFX_CMD_OBJECT_DESTROY, object(2))));
     assert!(!helps(object_message(RGFX_CMD_OBJECT_DESTROY, QUEUE)));
     assert!(!helps(
