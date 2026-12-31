@@ -45,6 +45,11 @@ test -s "$pc/reims-vgpu.pc"
 test "$mode" = release-lto || test "$(sha256sum "$root/target/windows-pgo/profiles/$2.profdata" | cut -d' ' -f1)" = "$2"
 IFS= read -r configured < "$root/target/qemu-build-windows-x86_64/configured-with"
 prefix="PKG_CONFIG_PATH=$pc $root/vendor/qemu/configure "
+# The incremental PGO link can use an include-only view of this package.
+# Reuse just its configure flags. Packaging reads the original package above.
+if [[ $mode != release-lto && $configured != "$prefix"* ]]; then
+  prefix="PKG_CONFIG_PATH=$dist/lib/pkgconfig-qemu $root/vendor/qemu/configure "
+fi
 [[ $configured == "$prefix"* ]] || { echo "Run the matching LTO build first" >&2; exit 1; }
 # Only the fixed configure switches are space-separated. Preserve both paths.
 read -ra flags <<< "${configured#"$prefix"}"

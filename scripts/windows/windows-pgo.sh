@@ -167,3 +167,37 @@ pgo_finish() {
     )
   fi
 }
+
+# Meson puts this include directory on all system objects. The ordinary
+# build and the two PGO phases use different libraries but produce the
+# same headers from a given source. Use one spelling for the include path
+# only where both trees contain exactly the same regular files.
+pgo_same_headers() {
+  local a="$TARGET/dist-vulkan/include" b="$DIST/include" files
+  [[ -d "$a" && -d "$b" && ! -L "$a" && ! -L "$b" ]] || return 1
+  [[ -s "$a/reims_vgpu.h" && -s "$b/reims_vgpu.h" ]] || return 1
+  files="$(find "$a" "$b" -mindepth 1 ! -type f -print -quit)" || return 1
+  [[ -z "$files" ]] && diff -qr "$a" "$b" >/dev/null
+}
+
+pgo_qemu_headers() {
+  local pc="$DIST/lib/pkgconfig/reims-vgpu.pc" view="$DIST/lib/pkgconfig-qemu"
+  local include tmp
+  pgo_same_headers || return 0
+  # The view lives beside pkgconfig, so pcfiledir still resolves this
+  # phase's library and, for training, its profile runtime.
+  include="$(cygpath -am "$TARGET/dist-vulkan/include")"
+  [[ $include =~ ^[a-zA-Z]:/[a-zA-Z0-9_./-]+$ ]] || return 0
+  [[ $(grep -c '^includedir=' "$pc") == 1 ]] || return 0
+  grep -Fxq 'includedir=${prefix}/include' "$pc" || return 0
+  [[ ! -L "$view" ]] || pgo_fail 'linked QEMU package directory'
+  mkdir -p "$view"
+  tmp="$(mktemp "$view/reims-vgpu.pc.XXXXXXXX")"
+  sed "s|^includedir=.*|includedir=$include|" "$pc" >"$tmp"
+  if cmp -s "$tmp" "$view/reims-vgpu.pc"; then
+    rm -- "$tmp"
+  else
+    mv -fT -- "$tmp" "$view/reims-vgpu.pc"
+  fi
+  PC="$view"
+}

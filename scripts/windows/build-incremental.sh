@@ -313,6 +313,9 @@ echo "    [2/5 elapsed: $((SECONDS - T2))s]"
 # =============================================================================
 T3=$SECONDS
 PC="$DIST/lib/pkgconfig"
+if [[ -n "$PGO_PHASE" && "$DRY_RUN" == 0 ]]; then
+  pgo_qemu_headers
+fi
 PREFIX=/reims-ctl-qemu
 QEMU_CONFIGURE=(
   --target-list=x86_64-softmmu
@@ -376,6 +379,9 @@ fi
 if [[ "$DRY_RUN" == 0 && ( -n "$PGO_PHASE" || "$PREV_MODE" == release-lto-pgo-* ||
                            "$PREV_MODE" == release-lto-training || "$PREV_MODE" == *-incomplete ) ]]; then
   [[ -n "$PGO_PHASE" ]] || source "$SCRIPT_DIR/windows-pgo.sh"
+  if [[ $PC == "$DIST/lib/pkgconfig-qemu" ]]; then
+    pgo_same_headers || pgo_fail 'the QEMU headers changed while linking'
+  fi
   pgo_check_link "$BUILD" "$DIST_LIB"
 fi
 echo "    [3/5 elapsed: $((SECONDS - T3))s]"
