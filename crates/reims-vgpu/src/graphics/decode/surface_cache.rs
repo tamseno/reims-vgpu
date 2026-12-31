@@ -7931,6 +7931,67 @@ impl<P: Platform> SurfaceCaches<P> {
         !cache.shapes.owes()
     }
 
+    /// Whether a new shape's platform-owned image of `desc` and `key` for the block at `block`'s
+    /// cache may safely skip its initial GPU zero-clear (`TextureDesc::skip_initial_clear`):
+    ///
+    /// - The cache exists, is idle (`pending == 0 && !deferring`), no copy out of it is still
+    ///   landing (`out`), and the process is not recording.
+    /// - `!cache.fills_zeros()`, and `fill_shapes` will copy real bytes either straight from the
+    ///   pages (`fills_owed_straight(self.spares.piece, &ahead)` with `key` splitting between
+    ///   texels) or directly from an already-resident buffer (`cache.device.memory_made() &&
+    ///   !cache.lacks`), without triggering a whole-surface refill or the zero-clear shortcut.
+    /// - `desc` is a non-empty 2D, single-mip, single-slice, single-sample texture whose extent
+    ///   matches `key` and lies wholly inside `cache.length`, so `shapes::fill_after` and
+    ///   `shapes::fill_from` overwrite every texel at level 0, slice 0, origin `(0, 0, 0)` with
+    ///   zero unwritten padded rows.
+    fn can_skip_initial_clear(&self, block: u64, key: &ShapeKey, desc: &TextureDesc) -> bool {
+        const TEXTURE_TYPE_2D: u64 = 2;
+        if reims_vgpu_vulkan::recorder::on() {
+            return false;
+        }
+        let Some(cache) = self.by_block.get(&block) else {
+            return false;
+        };
+        if cache.fills_zeros() || self.pending(block, false) != 0 || self.deferring(block) {
+            return false;
+        }
+        if cache.out.as_ref().is_some_and(|out| !out.landing.landed()) {
+            return false;
+        }
+        let ahead = cache.shapes_ahead(&self.ends);
+        let straight = cache.fills_owed_straight(self.spares.piece, &ahead)
+            && key.splits_between_texels(self.spares.piece);
+        if !straight && !(cache.device.memory_made() && !cache.lacks) {
+            return false;
+        }
+        if desc.texture_type != TEXTURE_TYPE_2D
+            || desc.mipmap_level_count != 1
+            || desc.array_length != 1
+            || desc.depth != 1
+            || desc.sample_count != 1
+            || desc.width == 0
+            || desc.height == 0
+            || key.width != desc.width
+            || key.height != desc.height
+            || key.texel_bytes == 0
+        {
+            return false;
+        }
+        let Some(row) = key.width.checked_mul(key.texel_bytes) else {
+            return false;
+        };
+        if row > key.bytes_per_row {
+            return false;
+        }
+        let end = key
+            .height
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(key.bytes_per_row))
+            .and_then(|off| off.checked_add(row))
+            .and_then(|len| key.offset.checked_add(len));
+        end.is_some_and(|end| end <= cache.length)
+    }
+
     /// Fills the cache of the block at `block` where it holds, or will hold once the fills asked
     /// of it are made, an older generation than `generation` ([`Self::needs_fill_at`]): a present of the surface shows the pages as of that
     /// generation; else its shapes that owe a fill, the present's texture's among them
@@ -9677,6 +9738,14 @@ pub(crate) fn video_cache_length(length: u64, planes: &[PagesPlane]) -> u64 {
 /// The code of a shape the platform made no image for: its texture lies over the buffer.
 const SHAPE_IMAGE_REFUSED_CODE: &str = "surface-shape-image-refused";
 
+/// The count and bytes of shapes whose initial GPU zero-clear was skipped and replaced by an
+/// immediate whole-extent fill (`Caches::skip_clear_shape`), plus the shapes handled by
+/// `placed_shape` (already uncleared via `Source::Heap`) or falling back to a cleared image.
+const SKIP_CLEAR: &str = "rt-shape-skip-clear";
+const SKIP_CLEAR_BYTES: &str = "rt-shape-skip-clear-bytes";
+const SKIP_CLEAR_PLACED: &str = "rt-shape-skip-clear-placed";
+const SKIP_CLEAR_REJECTED: &str = "rt-shape-skip-clear-rejected";
+
 /// The code of a cache of two planes that the platform made not exportable for the host's video.
 const VIDEO_CACHE_UNEXPORTABLE_CODE: &str = "surface-video-cache-unexportable";
 
@@ -10753,15 +10822,35 @@ impl<P: Platform> Caches<P> {
                 cache.shapes.refused(reference.id(), why);
             }
         };
+        let mut placed_failed = false;
         if self.shapes_placed.load(Ordering::Acquire)
             && self.fills_at_once(block)
             && !self.fills_zeros(block)
             && let Some(image) = maker(device, desc, true)
-            && let Some(placed) = self.placed_shape(device, block, key, image)
         {
-            note(&placed);
-            return placed;
+            if let Some(placed) = self.placed_shape(device, block, key, image) {
+                if placed.is_some() {
+                    reims_vgpu_vulkan::answer::count_measure(SKIP_CLEAR_PLACED);
+                }
+                note(&placed);
+                return placed;
+            }
+            placed_failed = true;
         }
+        let skip_clear = !placed_failed && self.lock().can_skip_initial_clear(block, &key, desc);
+        if skip_clear {
+            let skip_desc = TextureDesc {
+                skip_initial_clear: true,
+                ..*desc
+            };
+            if let Some(image) = self.own_image(maker, device, &skip_desc, &key)
+                && let Some(filled) = self.skip_clear_shape(device, block, key, desc, image)
+            {
+                note(&filled);
+                return filled;
+            }
+        }
+        reims_vgpu_vulkan::answer::count_measure(SKIP_CLEAR_REJECTED);
         let Some(image) = self.own_image(maker, device, desc, &key) else {
             self.lock().counts.shapes.images_refused += 1;
             reims_vgpu_vulkan::answer::count_kind(SHAPE_IMAGE_REFUSED_CODE);
@@ -11238,6 +11327,81 @@ impl<P: Platform> Caches<P> {
         gone.push(made);
         st.counts.shapes.unplaced_unfilled += 1;
         reims_vgpu_vulkan::answer::count_kind(shapes::UNPLACED_UNFILLED);
+        drop(st);
+        let_go_of_shapes(block, gone);
+        None
+    }
+
+    /// The shape `key` of the block at `block`'s cache on `image`, an uncleared platform-owned
+    /// image (`TextureDesc::skip_initial_clear`), added with `cleared = false` and filled at once
+    /// ([`SurfaceCaches::fill_shapes`]). Re-verifies [`SurfaceCaches::can_skip_initial_clear`]
+    /// under the lock (after any lock drop in `own_image` or `reserve_shape_fill`), discarding
+    /// `image` and returning `None` if preconditions flipped or the fill failed or left the shape
+    /// owing, so the caller falls back to making a cleared image.
+    fn skip_clear_shape(
+        &self,
+        device: &P::Device,
+        block: u64,
+        key: ShapeKey,
+        desc: &TextureDesc,
+        image: P::Texture,
+    ) -> Option<Option<Held<P::Texture>>> {
+        let mut st = self.lock();
+        let bytes = key.bytes();
+        let mut found = st.find_shape(block, &key);
+        if matches!(found, Some(None))
+            && st.lacks(block)
+            && st.can_skip_initial_clear(block, &key, desc)
+        {
+            if !self.reserve_shape_fill(&mut st, device, block, Some(&key)) && st.has(block) {
+                drop(st);
+                let_go_of_shapes(block, vec![image]);
+                return None;
+            }
+            found = st.find_shape(block, &key);
+        }
+        match found {
+            None => {
+                drop(st);
+                let_go_of_shapes(block, vec![image]);
+                return Some(None);
+            }
+            Some(Some(found)) => {
+                drop(st);
+                let_go_of_shapes(block, vec![image]);
+                return Some(Some(found));
+            }
+            Some(None) => {}
+        }
+        if !st.can_skip_initial_clear(block, &key, desc) {
+            drop(st);
+            let_go_of_shapes(block, vec![image]);
+            return None;
+        }
+        let (shape, mut gone) = st.add_shape(block, key, image, (false, None));
+        let Some((reference, made)) = shape else {
+            drop(st);
+            let_go_of_shapes(block, gone);
+            return Some(None);
+        };
+        if let Err(raise) = st.fill_shapes(device, block) {
+            log::warn!(
+                kind:% = raise;
+                "the IOSurface block at {block:#x}: the platform raised at an uncleared shape's \
+                 first fill ({raise:?}); the shape takes a cleared image"
+            );
+        }
+        let id = reference.id();
+        if st.shape_owes(block, id) == Some(false) {
+            reims_vgpu_vulkan::answer::count_measure(SKIP_CLEAR);
+            reims_vgpu_vulkan::answer::count_measure_by(SKIP_CLEAR_BYTES, bytes);
+            drop(st);
+            let_go_of_shapes(block, gone);
+            return Some(Some((reference, made)));
+        }
+        drop(reference);
+        gone.extend(st.unmake_shape(block, id));
+        gone.push(made);
         drop(st);
         let_go_of_shapes(block, gone);
         None
@@ -22816,8 +22980,24 @@ pub(super) mod tests {
         ram_bytes(&r, 2, r.page, Some(0x53));
         let written = ram_bytes(&r, 1, 2 * r.page, None);
         let locked = counted(PIECE_MAKES_LOCKED);
+        // When `placed` is false, keep a reader open across `whole_shape` so the shape cannot
+        // take the immediate `skip_initial_clear` fill and remains owed for `fill_now`.
+        let hold = (!placed).then(|| {
+            let queue = r.device.new_command_queue().unwrap();
+            let cb = queue.command_buffer().unwrap();
+            let (_, uses) = (r.dec.surface_caches)
+                .before(&r.device, &cb, &reading(BLOCK, 2), &NO_REACH)
+                .unwrap();
+            (cb, uses.unwrap())
+        });
         let mark = r.p.call_log().mark();
         let (_, image) = whole_shape(&r).unwrap();
+        if let Some((cb, uses)) = hold {
+            (r.dec.surface_caches)
+                .finish(&r.device, 1, &cb, uses, || cb.commit())
+                .unwrap();
+        }
+        let mark = if placed { mark } else { r.p.call_log().mark() };
         let wait = if placed {
             assert_eq!(r.dec.caches().counts().shapes.placed, 1);
             None
@@ -22977,7 +23157,18 @@ pub(super) mod tests {
         use reims_vgpu_vulkan::core::testkit::Step;
         for placed in [false, true] {
             let mut r = staged_for_shape(placed);
-            let shape = (!placed).then(|| whole_shape(&r).unwrap());
+            let shape = (!placed).then(|| {
+                let queue = r.device.new_command_queue().unwrap();
+                let cb = queue.command_buffer().unwrap();
+                let (_, uses) = (r.dec.surface_caches)
+                    .before(&r.device, &cb, &reading(BLOCK, 2), &NO_REACH)
+                    .unwrap();
+                let shape = whole_shape(&r).unwrap();
+                (r.dec.surface_caches)
+                    .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
+                    .unwrap();
+                shape
+            });
             let device = r.device.clone_ref();
             // The other pages, as another block names them.
             let other = BLOCK + 0x10000;
@@ -23040,6 +23231,255 @@ pub(super) mod tests {
         assert_eq!(r.dec.caches().counts().shapes.unplaced_unfilled, 1);
         assert!(r.dec.caches().owes_shape_fill(BLOCK));
         shape_spares_back(&r);
+    }
+
+    type MakeHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+    type ClearFlags = Arc<Mutex<Vec<(bool, bool)>>>;
+
+    /// A staged straight-filled cache (`places = false`) whose `shape_maker` records
+    /// `(skip_initial_clear, placed)` and optionally fires a one-shot hook while no cache lock is
+    /// held.
+    fn staged_for_skip_clear(hook: MakeHook) -> (Rig, ClearFlags) {
+        use crate::platform::ApiPlatform as _;
+        let mut r = rig(8);
+        let page = r.page;
+        r.dec.surface_caches.set_staging_piece(page / 2);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_maker = Arc::clone(&seen);
+        let p = Arc::clone(&r.p);
+        r.over_buffers(false);
+        r.dec.set_surface_shapes(
+            Arc::new(move |device, desc, placed| {
+                seen_maker.lock().push((desc.skip_initial_clear, placed));
+                if let Some(f) = hook.lock().take() {
+                    f();
+                }
+                p.own_texture(device, desc)
+            }),
+            false,
+        );
+        assert_eq!(
+            r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
+            RGFX_STATUS_OK
+        );
+        queues(&mut r);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
+        complete_staged(&r);
+        assert!(r.dec.caches().lacks(BLOCK));
+        let spares = Arc::clone(&r.dec.caches().spares);
+        let kept = spares.pieces(&r.device, &[page / 2; 2], true, &clock(&r));
+        give_back(kept.unwrap());
+        assert_eq!(spares.held(), (vec![page / 2; 2], 2));
+        (r, seen)
+    }
+
+    /// A whole-overwrite 2D single-mip, single-slice shape on an idle straight-filled cache passes
+    /// `skip_initial_clear = true`, inserts with `cleared = false`, and fills immediately before
+    /// returning; incompatible descriptors stay rejected by `can_skip_initial_clear`.
+    #[test]
+    fn a_whole_overwrite_shape_skips_initial_clear_and_fills_immediately() {
+        let (r, seen) = staged_for_skip_clear(Arc::default());
+        let key = whole_shape_key(&r);
+        let desc = super::super::surface_shapes::shape_image_desc(80, &key);
+        {
+            let st = r.dec.caches();
+            assert!(st.can_skip_initial_clear(BLOCK, &key, &desc));
+            for bad in [
+                TextureDesc {
+                    texture_type: 3,
+                    ..desc
+                },
+                TextureDesc {
+                    mipmap_level_count: 2,
+                    ..desc
+                },
+                TextureDesc {
+                    array_length: 2,
+                    ..desc
+                },
+                TextureDesc { depth: 2, ..desc },
+                TextureDesc {
+                    sample_count: 2,
+                    ..desc
+                },
+                TextureDesc { width: 0, ..desc },
+                TextureDesc {
+                    width: desc.width + 1,
+                    ..desc
+                },
+            ] {
+                assert!(!st.can_skip_initial_clear(BLOCK, &key, &bad));
+            }
+            let padded_bad = ShapeKey {
+                bytes_per_row: key.width * key.texel_bytes - 4,
+                ..key
+            };
+            assert!(!st.can_skip_initial_clear(BLOCK, &padded_bad, &desc));
+        }
+        let before = (
+            counted(SKIP_CLEAR),
+            counted(SKIP_CLEAR_BYTES),
+            counted(SKIP_CLEAR_REJECTED),
+        );
+        let (reference, _) = whole_shape(&r).unwrap();
+        assert_eq!(*seen.lock(), [(true, false)]);
+        assert_eq!(
+            (
+                counted(SKIP_CLEAR) - before.0,
+                counted(SKIP_CLEAR_BYTES) - before.1,
+                counted(SKIP_CLEAR_REJECTED) - before.2,
+            ),
+            (1, key.bytes(), 0)
+        );
+        assert!(!r.dec.caches().owes_shape_fill(BLOCK));
+        {
+            let st = r.dec.caches();
+            let shapes = &st.by_block[&BLOCK].shapes;
+            assert!(
+                shapes
+                    .iter()
+                    .any(|s| s.id() == reference.id() && !s.cleared && !s.owed)
+            );
+        }
+        complete_staged(&r);
+        shape_spares_back(&r);
+    }
+
+    /// If cache preconditions flip while `own_image` runs with no lock held, the re-lock guard
+    /// discards the uncleared image and falls back to making a cleared, owing image.
+    #[test]
+    fn a_skip_clear_shape_whose_precondition_flips_falls_back_to_cleared() {
+        let hook: MakeHook = Arc::default();
+        let (mut r, seen) = staged_for_skip_clear(Arc::clone(&hook));
+        let other = BLOCK + 0x10000;
+        assert_eq!(
+            r.pages_cached(other, &[(3, 2)], 2 * r.page, true),
+            RGFX_STATUS_OK
+        );
+        let named = r.dec.views_of_surfaces().by_runs(other).unwrap();
+        let runs = named.0.clone();
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let device = r.device.clone_ref();
+        *hook.lock() = Some(Box::new(move || {
+            let replaced = caches.make(&device, BLOCK, named, runs, 0, None);
+            assert!(matches!(replaced, Ok(true)));
+        }));
+        let before = (
+            counted(SKIP_CLEAR),
+            counted(SKIP_CLEAR_BYTES),
+            counted(SKIP_CLEAR_REJECTED),
+        );
+        let (reference, _) = whole_shape(&r).unwrap();
+        assert_eq!(*seen.lock(), [(true, false), (false, false)]);
+        assert_eq!(
+            (
+                counted(SKIP_CLEAR) - before.0,
+                counted(SKIP_CLEAR_BYTES) - before.1,
+                counted(SKIP_CLEAR_REJECTED) - before.2,
+            ),
+            (0, 0, 1),
+            "fallback must not count a skipped clear"
+        );
+        assert!(r.dec.caches().owes_shape_fill(BLOCK));
+        {
+            let st = r.dec.caches();
+            let shapes = &st.by_block[&BLOCK].shapes;
+            assert_eq!(shapes.iter().count(), 1);
+            assert!(
+                shapes
+                    .iter()
+                    .any(|s| s.id() == reference.id() && s.cleared && s.owed)
+            );
+        }
+        shape_spares_back(&r);
+    }
+
+    /// If `fill_shapes` fails for an uncleared shape, the unfilled shape is immediately removed
+    /// and the caller falls back to a cleared image that still owes its fill.
+    #[test]
+    fn a_skip_clear_shape_refused_its_fill_removes_the_unfilled_shape_and_falls_back() {
+        use reims_vgpu_vulkan::core::testkit::Step;
+        let (r, seen) = staged_for_skip_clear(Arc::default());
+        r.p.script().push("commandBuffer", Step::Nil);
+        let before = (
+            counted(SKIP_CLEAR),
+            counted(SKIP_CLEAR_BYTES),
+            counted(SKIP_CLEAR_REJECTED),
+        );
+        let (reference, _) = whole_shape(&r).unwrap();
+        assert_eq!(*seen.lock(), [(true, false), (false, false)]);
+        assert_eq!(
+            (
+                counted(SKIP_CLEAR) - before.0,
+                counted(SKIP_CLEAR_BYTES) - before.1,
+                counted(SKIP_CLEAR_REJECTED) - before.2,
+            ),
+            (0, 0, 1),
+            "fallback must not count a skipped clear"
+        );
+        assert!(r.dec.caches().owes_shape_fill(BLOCK));
+        {
+            let st = r.dec.caches();
+            let shapes = &st.by_block[&BLOCK].shapes;
+            assert_eq!(shapes.iter().count(), 1);
+            assert!(
+                shapes
+                    .iter()
+                    .any(|s| s.id() == reference.id() && s.cleared && s.owed)
+            );
+        }
+        shape_spares_back(&r);
+    }
+
+    /// `take_zeros` never clears `owed` on a shape whose image was not cleared
+    /// (`cleared == false`), even when a cleared shape in the same zero-filled cache takes its
+    /// zeros.
+    #[test]
+    fn take_zeros_never_clears_owed_on_an_uncleared_shape() {
+        use crate::platform::ApiPlatform as _;
+        use reims_vgpu_graphics::wire::{RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_DEFERRED};
+        let mut r = rig(8);
+        let page = r.page;
+        r.over_buffers(false);
+        r.dec.set_deferred_budget(8 * page);
+        r.dec.hold_resource_ids(0, 1);
+        let flags = RGFX_SURFACE_PAGES_CACHED | RGFX_SURFACE_PAGES_DEFERRED;
+        assert_eq!(
+            r.pages_flagged(BLOCK, 0, &[], 2 * page, flags),
+            RGFX_STATUS_OK
+        );
+        queues(&mut r);
+        assert_eq!(r.buffer(10, BLOCK, 2 * page), Ok(()));
+        let uncleared_key = whole_shape_key(&r);
+        let cleared_key = ShapeKey {
+            width: 16,
+            ..uncleared_key
+        };
+        let img1 =
+            r.p.own_texture(
+                &r.device,
+                &super::super::surface_shapes::shape_image_desc(80, &uncleared_key),
+            )
+            .unwrap();
+        let img2 =
+            r.p.own_texture(
+                &r.device,
+                &super::super::surface_shapes::shape_image_desc(80, &cleared_key),
+            )
+            .unwrap();
+        let mut st = r.dec.caches();
+        assert!(st.by_block[&BLOCK].fills_zeros());
+        let (uncleared, _) = st.add_shape(BLOCK, uncleared_key, img1, (false, None));
+        let uncleared_id = uncleared.unwrap().0.id();
+        assert!(!st.take_zeros(BLOCK));
+        assert_eq!(st.shape_owes(BLOCK, uncleared_id), Some(true));
+        assert_eq!(st.counts.shapes.zero_taken, 0);
+        let (cleared, _) = st.add_shape(BLOCK, cleared_key, img2, (true, None));
+        let cleared_id = cleared.unwrap().0.id();
+        assert!(!st.take_zeros(BLOCK));
+        assert_eq!(st.shape_owes(BLOCK, uncleared_id), Some(true));
+        assert_eq!(st.shape_owes(BLOCK, cleared_id), Some(false));
+        assert_eq!(st.counts.shapes.zero_taken, 1);
     }
 
     /// Where the caches' copies are staged, a download whose copy lacks pieces the spares do not

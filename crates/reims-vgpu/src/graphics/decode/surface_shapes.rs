@@ -878,6 +878,22 @@ mod tests {
         texture_as_image(r, obj_id, format, size, 1)
     }
 
+    /// What `make` does with a command buffer begun over [`BLOCK`] (at generation 2) and not yet
+    /// finished: the cache is busy, so a shape made meanwhile owes its fill to the next use
+    /// instead of taking it at its make (`SurfaceCaches::can_skip_initial_clear`).
+    fn while_busy<T>(r: &mut Rig, make: impl FnOnce(&mut Rig) -> T) -> T {
+        let queue = r.device.new_command_queue().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let (_, uses) = (r.dec.surface_caches)
+            .before(&r.device, &cb, &reading(BLOCK, 2), &NO_REACH)
+            .unwrap();
+        let made = make(r);
+        (r.dec.surface_caches)
+            .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
+            .unwrap();
+        made
+    }
+
     /// [`texture_image`] of a texture that declares `usage`.
     fn texture_as_image(
         r: &mut Rig,
@@ -1980,7 +1996,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!((first[0].0, first[0].1), (pages, 0));
         // A second shape, filled alone.
-        texture(&mut r, 22, 80, (16, 4));
+        while_busy(&mut r, |r| texture(r, 22, 80, (16, 4)));
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 2, false)]);
         let calls = r.p.call_log().since(mark);
@@ -2674,7 +2690,7 @@ mod tests {
         texture(&mut r, 21, 80, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
         complete_staged(&r);
-        let new = texture_image(&mut r, 22, 80, (16, 4));
+        let new = while_busy(&mut r, |r| texture_image(r, 22, 80, (16, 4)));
         r.p.script().after("commandBuffer", 1, Step::Nil);
         let before = counted("surface-copy-refused");
         let mark = r.p.call_log().mark();
@@ -10957,7 +10973,7 @@ mod tests {
         texture(&mut r, 21, 80, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
         complete_staged(&r);
-        texture(&mut r, 22, 80, (16, 4));
+        while_busy(&mut r, |r| texture(r, 22, 80, (16, 4)));
         let caches = Arc::clone(&r.dec.surface_caches);
         let (reached, free, ()) = lock_while_read(&caches, ram_at(&r, 1, 2), || {
             use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 2, false)]);

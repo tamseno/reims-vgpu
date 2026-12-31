@@ -890,7 +890,9 @@ impl<P: Platform> fmt::Debug for FullComputePipelineDesc<'_, P> {
 /// The first nine fields are always sent; [`Default`] gives Metal's own defaults for them. The
 /// others are sent when set. Order: texture type, width, height, depth, mipmap level count, sample
 /// count, array length, usage, pixel format, resource options, swizzle, resource index and its force
-/// flag, then rotation.
+/// flag, then rotation. `skip_initial_clear` is host-side only (never sent to Metal; default
+/// `false`), kept in the value so caches keyed by `TextureDesc` separate cleared and uncleared
+/// images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)] // each field is its setter's argument, named after it
 pub struct TextureDesc {
@@ -909,6 +911,9 @@ pub struct TextureDesc {
     pub resource_index: Option<(u64, bool)>,
     /// `setRotation:` (SPI).
     pub rotation: Option<u64>,
+    /// Host-side only: skip the platform's initial zero-clear on a plain color image whose caller
+    /// immediately overwrites every texel before any read can observe it.
+    pub skip_initial_clear: bool,
 }
 
 /// `MTLTextureType2D`.
@@ -936,6 +941,7 @@ impl Default for TextureDesc {
             swizzle: None,
             resource_index: None,
             rotation: None,
+            skip_initial_clear: false,
         }
     }
 }

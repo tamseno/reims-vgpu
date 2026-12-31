@@ -76,6 +76,7 @@ const USAGE_0X8: u32 = 0x8;
 /// and not as one of `Unknown` usage, which rt takes as every usage (measured on the M3 Max); the
 /// texture answers the guest a usage of 0 all the same. The private values
 /// (`resourceIndex` and `rotation`) have no field in rt's descriptor and are not sent.
+/// `skip_initial_clear` passes through directly (`false` by default).
 ///
 /// Err: the first value rt's descriptor has no value of, named.
 pub fn rt_texture_descriptor(d: &TextureDesc) -> Result<rt::TextureDescriptor, String> {
@@ -111,6 +112,7 @@ pub fn rt_texture_descriptor(d: &TextureDesc) -> Result<rt::TextureDescriptor, S
             format!("texture swizzle {channels:?}")
         })?;
     }
+    out.skip_initial_clear = d.skip_initial_clear;
     Ok(out)
 }
 
@@ -838,6 +840,12 @@ mod tests {
         assert_eq!((d.width, d.height, d.depth), (1, 1, 1));
         assert_eq!(d.usage, rt::TextureUsage::SHADER_READ);
         assert_eq!(d.storage_mode, rt::StorageMode::Shared);
+        assert!(!d.skip_initial_clear);
+        let skip = TextureDesc {
+            skip_initial_clear: true,
+            ..TextureDesc::default()
+        };
+        assert!(rt_texture_descriptor(&skip).unwrap().skip_initial_clear);
         let private = TextureDesc {
             pixel_format: 80,
             width: 64,

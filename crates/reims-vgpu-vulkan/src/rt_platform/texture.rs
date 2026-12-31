@@ -1039,10 +1039,11 @@ fn made_of(
     make: impl FnOnce(&rt::TextureDescriptor, Option<u32>) -> Result<rt::Texture, rt::Error>,
     diag: impl FnOnce(&Shape) -> Arc<Made>,
 ) -> Option<RtObj<RtTexture>> {
-    let d = match rt_texture_descriptor(desc) {
+    let mut d = match rt_texture_descriptor(desc) {
         Ok(d) => d,
         Err(why) => return refused_metal(sel, &why),
     };
+    d.skip_initial_clear = false;
     let placed = desc.resource_index.map_or(0, |(index, _forced)| index);
     let (index, own) = device.index_for(sel, reaches(d.usage, d.pixel_format), placed)?;
     let began = rt::host_time();
@@ -1260,7 +1261,8 @@ impl RtObj<RtDevice> {
         recorded_image(self, desc, || self.placed_image_for_views(desc))
     }
 
-    /// [`Self::new_texture_for_views`]'s image, unrecorded.
+    /// [`Self::new_texture_for_views`]'s image, unrecorded. Honors `desc.skip_initial_clear`
+    /// (cleared to `false` on guest textures and placed images).
     fn image_for_views(&self, desc: &TextureDesc) -> Option<RtObj<RtTexture>> {
         let sel = "newTextureWithDescriptor:";
         let d = match rt_texture_descriptor(desc) {
@@ -1276,7 +1278,8 @@ impl RtObj<RtDevice> {
     /// [`Self::new_placed_texture_for_views`]'s image, unrecorded.
     fn placed_image_for_views(&self, desc: &TextureDesc) -> Option<RtObj<RtTexture>> {
         let sel = "newTextureWithDescriptor:offset:";
-        let d = rt_texture_descriptor(desc).ok()?;
+        let mut d = rt_texture_descriptor(desc).ok()?;
+        d.skip_initial_clear = false;
         let placed = (|| {
             let rt::SizeAndAlign { size, align } = self.rt().heap_texture_size_and_align(&d)?;
             let (class, len) = (rt::MemoryClass::Private, size.max(align));
