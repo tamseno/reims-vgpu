@@ -4528,7 +4528,12 @@ pub fn stop(
             qemu.ends_in(end_wait(end, true));
         }
     }
-    let stopped = stop_qemu(vm, force, timeout, &mut progress);
+    let mode = if force {
+        StopMode::Force
+    } else {
+        StopMode::Normal
+    };
+    let stopped = stop_qemu(vm, mode, timeout, &mut progress);
     if saving && stopped.is_ok() {
         progress(crate::suspend::given_up(vm));
     }
@@ -4536,10 +4541,32 @@ pub fn stop(
     stopped
 }
 
+/// Ask macOS to shut down as with [`stop`], but leave QEMU alone on failure.
+/// A timeout still allows the guest driver to request a shutdown without a save prompt.
+pub fn stop_without_power_off(
+    vm: &Vm,
+    timeout: Option<Duration>,
+    progress: impl FnMut(&str),
+) -> Result<Off> {
+    if running(vm) && (crate::suspend::under_way(vm) || crate::suspend::cut_off(vm)) {
+        bail!("{} has a pending suspend, leaving QEMU alone", vm.name());
+    }
+    let stopped = stop_qemu(vm, StopMode::NoPowerOff, timeout, progress);
+    crate::usb::let_go(&vm.config.usb);
+    stopped
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopMode {
+    Normal,
+    Force,
+    NoPowerOff,
+}
+
 /// [`stop`]'s work on QEMU.
 fn stop_qemu(
     vm: &Vm,
-    force: bool,
+    mode: StopMode,
     timeout: Option<Duration>,
     mut progress: impl FnMut(&str),
 ) -> Result<Off> {
@@ -4549,7 +4576,12 @@ fn stop_qemu(
     };
     let qemu = Qemu::of(vm, p);
     let sock = vm.qmp_socket();
+    let force = mode == StopMode::Force;
+    let no_power_off = mode == StopMode::NoPowerOff;
     let first_boot = !force && crate::first_boot::left(vm);
+    if no_power_off && first_boot {
+        bail!("{}, leaving QEMU alone", first_boot_stop(vm));
+    }
     if first_boot && timeout.is_none() {
         bail!(
             "{}, and a stop with no timeout would wait for a shutdown that boot may never make: a \
@@ -4566,6 +4598,9 @@ fn stop_qemu(
         return Ok(Off::Shut);
     }
     if !force && crate::suspend::cut_off(vm) && matches!(paused(vm, PAUSE_WAIT), Ok(Some(_))) {
+        if no_power_off {
+            bail!("{} has a pending suspend, leaving QEMU alone", vm.name());
+        }
         if crate::suspend::saved(vm) {
             progress("it is suspended, its state whole: ending its QEMU");
             return qemu.power_off(vm, &mut progress).map(|()| Off::Shut);
@@ -4582,6 +4617,9 @@ fn stop_qemu(
     // reason, as it would wait for good, and it powers nothing off. A QMP socket that does not
     // answer says nothing of either.
     let failed = || match paused(vm, PAUSE_WAIT) {
+        Ok(Some(_)) if no_power_off => {
+            bail!("{} is paused, leaving QEMU alone", vm.name())
+        }
         Ok(Some(Paused::Failed)) => Ok(true),
         Ok(Some(why)) if timeout.is_none() => Err(anyhow::Error::msg(why.unstopped(vm))),
         _ => Ok(false),
@@ -4652,6 +4690,9 @@ fn stop_qemu(
             if !vm.pidfile().exists() {
                 progress(ENDING);
                 if !qemu.ends_in(crate::os::QUIT_WAIT) {
+                    if no_power_off {
+                        bail!("{} is still closing, leaving QEMU alone", vm.name());
+                    }
                     qemu.power_off(vm, &mut progress)?;
                 }
                 progress("shut down");
@@ -4691,6 +4732,16 @@ fn stop_qemu(
             }
             std::thread::sleep(Duration::from_millis(300));
         }
+    }
+    if no_power_off {
+        if qemu.ended() {
+            progress("shut down");
+            return Ok(Off::Shut);
+        }
+        bail!(
+            "{} did not shut down in time, leaving QEMU alone",
+            vm.name()
+        );
     }
     // A VM QEMU paused does not shut down: its guest does not run.
     match paused(vm, PAUSE_WAIT) {
@@ -9860,6 +9911,21 @@ mod tests {
         assert_eq!(leaves.join().unwrap().last().unwrap(), "shut down");
         assert_eq!(stop.join().unwrap().last().unwrap(), "shut down");
         assert_eq!(quits(&f), 0);
+    }
+
+    #[test]
+    fn a_stop_without_power_off_leaves_qemu_on_timeout_or_failure() {
+        for status in ["running", "internal-error", "paused"] {
+            let f = FakeQemu::new("no-power-off", status, false);
+            let err =
+                stop_without_power_off(&f.vm, Some(Duration::from_millis(60)), |_| {}).unwrap_err();
+            assert!(err.to_string().contains("leaving QEMU alone"), "{err}");
+            assert!(pid(&f.vm).is_some());
+            let sent = f.commands();
+            assert!(!sent.iter().any(|c| c == "quit"));
+            assert_eq!(sent.iter().any(|c| c == "send-key"), status == "running");
+            assert_eq!(sent.iter().any(|c| c == "qom-set"), status == "running");
+        }
     }
 
     /// A stop of a VM the hypervisor failed on, with a timeout and with none, powers it off at once
