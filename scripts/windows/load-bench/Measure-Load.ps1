@@ -7,7 +7,7 @@ param(
   [Parameter(Mandatory)][string]$LabDirectory,
   [string]$SccacheArchive='',
   [Parameter(Mandatory)][string]$KeyFile,
-  [ValidateSet('setup','quick','detail','feed','store','verify','assets','icons','media','visual','motion','curve','screen','all','clean','compare')][string]$Test='quick',
+  [ValidateSet('setup','quick','detail','feed','store','verify','assets','icons','media','visual','motion','curve','screen','screen-compare','all','clean','compare')][string]$Test='quick',
   [ValidateSet('idle','utility','equal','read','login')][string]$Load='utility',
   [ValidateSet('fast','daily')][string]$Pace='fast',
   [ValidateSet('finder','workspace')][string]$Api='finder',
@@ -18,6 +18,11 @@ param(
   [string]$Python='python'
 )
 $ErrorActionPreference='Stop'
+if ($Test -eq 'screen-compare') {
+    & $Python -B -X utf8 "$PSScriptRoot\screen_review.py" $LabDirectory $Baseline $Label
+    if ($LASTEXITCODE) {throw 'Review needs matched screen measurements'}
+    return
+}
 if ($Test -eq 'compare') {
     & $Python -B -X utf8 "$PSScriptRoot\analyze.py" $LabDirectory $Baseline $Label
     if ($LASTEXITCODE) {throw 'No comparable runs found'}

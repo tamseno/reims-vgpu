@@ -11,6 +11,7 @@ from feed import assets, movement, travel
 from link import summarize
 from pauses import breakdown
 from pulse import classify
+from screen_review import compare as compare_screen
 from vision import match_original, measure_arrivals
 
 
@@ -235,6 +236,112 @@ class BenchChecks(unittest.TestCase):
         visible[[6, 11]] = visible[[11, 6]]
         visible[2] = 0
         self.assertEqual(match_original(visible, rgba)["bad"], [2, 6, 11])
+
+
+class ScreenReviewChecks(unittest.TestCase):
+    def setUp(self):
+        self.a = self.run_data("a")
+        self.b = self.run_data("b")
+
+    @staticmethod
+    def run_data(sha):
+        return {
+            "test": "screen",
+            "binary": sha * 64,
+            "protocol": "e" * 16,
+            "logical_cpus": 16,
+            "timing": {
+                "levels": [74, 82, 93, 128],
+                "duration_ms": 1800,
+                "settle_ms": 350,
+            },
+            "scenes": [
+                {
+                    "level": level,
+                    "glass": 5,
+                    "width": 3840,
+                    "height": 2160,
+                    "refresh": 160,
+                    "client": [1664, 936],
+                    "start_ns": 0,
+                    "end_ns": 1_800_000_000,
+                    "query_us": 900,
+                    "presents": 144,
+                    "host": {
+                        "counts": {
+                            "rt-presents": 144,
+                            "rt-passes": 120000,
+                            "rt-managed-copy-bytes": 4096,
+                        },
+                        "cycles": {
+                            "graphics-lane": 20_000_000,
+                            "m2v-submit": 10_000_000,
+                            "m2v-complete": 10_000_000,
+                            "vcpu": 50_000_000,
+                        },
+                        "process_cycles": 90_000_000,
+                        "host_pct": 14.5,
+                        "process_cpu_ms": 3600,
+                        "interval": 1800,
+                    },
+                }
+                for level in (74, 82, 93, 128)
+            ],
+        }
+
+    def test_keeps_graphics_and_whole_process_separate(self):
+        self.b["scenes"][2]["host"]["cycles"]["graphics-lane"] = 16_000_000
+        scene = compare_screen([self.a], [self.b])[2]
+        self.assertEqual(scene["before"]["background"], 2)
+        self.assertEqual(scene["change_pct"]["gfx"], -10)
+        self.assertEqual(scene["change_pct"]["total"], 0)
+        self.assertEqual(scene["change_pct"]["fps"], 0)
+        self.assertFalse(scene["repeat"])
+
+    def test_keeps_contended_runs_and_flags_load_and_probe_drift(self):
+        b2 = self.run_data("b")
+        b2["scenes"][0]["host"]["host_pct"] = 25
+        b2["scenes"][0]["query_us"] = 14000
+        b2["scenes"][0]["host"]["cycles"]["graphics-lane"] = 10_000_000
+        rows = compare_screen([self.a], [self.b, b2])
+        self.assertEqual(rows[0]["repeat"], ["load", "probe", "spread"])
+        self.assertEqual(rows[0]["change_pct"]["gfx"], -12.5)
+        self.assertFalse(rows[1]["repeat"])
+
+    def test_workload_change_requires_review(self):
+        self.b["scenes"][0]["host"]["counts"]["rt-passes"] = 110000
+        self.assertEqual(compare_screen([self.a], [self.b])[0]["repeat"], ["work"])
+
+    def test_rejects_mixed_protocols_or_incomplete_scenes(self):
+        for key, value in [
+            ("protocol", "f" * 16),
+            ("test", "curve"),
+            ("logical_cpus", 32),
+            ("logical_cpus", 0),
+            ("scenes", self.b["scenes"][:-1]),
+        ]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare_screen([self.a], [dict(self.b, **{key: value})])
+        for key, value in [
+            ("presents", 145),
+            ("refresh", 144),
+            ("glass", 0),
+            ("client", [1728, 972]),
+            ("query_us", float("nan")),
+        ]:
+            b = self.run_data("b")
+            b["scenes"][2][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare_screen([self.a], [b])
+
+    def test_one_binary_per_label_and_two_populated_groups(self):
+        with self.assertRaises(ValueError):
+            compare_screen([self.a, self.b], [self.b])
+        with self.assertRaises(ValueError):
+            compare_screen([], [self.b])
+        self.b["scenes"][0]["host"]["cycles"].pop("m2v-submit")
+        with self.assertRaises(ValueError):
+            compare_screen([self.a], [self.b])
 
 
 if __name__ == "__main__":

@@ -53,9 +53,23 @@ Setup is reusable across boots. Use clean and setup again after a guest probe, g
 After setup, run the following command from this directory with the same bench parameters used above.
 
 ```powershell
-.\Measure-Load.ps1 @bench -Test screen -Label probe
+.\Measure-Load.ps1 @bench -Test screen -Label first
+# Switch builds, then use a fresh label.
+.\Measure-Load.ps1 @bench -Test screen -Label second
+.\Measure-Load.ps1 @bench -Test screen-compare -Baseline first -Label second
 .\Measure-Load.ps1 @bench -Test curve -Label before
 ```
+
+The offline screen comparison keeps every sample for each label. Use one executable per
+label with the same tracing settings and machine. It reports median changes per density
+and separates graphics thread cycles per present from process cycles per present.
+Negative cycle changes mean less CPU work. The check flags a background load estimate
+above 6% or a range above 2.5 percentage points, a counter query above 6 ms, a change
+in passes per present above 3%, or a spread above 8% within a label for FPS or graphics
+cycles. These are prompts to inspect or repeat the measurement. A change in render pass
+count can be intentional. The background estimate subtracts process CPU from host CPU
+and can be slightly negative due to sampling. A screen cannot establish tail latency.
+For a release comparison, record mirrored curves under separate labels.
 
 The six segments use 74, 93, 128, 128, 93 and 74 moving cards. Each has a 750 ms warm-up followed by 2.1 s of measurement. The reverse pass reveals drift within the run. Keep the four-second pair for each density separate. Compare like densities in `curve.json` with the same binary, protocol, refresh rate and client size. Use a fresh label on the next build. Repeat if the two halves disagree.
 

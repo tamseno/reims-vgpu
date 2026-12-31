@@ -12,6 +12,7 @@ from statistics import median
 
 from animation import sequence, timing_ok, fingerprint
 
+import psutil
 import win32gui
 
 import stage
@@ -202,6 +203,8 @@ def main(screen=False):
         scenes=rows,
         rates=rates,
     )
+    if screen:
+        result["logical_cpus"] = psutil.cpu_count()
     filename = "screen.json" if screen else "curve.json"
     (output / filename).write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8"
