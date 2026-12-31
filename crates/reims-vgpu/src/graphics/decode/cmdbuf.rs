@@ -1237,6 +1237,18 @@ impl<P: Platform> Begun<P> {
         self.early = Some(early);
     }
 
+    /// Keep a batch off the helper threads even if their pause expires during
+    /// its begin. The take ruled out compute, video and event operations. A
+    /// buffer kept whole behind an event, or one with early pieces, stays on
+    /// the ordinary path.
+    pub(crate) fn keep_single(&mut self) -> bool {
+        if self.whole || self.deal_passes == 0 {
+            return false;
+        }
+        self.deal_passes = 0;
+        true
+    }
+
     /// Its walk waits for no walk of its pieces', and has none of theirs to do.
     pub(crate) fn pieces_idle(&self) -> bool {
         self.early.as_ref().is_none_or(|early| early.idle())

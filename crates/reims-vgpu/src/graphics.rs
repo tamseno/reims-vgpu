@@ -3310,6 +3310,11 @@ const INLINE_WALK_MAX: usize = 2048;
 /// either way.
 const INLINE_WALK_ALONE_MAX: usize = 8192;
 
+/// Even when another wake has proved expensive, bound the work before the
+/// service thread returns to its ring. Only a batch eligible for parallel
+/// recording can use this extra room, during its queue's pause on helpers.
+const INLINE_WALK_DEFERRED_MAX: usize = 128 * 1024;
+
 /// A `COMMAND_BUFFER` message as its queue's service thread began it
 /// ([`GraphicsDecoder::begin_taken`]), with its pre-pass where it hands one
 /// ([`GraphicsControl::hand_prepass`]) and where the thread meant its walk to go: what
@@ -3335,7 +3340,7 @@ struct Walk {
     /// The lane's idle thread was woken for it as its turn was taken
     /// ([`GraphicsControl::goes_to_lane`]), the buffer not alone.
     to_lane: bool,
-    /// Its message is [`INLINE_WALK_ALONE_MAX`] bytes at most, and the guest had published
+    /// Its message fits the applicable limit and the guest had published
     /// nothing behind it on its queue's ring as it was taken ([`QueueClaim::nothing_published`]).
     alone: bool,
     /// It runs no compute encoder, or its pre-pass found every dispatch it runs made
@@ -6273,12 +6278,19 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             let sinks = self.queue_sinks(poster);
             let mut decoder = (self.decoders).sender(Some(sender_context(poster, &message)), sinks);
             // Alone on its ring as it is taken: nothing behind it waits for the service thread.
-            let alone = message.len() <= self.inline_walk_alone_max.load(Ordering::Relaxed)
+            let queue = poster.queue_obj_id();
+            let limit = self.inline_walk_alone_max.load(Ordering::Relaxed);
+            let small = message.len() <= limit;
+            let alone = (small
+                || (limit != 0
+                    && message.len() <= INLINE_WALK_DEFERRED_MAX
+                    && queue
+                        .and_then(|id| decoder.queue_counts(id))
+                        .is_some_and(|counts| !counts.rate.try_helpers(self.pool.now()))))
                 && claim
                     .as_ref()
                     .is_some_and(|claim| claim.nothing_published());
             let to_lane = self.goes_to_lane(&message) && !alone;
-            let queue = poster.queue_obj_id();
             // Before the begin takes the message's views of the tables: a pipeline stored between
             // the two is in both, and none is in neither.
             let awaited = self.pending.named_by(&message);
@@ -6303,6 +6315,15 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 }
                 _ => None,
             };
+            // With the normal bound exceeded, the take must also confirm
+            // the batch can run without helpers. The usual compile, ordering
+            // and commit checks still decide where it actually runs.
+            let alone = alone
+                && (small
+                    || match &mut begun {
+                        Ok(Ok(b)) => b.keep_single(),
+                        _ => false,
+                    });
             let (ahead, waits) = read.unwrap_or_default();
             let compiling = compiling.or(waits);
             let (prepass, made, read_on_lane) = match &begun {
@@ -6400,7 +6421,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     /// nothing and which was alone on its queue's ring as it was taken ([`Walk::alone`]): no
     /// buffer of the queue was there to be taken beside a lane's walk of it,
     /// and the lane's thread was not woken for it. Where its commit would wait after all, it
-    /// goes to the lane as a short buffer does, its thread woken there.
+    /// goes to the lane as a short buffer does, its thread woken there. A queue
+    /// deferring its helpers after a slow wake can take a larger batch under the
+    /// same conditions. Its service thread needs no second wake to hand it to
+    /// the lane and takes no more than [`INLINE_WALK_DEFERRED_MAX`] bytes.
     ///
     /// None of these is walked here where a dispatch of its runs a pipeline its pre-pass did not
     /// find made ([`Walk::made`]): that walk may wait for the pipeline's make, or for its stage's

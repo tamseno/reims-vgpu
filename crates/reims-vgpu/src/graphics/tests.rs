@@ -6249,6 +6249,47 @@ fn a_buffer_alone_on_its_ring_is_walked_on_its_queue_s_service_thread() {
     );
 }
 
+/// During the queue's pause on helpers, an otherwise parallel walk can stay
+/// on its service thread only while nothing else on the ring needs the thread.
+#[test]
+fn a_lone_batch_stays_on_the_service_thread_while_helpers_are_deferred() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, platform, _guest, mut ring) = one_queue(&raised);
+    let threads = walk_threads(&device);
+    let batch = |cb| empty_blits(cb, LONG_PASSES);
+    assert!(batch(100).len() > super::INLINE_WALK_ALONE_MAX);
+    let queue = obj(1, 1);
+    let rate = Arc::clone(&device.control.decoder().queue_counts(queue).unwrap().rate);
+    let defer = || {
+        rate.waited_for_helpers(
+            device.control.pool.now(),
+            Duration::from_micros(50),
+            Duration::from_millis(10),
+        )
+    };
+    let complete = |ring: &mut QueueRing, cb| {
+        assert!(complete_until_event(&platform, ring));
+        let done = RgfxCbComplete::read_from_bytes(&ring.event().unwrap()).unwrap();
+        assert_eq!((done.cb_obj_id, done.status), (cb, RGFX_CB_OK));
+    };
+    defer();
+    ring.send(&device, batch(100));
+    complete(&mut ring, 100);
+    assert!(threads.lock()[0].starts_with("reims-vgpu.graphics-queue-"));
+    defer();
+    ring.publish(batch(101));
+    ring.send(&device, batch(102));
+    complete(&mut ring, 101);
+    complete(&mut ring, 102);
+    let walked = threads.lock();
+    assert_eq!(walked.len(), 3);
+    assert!(
+        walked[1..]
+            .iter()
+            .any(|name| name.starts_with("reims-vgpu.graphics-lane-"))
+    );
+}
+
 /// A command buffer that asks for its `CB_SUBMITTED` behind a short buffer its queue's service
 /// thread walks is answered before that walk ends, as behind one a lane's thread walks:
 /// published during the walk, rung for, as the guest rings for an asking buffer on a ring the
