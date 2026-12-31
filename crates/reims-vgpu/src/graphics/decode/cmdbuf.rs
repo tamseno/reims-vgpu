@@ -1035,6 +1035,10 @@ type Theirs<P> = (
     (<P as Platform>::CommandBuffer, InFlight),
 );
 
+/// A non-last dealt part awaiting commit: its command buffer (`None` for the lane's current `cb`)
+/// and its in-flight slot (`None` when taking `deal.place`).
+type DealtPart<P> = (Option<<P as Platform>::CommandBuffer>, Option<InFlight>);
+
 /// What a walk dealt to two threads took, which the trace gives (`cbpar`).
 #[derive(Default)]
 struct DealStats {
@@ -2533,6 +2537,8 @@ impl<P: Platform> GraphicsDecoder<P> {
                 })
         };
         // The op stream follows the fixed part. `op_bytes` must count all of it.
+        // Keep name pre-lookup off `begin_command_buffer` (`graphics-queue`); `walk_begins` runs
+        // `find_named` once on the lane with a single view borrow and stack buffer.
         let parsed = read::<RgfxCommandBuffer>(message)
             .and_then(|m| ops_of(message, &m).map(|ops| (m, ops, take(ops, reached, ran))));
         // Whether its queue's prepared mark waits for its commit ([`Self::note_prepared`]).
@@ -4256,20 +4262,24 @@ impl<P: Platform> GraphicsDecoder<P> {
         let clock = self.shared.platform.clock();
         let handed = clock.now_mono();
         let hand = if wide {
-            // Independent suffixes can be read at once. Each job owns just its bytes.
+            // Independent suffixes share one copied slice instead of one allocation per chunk.
             let mut siblings = Siblings::default();
             let mut theirs = theirs.into_iter();
             let Some((index, part)) = theirs.next() else {
                 unreachable!("a wide deal has at least two helper chunks");
             };
-            let first = ops[chunks[index].clone()].to_vec();
+            let base = chunks[index].start;
+            let shared: Arc<[u8]> = Arc::from(&ops[base..]);
+            let range_of = |i: usize| (chunks[i].start - base)..(chunks[i].end - base);
+            let first = range_of(index);
             for (slot, (i, part)) in siblings.hands.iter_mut().zip(theirs) {
                 let twin = self.twin();
                 let slots = Arc::clone(&slots);
-                let bytes = ops[chunks[i].clone()].to_vec();
+                let bytes = Arc::clone(&shared);
+                let range = range_of(i);
                 *slot = Some(Hand::new(Box::new(move || {
                     crate::entry::run_within(|| {
-                        twin.walk_chunks(&bytes, [(i, 0..bytes.len(), part)], &slots, handed);
+                        twin.walk_chunks(&bytes, [(i, range, part)], &slots, handed);
                         drop(twin);
                     });
                 })));
@@ -4282,7 +4292,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                         let ending = slots.ending();
                         // On unwind join the other hands before the slots signal their end.
                         let join = others;
-                        twin.walk_chunks(&first, [(index, 0..first.len(), part)], &slots, handed);
+                        twin.walk_chunks(&shared, [(index, first, part)], &slots, handed);
                         join.join();
                         drop((twin, ending));
                     });
@@ -4547,98 +4557,190 @@ impl<P: Platform> GraphicsDecoder<P> {
                     (chunk, waited)
                 }
             };
-            let Walked {
-                cb: walked_into,
-                outcome,
-                shapes,
-                shapes_in_buffer,
-                named,
-                over,
-                failure,
-                told,
-                firsts: (compute, render),
-                began,
-                walk,
-            } = chunk;
-            if let Err(e) = outcome? {
-                return Ok(Err(e));
-            }
-            deal.next = j + 1;
-            self.fail(failure);
-            if let Some(cause) = told {
-                self.note_refused_named(cause);
-            }
-            // Its firsts follow those of the chunks before it, before any of it is committed.
-            if let Some(names) = self.work_names.borrow().as_ref() {
-                names.note_firsts(compute, render);
-            }
-            merge_in_buffer(
-                &mut self.shapes_in_buffer.borrow_mut(),
-                &ids(&self.shapes_written.borrow()),
-                &ids(&shapes),
-                &shapes_in_buffer,
-            );
-            self.shapes_written.borrow_mut().extend(shapes);
-            let mut seen = self.shapes_named.borrow_mut();
-            for shape in named {
-                if !seen.contains(&shape) {
-                    seen.push(shape);
-                }
-            }
-            drop(seen);
-            let mut noted = self.over_caches.borrow_mut();
-            for block in over {
-                if !noted.contains(&block) {
-                    noted.push(block);
-                }
-            }
-            drop(noted);
-            // cbdeal: queue, seqno, the chunk, 1 where the helper walked it (else 0), its op
-            // bytes, the hand to its walk's start, its walk, this thread's wait for it, and the
-            // hand to now, each in ns
-            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-            reims_vgpu_vulkan::core::trace::event(
-                "cbdeal",
-                &[
-                    deal.queue,
-                    deal.seqno,
-                    j as u64,
-                    u64::from(deal.helper[j]),
-                    deal.chunks[j].len() as u64,
-                    ns(began),
-                    ns(walk),
-                    ns(waited),
-                    ns(clock.now_mono().saturating_duration_since(deal.handed)),
-                ],
-            );
-            if j == last {
-                // The last part: its place is the buffer's.
-                if let Some((part, _)) = walked_into {
-                    *cb = part;
-                }
-                deal.place = None;
-                continue;
-            }
-            // A part, committed: one walked into `cb` is let go of once the last chunk's command
-            // buffer takes its place there. The part's handler holds its place among its queue's
-            // command buffers, or one of its own for the buffer's first, whose place goes on to
-            // its last part.
-            let (part, place) = match walked_into {
-                Some((part, place)) => (Some(part), place),
-                None => (None, deal.place.take()),
+            let first_part = match self.take_dealt_chunk(j, last, chunk, waited, deal, cb) {
+                Ok(Some(part)) => part,
+                Ok(None) => continue,
+                Err(Err(raise)) => return Err(raise),
+                Err(Ok(e)) => return Ok(Err(e)),
             };
-            let place = (place
-                .unwrap_or_else(|| InFlight::new(&deal.in_flight, &deal.out, &deal.stands)))
-            .commits_part(s.context);
-            let parts = Arc::clone(
-                (s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))),
-            );
-            let committing = part.as_ref().unwrap_or(&*cb);
-            committing.add_completion_seen_handler(parts.part_handler(place, None));
-            committing.commit_part()?;
-            self.note_part_cut();
+            let mut extra: Vec<DealtPart<P>> = Vec::new();
+            // Keep chunk 0 standalone when the GPU is idle so it starts while siblings finish.
+            // For later chunks (or when work is already queued behind us), coalesce any
+            // contiguous already-walked non-last sibling chunks into one `commit_parts` call.
+            let coalesce = j >= 1 || self.behind_work(&s.out);
+            if coalesce {
+                while deal.next <= through && deal.next < last {
+                    let k = deal.next;
+                    let ready = match deal.own[k].take() {
+                        Some(chunk) => Some(chunk),
+                        None => deal.slots.try_take(k),
+                    };
+                    let Some(ready) = ready else {
+                        break;
+                    };
+                    if deal.helper[k] {
+                        deal.stats.walk_helper += ready.walk;
+                        deal.stats.helper_began = deal.stats.helper_began.or(Some(ready.began));
+                    }
+                    match self.take_dealt_chunk(k, last, ready, Duration::ZERO, deal, cb) {
+                        Ok(Some(taken)) => extra.push(taken),
+                        Ok(None) => break,
+                        Err(fault) => {
+                            // Commit the valid prefix before returning the chunk's fault; a
+                            // raised commit error takes precedence over a malformed stop.
+                            let commit = self.commit_dealt_batch(first_part, extra, deal, cb, s);
+                            return match (fault, commit) {
+                                (Err(raise), _) | (_, Err(raise)) => Err(raise),
+                                (Ok(e), Ok(())) => Ok(Err(e)),
+                            };
+                        }
+                    }
+                }
+            }
+            self.commit_dealt_batch(first_part, extra, deal, cb, s)?;
         }
         Ok(Ok(()))
+    }
+
+    /// Accounts for one walked chunk `j` of a dealt buffer, returning `Some(part)` if it is a
+    /// non-last part ready to commit, `None` for the last chunk (whose command buffer becomes
+    /// `cb`), or `Err` when the chunk stopped or faulted.
+    fn take_dealt_chunk(
+        &self,
+        j: usize,
+        last: usize,
+        chunk: Walked<P>,
+        waited: Duration,
+        deal: &mut Deal<'_, P>,
+        cb: &mut P::CommandBuffer,
+    ) -> Result<Option<DealtPart<P>>, RaiseResult<DecodeError>> {
+        let clock = self.shared.platform.clock();
+        let Walked {
+            cb: walked_into,
+            outcome,
+            shapes,
+            shapes_in_buffer,
+            named,
+            over,
+            failure,
+            told,
+            firsts: (compute, render),
+            began,
+            walk,
+        } = chunk;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(Ok(e)),
+            Err(raise) => return Err(Err(raise)),
+        }
+        deal.next = j + 1;
+        self.fail(failure);
+        if let Some(cause) = told {
+            self.note_refused_named(cause);
+        }
+        // Its firsts follow those of the chunks before it, before any of it is committed.
+        if let Some(names) = self.work_names.borrow().as_ref() {
+            names.note_firsts(compute, render);
+        }
+        merge_in_buffer(
+            &mut self.shapes_in_buffer.borrow_mut(),
+            &ids(&self.shapes_written.borrow()),
+            &ids(&shapes),
+            &shapes_in_buffer,
+        );
+        self.shapes_written.borrow_mut().extend(shapes);
+        let mut seen = self.shapes_named.borrow_mut();
+        for shape in named {
+            if !seen.contains(&shape) {
+                seen.push(shape);
+            }
+        }
+        drop(seen);
+        let mut noted = self.over_caches.borrow_mut();
+        for block in over {
+            if !noted.contains(&block) {
+                noted.push(block);
+            }
+        }
+        drop(noted);
+        // cbdeal: queue, seqno, the chunk, 1 where the helper walked it (else 0), its op
+        // bytes, the hand to its walk's start, its walk, this thread's wait for it, and the
+        // hand to now, each in ns
+        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        reims_vgpu_vulkan::core::trace::event(
+            "cbdeal",
+            &[
+                deal.queue,
+                deal.seqno,
+                j as u64,
+                u64::from(deal.helper[j]),
+                deal.chunks[j].len() as u64,
+                ns(began),
+                ns(walk),
+                ns(waited),
+                ns(clock.now_mono().saturating_duration_since(deal.handed)),
+            ],
+        );
+        if j == last {
+            // The last part: its place is the buffer's.
+            if let Some((part, _)) = walked_into {
+                *cb = part;
+            }
+            deal.place = None;
+            return Ok(None);
+        }
+        // A part, to be committed: one walked into `cb` is let go of once the last chunk's command
+        // buffer takes its place there. The part's handler holds its place among its queue's
+        // command buffers, or one of its own for the buffer's first, whose place goes on to
+        // its last part.
+        let taken = match walked_into {
+            Some((part, place)) => (Some(part), place),
+            None => (None, deal.place.take()),
+        };
+        Ok(Some(taken))
+    }
+
+    /// Registers completion-seen handlers for `first` (and any coalesced `extra` siblings) and
+    /// commits them in forward order, taking a zero-allocation `commit_part` path when `extra` is
+    /// empty and [`CommandBuffer::commit_parts`] otherwise.
+    fn commit_dealt_batch(
+        &self,
+        first: DealtPart<P>,
+        extra: Vec<DealtPart<P>>,
+        deal: &Deal<'_, P>,
+        cb: &P::CommandBuffer,
+        s: &mut Splitting,
+    ) -> RaiseResult<()> {
+        let parts =
+            Arc::clone((s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))));
+        let place_of = |place: Option<InFlight>| {
+            place
+                .unwrap_or_else(|| InFlight::new(&deal.in_flight, &deal.out, &deal.stands))
+                .commits_part(s.context)
+        };
+        if extra.is_empty() {
+            let (part, place) = first;
+            let committing = part.as_ref().unwrap_or(cb);
+            committing.add_completion_seen_handler(parts.part_handler(place_of(place), None));
+            committing.commit_part()?;
+            self.note_part_cut();
+            return Ok(());
+        }
+        let count = 1 + extra.len();
+        let mut owned = Vec::with_capacity(count);
+        for (part, place) in std::iter::once(first).chain(extra) {
+            let committing = part.as_ref().unwrap_or(cb);
+            committing.add_completion_seen_handler(parts.part_handler(place_of(place), None));
+            owned.push(part);
+        }
+        let refs: Vec<&P::CommandBuffer> = owned.iter().map(|p| p.as_ref().unwrap_or(cb)).collect();
+        P::CommandBuffer::commit_parts(&refs)?;
+        reims_vgpu_vulkan::answer::count_measure(COMMIT_PARTS_BATCHES);
+        reims_vgpu_vulkan::answer::count_measure_by(COMMIT_PARTS_COALESCED, count as u64);
+        for _ in 0..count {
+            self.note_part_cut();
+        }
+        Ok(())
     }
 
     /// The answer of a walk dealt to two threads ([`Self::walk_dealt`]) whose chunk `at`, `fault`,
@@ -5894,6 +5996,12 @@ fn each_named(mut ops: &[u8], mut found: impl FnMut(u64) -> bool) {
 
 /// The count of the cuts inside a render pass ([`super::split`], "Inside a render pass").
 pub(super) const PASS_CUTS: &str = "pass-cuts";
+
+/// Multi-part dealt commits coalesced into one `CommandBuffer::commit_parts` batch call.
+const COMMIT_PARTS_BATCHES: &str = "cmdbuf-commit-parts-batches";
+
+/// Total dealt chunk parts committed inside multi-part `CommandBuffer::commit_parts` batches.
+const COMMIT_PARTS_COALESCED: &str = "cmdbuf-commit-parts-coalesced";
 
 /// The render passes a cut was due in and not made, counted once each, as their queue held no
 /// room for another command buffer.
@@ -19131,6 +19239,54 @@ pub(super) mod tests {
             );
             assert!(dec.shared.split_gate.try_split(0).is_some());
         }
+    }
+
+    /// A wide deal whose chunk 0 is committed behind incomplete work coalesces ready contiguous
+    /// helper chunks `1..last` into forward-ordered part commits, and a fault raised partway
+    /// through `commitPart` still commits only the prefix before the faulting chunk.
+    #[test]
+    fn a_wide_deal_coalesces_ready_parts_and_rolls_back_past_a_commit_raise() {
+        let n = (3 * DEAL_MIN_BYTES).div_ceil(numbered(1).len());
+        let ops = numbered(n as u64);
+        assert!(dense_passes(ops.len(), n));
+        let Split {
+            p, mut dec, posted, ..
+        } = splitting();
+        let device = p.device();
+        dec.set_helper_first(true);
+        dec.shared.helpers.set_parallel_chunks(4);
+        // Prime an incomplete command buffer on queue 1 so `behind_work` allows chunk 0 coalescing.
+        let prime = command_buffer_message(544, 111, &render_ops());
+        assert_eq!(dec.decode(&device, &prime).unwrap(), Ok(()));
+        let mark = p.call_log().mark();
+        let result = dec.decode(&device, &command_buffer_message(545, 112, &ops));
+        assert_eq!(result.unwrap(), Ok(()));
+        let calls = walk_calls(&p, mark);
+        let mut expected: Vec<_> = calls.iter().filter_map(|c| c.2).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(expected.len(), 4);
+        let committed = p.world().committed();
+        assert_eq!(committed.len(), 5);
+        assert_eq!(&committed[1..], expected.as_slice());
+        p.world().complete_all(CompleteOn::Caller);
+        let _ = answered(&posted);
+
+        // Now raise on part 2's commit and confirm only parts 0..2 committed.
+        let raise = Step::raise("NSInternalInconsistencyException", "refused");
+        p.script().after("commitPart", 2, raise);
+        let msg = command_buffer_message(546, 113, &ops);
+        assert!(refusing(|| dec.decode(&device, &msg)).is_err());
+        assert_eq!(p.script().pending(), 0);
+        let committed = p.world().committed();
+        assert_eq!(committed.len(), 2);
+        assert!(dec.stand_in_for_failed(&device, &msg).unwrap());
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            *posted.lock(),
+            [(RGFX_EVT_CB_COMPLETE, 546, RGFX_CB_INTERNAL)]
+        );
+        assert!(dec.shared.split_gate.try_split(0).is_some());
     }
 
     /// A command buffer dealt to two threads answers as one walked whole, whichever thread is

@@ -502,6 +502,15 @@ struct Handed {
     left: Mutex<Left>,
 }
 
+/// State held between preparing a command buffer's commit and confirming `rt::CommandBuffer`
+/// accepted it, so a refused commit rolls back owed merges, named ranges, and flight tracking.
+struct PreparedPart {
+    listed: Vec<Arc<super::owed_merges::OwedMerge>>,
+    taken: super::copied::Taken,
+    card: Option<Arc<crate::core::trip::Card>>,
+    settle: Arc<SettleMark>,
+}
+
 /// What the completion of a command buffer committed is still to do ([`Handed::left`]).
 #[derive(Default)]
 struct Left {
@@ -1585,6 +1594,264 @@ impl RtObj<RtCommandBuffer> {
     /// changed before rt has it ([`crate::recorder::before_commit`]), and takes what its GPU work
     /// wrote after the merge of the host pages it copied, before core's handlers can tell the
     /// guest ([`crate::recorder::completion_seen`]).
+    /// Prepares `self` for committing (taking handlers, refined copies, owed merges, and
+    /// registering rt handlers and flight entry). Returned state lets single or batch commits
+    /// share the exact same setup and rollback logic.
+    fn prepare_commit_state(&self, ends: bool) -> Result<Option<PreparedPart>, rt::Error> {
+        let sel = "commit";
+        if self.held.lock().committed {
+            rt_refused(sel, &rt::Error::Refused(rt::Refusal::Committed));
+            return Ok(None);
+        }
+        let (mut submission, scheduled, handed_over, mut seen, completed, owes, recorder, signals) = {
+            let mut held = self.held.lock();
+            if held.committed {
+                drop(held);
+                rt_refused(sel, &rt::Error::Refused(rt::Refusal::Committed));
+                return Ok(None);
+            }
+            held.committed = true;
+            let take = std::mem::take::<Vec<Handler>>;
+            (
+                take(&mut held.submission),
+                take(&mut held.scheduled),
+                take(&mut held.taken),
+                take(&mut held.seen),
+                take(&mut held.completed),
+                std::mem::take(&mut held.owes),
+                held.recorder.take(),
+                std::mem::take(&mut held.signals),
+            )
+        };
+        submission.extend(scheduled);
+        // Core's own stay with `handed` where a refusal is to run them.
+        let mut handlers = Vec::new();
+        if ends {
+            handlers.append(&mut seen);
+            handlers.extend(completed);
+        } else {
+            seen.extend(completed);
+        }
+        *self.handed.left.lock() = Left { signals, handlers };
+        // The recorder's hook goes after the merge, the error and the trace's cbdone, before
+        // core's handlers.
+        if let Some(hook) = recorder {
+            seen.insert(0, Box::new(move |_made: &rt::CommandBuffer| hook()));
+        }
+        // The trace's cbdone goes after its error and its merge, before core's handlers.
+        if let Some(done) = trace_commit(&self.rt) {
+            seen.insert(0, done);
+        }
+        // Its error is made before core's handlers run, as rt completes it, so a lost
+        // device's hang is the first it ends in flight (the module's docs). Its GPU times join
+        // the pacing line's GPU time (`crate::pacing`).
+        let failure = Arc::clone(&self.failure);
+        let failed = self.kept.0.failed.clone();
+        let left = Arc::clone(&self.handed);
+        #[cfg(test)]
+        let unrun = self.unrun.load(Ordering::SeqCst);
+        seen.insert(
+            0,
+            Box::new(move |made: &rt::CommandBuffer| {
+                crate::pacing::gpu_ran(made.gpu_start_time(), made.gpu_end_time());
+                let error = made.error();
+                #[cfg(test)]
+                let error = error.or(unrun.then_some(rt::CommandBufferError::OutOfMemory));
+                failure.completed(error);
+                let refused = made.take_refused_executions().into_iter();
+                refused_executions(refused.map(|r| (r.command_types, r.error)), &failed);
+                let signals = std::mem::take(&mut left.left.lock().signals);
+                if error == Some(rt::CommandBufferError::OutOfMemory) {
+                    signal_unrun(
+                        "a command buffer's submission ran out of memory twice and never ran",
+                        signals,
+                    );
+                }
+            }),
+        );
+        // First of all, as the GPU may have nothing in flight then alone (`super::merge`).
+        #[cfg(target_os = "linux")]
+        if !self.device.known_blocks().merges().idle() {
+            let device = self.device.clone_ref();
+            seen.insert(
+                0,
+                Box::new(move |_made: &rt::CommandBuffer| super::merge::completed(&device)),
+            );
+        }
+        let (reads_unbound, writes_unbound) = (self.rt.reads_unbound(), self.rt.writes_unbound());
+        let escaped = match self.escapes.get() {
+            Some(escapes) if reads_unbound || writes_unbound => {
+                self.kept.copies().escaped(escapes, writes_unbound)
+            }
+            _ => Vec::new(),
+        };
+        let mut copies = self.kept.copies().take();
+        // The ranges named to the device copies of the Managed buffers its uses name, which
+        // rt takes at this commit (`super::copied`'s docs, "Named to a device copy").
+        let taken = super::copied::take_named(&mut copies);
+        super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
+        let merges = super::copied::writes(&copies);
+        let flights = Arc::clone(&self.failure.loss.flights);
+        // Listed as owed from here where it writes the pages, so what completes behind it on
+        // the GPU finds it whichever of their handlers rt begins first (`super::owed_merges`).
+        let mut listed = Vec::new();
+        if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
+            if merges {
+                let merge = Box::new(move |_made: &rt::CommandBuffer| merge());
+                let owing = self.device.owed_merges().owe(&self.rt, merge);
+                listed.push(Arc::clone(owing.merge()));
+                seen.insert(
+                    0,
+                    Box::new(move |made: &rt::CommandBuffer| owing.merge().run(made)),
+                );
+            } else {
+                seen.insert(0, Box::new(move |_made: &rt::CommandBuffer| merge()));
+            }
+        }
+        // What core has it owe the same way, begun by whichever completes first. One its caller
+        // failed runs on the GPU like any other, so what is behind it finds it done, as it does
+        // one that ended in error: neither makes good what it owes.
+        for work in owes {
+            let failed = self.kept.0.failed.clone();
+            let work = move |made: &rt::CommandBuffer| {
+                if made.error().is_none() && !failed.holds() {
+                    work();
+                }
+            };
+            let owing = self.device.owed_merges().owe(&self.rt, Box::new(work));
+            listed.push(Arc::clone(owing.merge()));
+            seen.insert(
+                0,
+                Box::new(move |made: &rt::CommandBuffer| owing.merge().run(made)),
+            );
+        }
+        if ends {
+            // Core's handlers, after the platform's own.
+            let left = Arc::clone(&self.handed);
+            seen.push(Box::new(move |made: &rt::CommandBuffer| {
+                let left = std::mem::take(&mut *left.left.lock());
+                left.handlers.into_iter().for_each(|handler| handler(made));
+            }));
+        }
+        self.kept.uses().submitted();
+        let kept = self.kept.take();
+        if !kept.is_empty() {
+            seen.push(Box::new(move |_made: &rt::CommandBuffer| drop(kept)));
+        }
+        // Its encoders' names, for its entry in the device's command buffers in flight.
+        let encoders = self.kept.encoded().take();
+        let run = |handlers: Vec<Handler>| {
+            move |made: &rt::CommandBuffer| handlers.into_iter().for_each(|handler| handler(made))
+        };
+        let card = crate::core::trip::card();
+        let settle = SettleMark::new(&self.failure.loss.flights);
+        let setup = (|| -> Result<(), rt::Error> {
+            if !submission.is_empty() {
+                let handlers = run(submission);
+                // rt's completion thread posts onto the guest's queues and raises its interrupt
+                // from the handlers it runs: on the guest's wake path
+                // (`crate::os::ask_wake_slice`).
+                let asking = move |made: &rt::CommandBuffer| {
+                    crate::os::ask_wake_slice();
+                    handlers(made);
+                };
+                self.rt.add_scheduled_handler(asking)?;
+            }
+            if !handed_over.is_empty() {
+                self.rt.add_submitted_handler(run(handed_over))?;
+            }
+            let handed = Arc::clone(&self.handed);
+            let settles = Arc::clone(&settle);
+            self.rt.add_completed_handler(hand_on(
+                run(seen),
+                merges,
+                handed,
+                card.clone(),
+                settles,
+                Arc::clone(self.device.owed_merges()),
+            ))?;
+            super::copied::declare(&self.rt, &escaped, writes_unbound)?;
+            super::copied::copy_in(&copies).map_err(|no_base| no_base.error())?;
+            if let Err(NilCause::Memory) = self.kept.takes().take(&self.device) {
+                self.kept.0.failed.fail(ERROR_OUT_OF_MEMORY);
+            }
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            for listed in &listed {
+                self.device.owed_merges().withdraw(listed);
+            }
+            taken.give_back();
+            return Err(error);
+        }
+        // Not complete until its first completed handler runs, which a refusal never runs.
+        let loss = &self.failure.loss;
+        let work = self.failure.work.get();
+        let part = super::fault::PartOf {
+            at: self.parts.committed(!self.cut.load(Ordering::Relaxed)),
+            parts: Arc::clone(&self.parts),
+        };
+        let number = loss.flights.add(super::fault::Flight {
+            cb: work.map(|work| work.cb()),
+            part: Some(part),
+            by: super::fault::CommittedBy::Platform,
+            committed: super::fault::wall_now(),
+            encoders,
+        });
+        self.failure.flight.store(number, Ordering::SeqCst);
+        settle.number.store(number, Ordering::SeqCst);
+        loss.open.fetch_add(1, Ordering::SeqCst);
+        // rt's record of its queue's last command buffers, which rt reads at its commit,
+        // names it by the guest's command buffer (`super::fault`'s docs, "rt's record of
+        // the last command buffers").
+        if let Some(work) = work {
+            self.rt.set_tag(work.cb());
+        }
+        if let Some(card) = &card {
+            card.commits();
+        }
+        Ok(Some(PreparedPart {
+            listed,
+            taken,
+            card,
+            settle,
+        }))
+    }
+
+    /// Undoes the flight registration, owed merges, and named ranges for a prepared part whose
+    /// commit was refused, and records the refusal error.
+    fn rollback_prepared(
+        &self,
+        prepared: PreparedPart,
+        sel: &'static str,
+        error: &rt::Error,
+        ends: bool,
+    ) -> Raise {
+        let loss = &self.failure.loss;
+        if let Some(card) = &prepared.card {
+            card.refused();
+        }
+        loss.open.fetch_sub(1, Ordering::SeqCst);
+        let flight = self.failure.flight.swap(0, Ordering::SeqCst);
+        loss.flights.remove(flight);
+        prepared.settle.settled();
+        for listed in &prepared.listed {
+            self.device.owed_merges().withdraw(listed);
+        }
+        prepared.taken.give_back();
+        let raise = rt_raise(sel, error);
+        let code = match raise.id() {
+            RaiseId::Memory => ERROR_OUT_OF_MEMORY,
+            _ => ERROR_INTERNAL,
+        };
+        let _ = self.refused.set(code);
+        let left = std::mem::take(&mut *self.handed.left.lock());
+        if ends {
+            self.end_refused(code, left);
+        }
+        raise
+    }
+
     fn commit_as(&self, ends: bool) -> RaiseResult<()> {
         let recorded_call = crate::recorder::rec_call!("commit", self);
         let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
@@ -1595,254 +1862,10 @@ impl RtObj<RtCommandBuffer> {
             }
             // Before the handlers are taken: the recorder's hook joins them (`rec_on_seen`).
             crate::recorder::before_commit(&recorded_call, self);
-            let (
-                mut submission,
-                scheduled,
-                handed_over,
-                mut seen,
-                completed,
-                owes,
-                recorder,
-                signals,
-            ) = {
-                let mut held = self.held.lock();
-                if held.committed {
-                    drop(held);
-                    rt_refused(sel, &rt::Error::Refused(rt::Refusal::Committed));
-                    return Ok(());
-                }
-                held.committed = true;
-                let take = std::mem::take::<Vec<Handler>>;
-                (
-                    take(&mut held.submission),
-                    take(&mut held.scheduled),
-                    take(&mut held.taken),
-                    take(&mut held.seen),
-                    take(&mut held.completed),
-                    std::mem::take(&mut held.owes),
-                    held.recorder.take(),
-                    std::mem::take(&mut held.signals),
-                )
-            };
-            submission.extend(scheduled);
-            // Core's own stay with `handed` where a refusal is to run them.
-            let mut handlers = Vec::new();
-            if ends {
-                handlers.append(&mut seen);
-                handlers.extend(completed);
-            } else {
-                seen.extend(completed);
-            }
-            *self.handed.left.lock() = Left { signals, handlers };
-            // The recorder's hook goes after the merge, the error and the trace's cbdone, before
-            // core's handlers.
-            if let Some(hook) = recorder {
-                seen.insert(0, Box::new(move |_made: &rt::CommandBuffer| hook()));
-            }
-            // The trace's cbdone goes after its error and its merge, before core's handlers.
-            if let Some(done) = trace_commit(&self.rt) {
-                seen.insert(0, done);
-            }
-            // Its error is made before core's handlers run, as rt completes it, so a lost
-            // device's hang is the first it ends in flight (the module's docs). Its GPU times join
-            // the pacing line's GPU time (`crate::pacing`).
-            let failure = Arc::clone(&self.failure);
-            let failed = self.kept.0.failed.clone();
-            let left = Arc::clone(&self.handed);
-            #[cfg(test)]
-            let unrun = self.unrun.load(Ordering::SeqCst);
-            seen.insert(
-                0,
-                Box::new(move |made: &rt::CommandBuffer| {
-                    crate::pacing::gpu_ran(made.gpu_start_time(), made.gpu_end_time());
-                    let error = made.error();
-                    #[cfg(test)]
-                    let error = error.or(unrun.then_some(rt::CommandBufferError::OutOfMemory));
-                    failure.completed(error);
-                    let refused = made.take_refused_executions().into_iter();
-                    refused_executions(refused.map(|r| (r.command_types, r.error)), &failed);
-                    let signals = std::mem::take(&mut left.left.lock().signals);
-                    if error == Some(rt::CommandBufferError::OutOfMemory) {
-                        signal_unrun(
-                            "a command buffer's submission ran out of memory twice and never ran",
-                            signals,
-                        );
-                    }
-                }),
-            );
-            // First of all, as the GPU may have nothing in flight then alone (`super::merge`).
-            #[cfg(target_os = "linux")]
-            if !self.device.known_blocks().merges().idle() {
-                let device = self.device.clone_ref();
-                seen.insert(
-                    0,
-                    Box::new(move |_made: &rt::CommandBuffer| super::merge::completed(&device)),
-                );
-            }
-            let (reads_unbound, writes_unbound) =
-                (self.rt.reads_unbound(), self.rt.writes_unbound());
-            let escaped = match self.escapes.get() {
-                Some(escapes) if reads_unbound || writes_unbound => {
-                    self.kept.copies().escaped(escapes, writes_unbound)
-                }
-                _ => Vec::new(),
-            };
-            let mut copies = self.kept.copies().take();
-            // The ranges named to the device copies of the Managed buffers its uses name, which
-            // rt takes at this commit (`super::copied`'s docs, "Named to a device copy").
-            let taken = super::copied::take_named(&mut copies);
-            super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
-            let merges = super::copied::writes(&copies);
-            let flights = Arc::clone(&self.failure.loss.flights);
-            // Listed as owed from here where it writes the pages, so what completes behind it on
-            // the GPU finds it whichever of their handlers rt begins first (`super::owed_merges`).
-            let mut listed = Vec::new();
-            if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
-                if merges {
-                    let merge = Box::new(move |_made: &rt::CommandBuffer| merge());
-                    let owing = self.device.owed_merges().owe(&self.rt, merge);
-                    listed.push(Arc::clone(owing.merge()));
-                    seen.insert(
-                        0,
-                        Box::new(move |made: &rt::CommandBuffer| owing.merge().run(made)),
-                    );
-                } else {
-                    seen.insert(0, Box::new(move |_made: &rt::CommandBuffer| merge()));
-                }
-            }
-            // What core has it owe the same way, begun by whichever completes first. One its caller
-            // failed runs on the GPU like any other, so what is behind it finds it done, as it does
-            // one that ended in error: neither makes good what it owes.
-            for work in owes {
-                let failed = self.kept.0.failed.clone();
-                let work = move |made: &rt::CommandBuffer| {
-                    if made.error().is_none() && !failed.holds() {
-                        work();
-                    }
-                };
-                let owing = self.device.owed_merges().owe(&self.rt, Box::new(work));
-                listed.push(Arc::clone(owing.merge()));
-                seen.insert(
-                    0,
-                    Box::new(move |made: &rt::CommandBuffer| owing.merge().run(made)),
-                );
-            }
-            if ends {
-                // Core's handlers, after the platform's own.
-                let left = Arc::clone(&self.handed);
-                seen.push(Box::new(move |made: &rt::CommandBuffer| {
-                    let left = std::mem::take(&mut *left.left.lock());
-                    left.handlers.into_iter().for_each(|handler| handler(made));
-                }));
-            }
-            self.kept.uses().submitted();
-            let kept = self.kept.take();
-            if !kept.is_empty() {
-                seen.push(Box::new(move |_made: &rt::CommandBuffer| drop(kept)));
-            }
-            // Its encoders' names, for its entry in the device's command buffers in flight.
-            let encoders = self.kept.encoded().take();
-            let run = |handlers: Vec<Handler>| {
-                move |made: &rt::CommandBuffer| {
-                    handlers.into_iter().for_each(|handler| handler(made))
-                }
-            };
-            let committed = || -> Result<(), rt::Error> {
-                if !submission.is_empty() {
-                    let handlers = run(submission);
-                    // rt's completion thread posts onto the guest's queues and raises its interrupt
-                    // from the handlers it runs: on the guest's wake path
-                    // (`crate::os::ask_wake_slice`).
-                    let asking = move |made: &rt::CommandBuffer| {
-                        crate::os::ask_wake_slice();
-                        handlers(made);
-                    };
-                    self.rt.add_scheduled_handler(asking)?;
-                }
-                if !handed_over.is_empty() {
-                    self.rt.add_submitted_handler(run(handed_over))?;
-                }
-                let handed = Arc::clone(&self.handed);
-                let card = crate::core::trip::card();
-                let settle = SettleMark::new(&self.failure.loss.flights);
-                let settles = Arc::clone(&settle);
-                self.rt.add_completed_handler(hand_on(
-                    run(seen),
-                    merges,
-                    handed,
-                    card.clone(),
-                    settles,
-                    Arc::clone(self.device.owed_merges()),
-                ))?;
-                super::copied::declare(&self.rt, &escaped, writes_unbound)?;
-                super::copied::copy_in(&copies).map_err(|no_base| no_base.error())?;
-                if let Err(NilCause::Memory) = self.kept.takes().take(&self.device) {
-                    self.kept.0.failed.fail(ERROR_OUT_OF_MEMORY);
-                }
-                // Not complete until its first completed handler runs, which a refusal never runs.
-                let loss = &self.failure.loss;
-                let work = self.failure.work.get();
-                let part = super::fault::PartOf {
-                    at: self.parts.committed(!self.cut.load(Ordering::Relaxed)),
-                    parts: Arc::clone(&self.parts),
-                };
-                let number = loss.flights.add(super::fault::Flight {
-                    cb: work.map(|work| work.cb()),
-                    part: Some(part),
-                    by: super::fault::CommittedBy::Platform,
-                    committed: super::fault::wall_now(),
-                    encoders,
-                });
-                self.failure.flight.store(number, Ordering::SeqCst);
-                settle.number.store(number, Ordering::SeqCst);
-                loss.open.fetch_add(1, Ordering::SeqCst);
-                // rt's record of its queue's last command buffers, which rt reads at its commit,
-                // names it by the guest's command buffer (`super::fault`'s docs, "rt's record of
-                // the last command buffers").
-                if let Some(work) = work {
-                    self.rt.set_tag(work.cb());
-                }
-                let called = crate::core::trip::stamp();
-                if let Some(card) = &card {
-                    card.commits();
-                }
-                // An execution of dispatches it records now (`super::icb`) may run a kernel no
-                // dispatch waited for: the commit waits for its stage's fill, and is made again. rt
-                // keeps a breach, and refuses that execution alone for it.
-                let commits = || self.rt.commit();
-                let committed = held_past_breaches(
-                    self.device.stage_fills(),
-                    commits,
-                    super::stage::unfilled_at_dispatch,
-                )
-                .map_err(|refused| refused.error);
-                if called != 0 {
-                    let ns = crate::core::trip::stamp().saturating_sub(called);
-                    crate::core::trip::set_commit(called, ns);
-                    if let Some(card) = &card {
-                        card.returned(called + ns);
-                    }
-                }
-                if committed.is_err() {
-                    if let Some(card) = &card {
-                        card.refused();
-                    }
-                    loss.open.fetch_sub(1, Ordering::SeqCst);
-                    let flight = self.failure.flight.swap(0, Ordering::SeqCst);
-                    loss.flights.remove(flight);
-                    settle.settled();
-                }
-                committed
-            };
-            match committed() {
-                Ok(()) => {}
+            let prepared = match self.prepare_commit_state(ends) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return Ok(()),
                 Err(error) => {
-                    // Its handlers, which rt drops unrun with it, hold the list's entry of it.
-                    for listed in &listed {
-                        self.device.owed_merges().withdraw(listed);
-                    }
-                    // rt's ranges are named still, for its next commit that names each buffer.
-                    taken.give_back();
                     let raise = rt_raise(sel, &error);
                     let code = match raise.id() {
                         RaiseId::Memory => ERROR_OUT_OF_MEMORY,
@@ -1855,6 +1878,27 @@ impl RtObj<RtCommandBuffer> {
                     }
                     return Err(raise);
                 }
+            };
+            let called = crate::core::trip::stamp();
+            // An execution of dispatches it records now (`super::icb`) may run a kernel no
+            // dispatch waited for: the commit waits for its stage's fill, and is made again. rt
+            // keeps a breach, and refuses that execution alone for it.
+            let commits = || self.rt.commit();
+            let committed = held_past_breaches(
+                self.device.stage_fills(),
+                commits,
+                super::stage::unfilled_at_dispatch,
+            )
+            .map_err(|refused| refused.error);
+            if called != 0 {
+                let ns = crate::core::trip::stamp().saturating_sub(called);
+                crate::core::trip::set_commit(called, ns);
+                if let Some(card) = &prepared.card {
+                    card.returned(called + ns);
+                }
+            }
+            if let Err(error) = committed {
+                return Err(self.rollback_prepared(prepared, sel, &error, ends));
             }
             Ok(())
         });
@@ -2291,6 +2335,120 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         }
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
+    }
+
+    /// Commits `parts` in their order via one [`rt::CommandQueue::commit_batch`] call, falling
+    /// back to sequential `commit_part()` under the recorder or for fewer than two parts. On
+    /// failure, rolls back every uncommitted prepared part while leaving any earlier committed
+    /// prefix intact.
+    fn commit_parts(parts: &[&<RtPlatform as Platform>::CommandBuffer]) -> RaiseResult<()> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        if parts.len() == 1 || crate::recorder::on() {
+            for part in parts {
+                part.commit_part()?;
+            }
+            return Ok(());
+        }
+        let sel = "m2v.commitParts";
+        for part in parts {
+            if let Some(refusal) = part.uncuttable(0) {
+                return Err(rt_raise(sel, &rt::Error::Refused(refusal)));
+            }
+        }
+        let mut prepared = Vec::with_capacity(parts.len());
+        for &part in parts {
+            part.cut.store(true, Ordering::Relaxed);
+            match part.prepare_commit_state(false) {
+                Ok(Some(item)) => {
+                    prepared.push((part, item));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    for (prev, item) in prepared {
+                        let _ = prev.rollback_prepared(item, sel, &error, false);
+                    }
+                    let raise = rt_raise(sel, &error);
+                    let code = match raise.id() {
+                        RaiseId::Memory => ERROR_OUT_OF_MEMORY,
+                        _ => ERROR_INTERNAL,
+                    };
+                    let _ = part.refused.set(code);
+                    return Err(raise);
+                }
+            }
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        let called = crate::core::trip::stamp();
+        let queue = &prepared[0].0.queue;
+        let committed = {
+            let called_batch = || {
+                let pending: Vec<&rt::CommandBuffer> = prepared
+                    .iter()
+                    .filter(|(part, _)| {
+                        !matches!(
+                            part.rt.status(),
+                            rt::CommandBufferStatus::Committed
+                                | rt::CommandBufferStatus::Scheduled
+                                | rt::CommandBufferStatus::Completed
+                                | rt::CommandBufferStatus::Error
+                        )
+                    })
+                    .map(|(part, _)| &part.rt)
+                    .collect();
+                if pending.is_empty() {
+                    Ok(())
+                } else {
+                    queue.commit_batch(&pending)
+                }
+            };
+            held_past_breaches(
+                prepared[0].0.device.stage_fills(),
+                called_batch,
+                super::stage::unfilled_at_dispatch,
+            )
+            .map_err(|refused| refused.error)
+        };
+        let ns = (called != 0).then(|| crate::core::trip::stamp().saturating_sub(called));
+        if let (Some(ns), Some((_, last))) = (ns, prepared.last()) {
+            crate::core::trip::set_commit(called, ns);
+            if let Some(card) = &last.card {
+                card.returned(called + ns);
+            }
+        }
+        match committed {
+            Ok(()) => {
+                if let Some(ns) = ns {
+                    for (_, item) in prepared.iter().rev().skip(1) {
+                        if let Some(card) = &item.card {
+                            card.returned(called + ns);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let mut first_raise = None;
+                for (part, item) in prepared {
+                    if !matches!(
+                        part.rt.status(),
+                        rt::CommandBufferStatus::Committed
+                            | rt::CommandBufferStatus::Scheduled
+                            | rt::CommandBufferStatus::Completed
+                            | rt::CommandBufferStatus::Error
+                    ) {
+                        let raise = part.rollback_prepared(item, sel, &error, false);
+                        first_raise.get_or_insert(raise);
+                    } else if let (Some(ns), Some(card)) = (ns, &item.card) {
+                        card.returned(called + ns);
+                    }
+                }
+                Err(first_raise.unwrap_or_else(|| rt_raise(sel, &error)))
+            }
+        }
     }
 
     /// Keeps `escapes`, its process's escaped copies, which each commit of it or of a part cut

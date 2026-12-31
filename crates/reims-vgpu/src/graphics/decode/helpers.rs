@@ -312,6 +312,11 @@ impl<T> Slots<T> {
         state.stop_at = state.stop_at.min(at);
     }
 
+    /// Takes chunk `at`'s walk if the helper has already published it, without waiting.
+    pub(crate) fn try_take(&self, at: usize) -> Option<T> {
+        self.state.lock().items[at].take()
+    }
+
     /// Chunk `at`'s walk, taken, once the helper filled its slot, waiting with no lock of the
     /// caller's held; and whether it waited. `None` where the helper's walk ended leaving it
     /// empty. `waits` runs once, under the slots' lock, where it starts to wait: before the

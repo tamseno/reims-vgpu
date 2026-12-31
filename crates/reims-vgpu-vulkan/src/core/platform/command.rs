@@ -421,6 +421,16 @@ pub trait CommandBuffer<P: Platform>: Handle {
     /// encoder open, or a commit before this one, is a fault of the caller's and raises: the
     /// later ranges are in other command buffers, so this one cannot go on as the whole.
     fn commit_part(&self) -> RaiseResult<()>;
+    /// The platform's own, no Metal call: commits `parts` in their order as parts of one command
+    /// buffer, coalescing the platform's commit lock and wake where supported. An empty slice is a
+    /// no-op; a single-element slice matches [`Self::commit_part`]. On failure at index `f`, the
+    /// committed prefix `[0..f)` stays committed and `[f..]` are left rolled back / uncommitted.
+    fn commit_parts(parts: &[&P::CommandBuffer]) -> RaiseResult<()> {
+        for part in parts {
+            part.commit_part()?;
+        }
+        Ok(())
+    }
     /// The platform's own, no Metal call, before the commit: the command buffer ends with
     /// Metal's `MTLCommandBufferErrorOutOfMemory` (8) in `MTLCommandBufferErrorDomain`, its status
     /// an error, whatever its work does, unless it ends with an error of its own: a command of it
