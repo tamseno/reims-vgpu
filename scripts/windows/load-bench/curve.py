@@ -1,5 +1,6 @@
 """Count real presentation events during a short, mirrored animation sequence."""
 
+import argparse
 import hashlib
 import json
 import math
@@ -8,6 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 from statistics import median
+
+from animation import sequence, timing_ok, fingerprint
 
 import win32gui
 
@@ -36,10 +39,10 @@ def sample(q):
     return (start + end) // 2, counters, end - start
 
 
-def measure(task, index, level, refresh):
+def measure(task, index, level, refresh, timing):
     # Cover lazy thread creation and move connection setup and the initial
-    # counter-log scan into the 750 ms warm-up before the first timed sample.
-    time.sleep(SETTLE_MS / 2000)
+    # counter-log scan into the settling interval before the first timed sample.
+    time.sleep(timing.settle_ms / 2000)
     q = QMP()
     try:
         q.stats()
@@ -81,8 +84,7 @@ def measure(task, index, level, refresh):
         not dt
         or ticks[0] != frame["start"]
         or dt[0] <= 0
-        or abs(elapsed - guest) > 0.055
-        or not 2.09 <= guest <= 2.2
+        or not timing_ok(timing, elapsed, guest)
     ):
         raise RuntimeError(
             f"Incomplete timing (host {elapsed:.4f}s, guest {guest:.4f}s, "
@@ -124,7 +126,8 @@ def measure(task, index, level, refresh):
     )
 
 
-def main():
+def main(screen=False):
+    timing = sequence(screen, LEVELS, DURATION_MS, SETTLE_MS)
     stage.ready()
     label = os.environ["W8LABEL"]
     if not valid_label(label):
@@ -138,7 +141,7 @@ def main():
             binary = hashlib.file_digest(f, "sha256").hexdigest()
     finally:
         q.close()
-    args = " ".join(map(str, (DURATION_MS, SETTLE_MS, 0, *LEVELS)))
+    args = " ".join(map(str, (timing.duration_ms, timing.settle_ms, 0, *timing.levels)))
     command = (
         'python3 -B -c "import visionguest as v,sys;sys.exit(bool(v.windows()))"; '
         "test -x Orbit;test ! -L Orbit;exec /usr/bin/caffeinate -d ./Orbit " + args
@@ -160,8 +163,8 @@ def main():
             "cards | presents/s | passes/frame | guest callbacks/s | host busy %",
             flush=True,
         )
-        for i, level in enumerate(LEVELS):
-            row = measure(task, i, level, refresh)
+        for i, level in enumerate(timing.levels):
+            row = measure(task, i, level, refresh, timing)
             if rows and row["client"] != rows[0]["client"]:
                 raise RuntimeError("Inconsistent VM window dimensions")
             rows.append(row)
@@ -183,25 +186,40 @@ def main():
             raise RuntimeError("Motion probe exited unsuccessfully")
     elapsed = time.perf_counter() - begin
     protocol = hashlib.sha256()
-    for name in ("curve.py", "metrics.py", "link.py", "grab.py", "Orbit.mm"):
+    for name in ("curve.py", "animation.py", "metrics.py", "link.py", "grab.py", "Orbit.mm"):
         protocol.update((Path(__file__).parent / name).read_bytes())
     rates = {
         level: round(median(x["presented_hz"] for x in rows if x["level"] == level), 2)
-        for level in sorted(set(LEVELS))
+        for level in sorted(set(timing.levels))
     }
     result = dict(
         label=label,
         seconds=elapsed,
-        protocol=protocol.hexdigest()[:16],
+        protocol=fingerprint(protocol, timing),
+        test="screen" if screen else "curve",
+        timing=timing._asdict(),
         binary=binary,
         scenes=rows,
         rates=rates,
     )
-    (output / "curve.json").write_text(
+    filename = "screen.json" if screen else "curve.json"
+    (output / filename).write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8"
     )
-    print("Mirrored medians", rates, "time", round(elapsed, 1), "s")
+    print("Screen" if screen else "Mirrored medians", rates, "time", round(elapsed, 1), "s")
+    if screen:
+        for row in rows:
+            print(
+                row["level"],
+                "cards, million cycles/present",
+                round(row["process_cycles_per_frame"] / 1e6, 2),
+                "QMP probe up to",
+                round(row["query_us"]),
+                "us",
+            )
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--screen", action="store_true", help="Four short diagnostic loads")
+    main(screen=parser.parse_args().screen)

@@ -53,6 +53,7 @@ Setup is reusable across boots. Use clean and setup again after a guest probe, g
 After setup, run the following command from this directory with the same bench parameters used above.
 
 ```powershell
+.\Measure-Load.ps1 @bench -Test screen -Label probe
 .\Measure-Load.ps1 @bench -Test curve -Label before
 ```
 
@@ -72,6 +73,7 @@ Capture measures physical client pixels even on a scaled Windows desktop. The ca
 | `verify` | Live test followed by local feed | Decide whether a change improves the original symptom and the repeatable local workload |
 | `assets` | Fresh and immediately repeated bundle identities, then normal and utility reads of fixed images | Per-slot pixel equality, actual read bytes and redraw work. `-Rounds` controls repetitions inside each run |
 | `visual` | Four real Finder sweeps in A/B/B/A order with and without experimental preparation of only the test bundles | End-to-end time including preparation, reference identity and the uncertainty in the last visible arrival |
+| `screen` | A 4K check with the same live glass and 74, 82, 93 and 128 moving cards | 1.8 seconds per density after 350 ms of settling. Compare `screen.json` only with matching screen runs. Recheck promising changes with `curve` and application workloads. A screen run cannot establish tail latency or a cold launch gain. |
 | `curve` | A mirrored 4K sequence with 74, 93 and 128 moving cards and live glass | QMP presentations per second, render passes, loaded guest ticks and host CPU over approximately 18 seconds. The guest screen must already be awake |
 | `motion` | Four paired 4K animation sweeps at two scene densities | Presentation counters, guest ticks, read throughput and CPU time. Guest ticks alone cannot measure presented frames |
 | `all` | All the above workloads | Broader regressions before a release |

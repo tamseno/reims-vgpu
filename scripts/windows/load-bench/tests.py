@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from analyze import compare
+from animation import sequence, timing_ok, fingerprint
 from grab import capture_origin
 from detail import measure
 from feed import assets, movement, travel
@@ -14,6 +15,33 @@ from vision import match_original, measure_arrivals
 
 
 class BenchChecks(unittest.TestCase):
+    def test_short_run_keeps_the_same_workloads_and_a_separate_identity(self):
+        import hashlib
+
+        args = ((74, 93, 128, 128, 93, 74), 2100, 750)
+        full = sequence(False, *args)
+        screen = sequence(True, *args)
+        self.assertEqual(tuple(full), args)
+        self.assertEqual(screen.levels, (74, 82, 93, 128))
+        self.assertLessEqual(
+            (screen.duration_ms + screen.settle_ms) * len(screen.levels), 9000
+        )
+        h = hashlib.sha256(b"fixed")
+        self.assertNotEqual(fingerprint(h, full), fingerprint(h, screen))
+        reverse = screen._replace(levels=screen.levels[::-1])
+        self.assertNotEqual(fingerprint(h, screen), fingerprint(h, reverse))
+
+    def test_short_runs_reject_a_late_or_truncated_measurement(self):
+        for short in (False, True):
+            config = sequence(short, (93,), 2100, 750)
+            t = config.duration_ms / 1000
+            self.assertTrue(timing_ok(config, t, t))
+            self.assertFalse(timing_ok(config, t - 0.1, t - 0.1))
+            self.assertFalse(timing_ok(config, t, t + 0.06))
+            self.assertFalse(timing_ok(config, t, float("nan")))
+            self.assertFalse(timing_ok(config, float("inf"), t))
+            self.assertEqual(timing_ok(config, t + 0.05, t), not short)
+
     def test_short_threads_count_even_between_cpu_timer_ticks(self):
         q = SimpleNamespace(tids={1: "CPU 0/WHPX", 2: "worker", 3: "worker"})
         a = [1, {}, {1: 0, 2: 4}, [2, 1, 5], {1: 88, 2: 99}, 1000, 4.0]
