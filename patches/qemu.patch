@@ -1,27 +1,49 @@
 diff --git a/accel/stubs/whpx-stub.c b/accel/stubs/whpx-stub.c
-index e2e22c193a545cab536376a8379545c49622f5ed..310a832f459113d3328ed961b5e8241cdabcbe2f 100644
+index e2e22c193a545cab536376a8379545c49622f5ed..83d17de07871a7e9e040dab2a1ac9a9864517b9a 100644
 --- a/accel/stubs/whpx-stub.c
 +++ b/accel/stubs/whpx-stub.c
-@@ -10,6 +10,7 @@
+@@ -10,8 +10,13 @@
  #include "system/whpx.h"
 
  bool whpx_allowed;
-+__thread bool whpx_device_notified;
++__thread WhpxDoorbell whpx_device_notified;
  bool whpx_irqchip_in_kernel;
 
++void whpx_device_progress(void)
++{
++}
++
  bool whpx_send_msi_direct(uint64_t address, uint32_t data)
+ {
+     return false;
 diff --git a/accel/whpx/whpx-common.c b/accel/whpx/whpx-common.c
-index 1cd26facac1dbd577ea0d365a13a5280813b0db3..ada2def93b8de61242430b5a0a362515f5b02123 100644
+index 1cd26facac1dbd577ea0d365a13a5280813b0db3..0af3943bd8186ae99dbb2fe0a72ca7af4e762da1 100644
 --- a/accel/whpx/whpx-common.c
 +++ b/accel/whpx/whpx-common.c
-@@ -43,6 +43,7 @@
+@@ -43,10 +43,23 @@
  #include <winhvplatformdefs.h>
 
  bool whpx_allowed;
-+__thread bool whpx_device_notified;
++__thread WhpxDoorbell whpx_device_notified;
  bool whpx_irqchip_in_kernel;
  static bool whp_dispatch_initialized;
  static HMODULE hWinHvPlatform;
+
++#ifndef TARGET_I386
++/* Other targets keep delivering the interrupt through the PCI device. */
++bool whpx_send_msi_direct(uint64_t address, uint32_t data)
++{
++    return false;
++}
++
++void whpx_device_progress(void)
++{
++}
++#endif
++
+ struct whpx_state whpx_global;
+ struct WHPDispatch whp_dispatch;
+
 diff --git a/hw/display/reims-graphics-pci-prefault.c b/hw/display/reims-graphics-pci-prefault.c
 index e5c37d04fd564b956858fa86e2d95d765297ca3c..5fe9b796a315ac65900d024a0b2ce9a8f622fabd 100644
 --- a/hw/display/reims-graphics-pci-prefault.c
@@ -459,7 +481,7 @@ index 6f126c5d0b275473a6d2b85e346dc961222aa6fa..5cd6c7c158233066e9ca40202e60cf17
  void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf);
 
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef011190592dd8 100644
+index 60d24714565e4e95c91c03272869db726ac53a55..3abb28d586308061f908486aefb4687f687a07e4 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
 @@ -329,6 +329,7 @@ struct ReimsGraphicsPCIState {
@@ -470,7 +492,19 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
      QEMUBH *event_bh;
 
      /*
-@@ -821,11 +822,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
+@@ -454,6 +455,11 @@ static void reims_graphics_pci_raise_interrupt_cb(void *ctx, uint32_t vector)
+         }
+         qemu_mutex_unlock(&s->msi_lock);
+         if (sent) {
++#ifdef CONFIG_WHPX_IS_POSSIBLE
++            if (whpx_enabled()) {
++                whpx_device_progress();
++            }
++#endif
+             return;
+         }
+     }
+@@ -821,11 +827,19 @@ static void reims_graphics_input_scroll(QemuConsole *con,
      if (scroll->momentum < ARRAY_SIZE(momenta)) {
          momentum = momenta[scroll->momentum];
      }
@@ -495,7 +529,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
      qemu_input_event_sync();
  }
 
-@@ -950,6 +959,9 @@ static void reims_graphics_event_bh(void *opaque)
+@@ -950,6 +964,9 @@ static void reims_graphics_event_bh(void *opaque)
              event = QSIMPLEQ_FIRST(&s->events);
              if (event) {
                  QSIMPLEQ_REMOVE_HEAD(&s->events, next);
@@ -505,7 +539,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
              }
          }
          if (event == NULL) {
-@@ -1035,6 +1047,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
+@@ -1035,6 +1052,7 @@ static void reims_graphics_event_push(ReimsGraphicsPCIState *s,
  {
      WITH_QEMU_LOCK_GUARD(&s->event_lock) {
          QSIMPLEQ_INSERT_TAIL(&s->events, event, next);
@@ -513,7 +547,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
      }
      qemu_bh_schedule(s->event_bh);
  }
-@@ -1055,26 +1068,91 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
+@@ -1055,26 +1073,91 @@ static void reims_graphics_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
                                               uint32_t buttons)
  {
      ReimsGraphicsHead *head = ctx;
@@ -521,7 +555,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
 -        reims_graphics_event_new(REIMS_GRAPHICS_EVENT_POINTER, head->index);
 +    ReimsGraphicsPCIState *s = head->s;
 +    ReimsGraphicsEvent *event;
-+
+
 +    /*
 +     * Coalesce consecutive unread hover pointer moves (buttons == 0) with
 +     * identical mode and display directly at the queue tail to avoid redundant
@@ -543,7 +577,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
 +            }
 +        }
 +    }
-
++
 +    event = reims_graphics_event_new(REIMS_GRAPHICS_EVENT_POINTER, head->index);
      event->pointer.x = x;
      event->pointer.y = y;
@@ -611,7 +645,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
  }
 
  /* usage is a USB HID keyboard usage (page 0x07). */
-@@ -1156,6 +1234,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
+@@ -1156,6 +1239,20 @@ static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
      if (display >= s->displays) {
          return;
      }
@@ -632,32 +666,32 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
      reims_graphics_event_push(
          s, reims_graphics_event_new(REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
                                      display));
-@@ -1344,6 +1436,11 @@ static void reims_graphics_pci_write(void *opaque, hwaddr offset,
+@@ -1344,6 +1441,11 @@ static void reims_graphics_pci_write(void *opaque, hwaddr offset,
      ReimsGraphicsPCIState *s = opaque;
 
      rvg_graphics_device_mmio_write_taking(s->device, offset, value);
 +#ifdef CONFIG_WHPX_IS_POSSIBLE
 +    if (whpx_enabled() && offset == RVG_GRAPHICS_REG_DOORBELL && size == 4) {
-+        whpx_device_notified = true;
++        whpx_device_notified = WHPX_DOORBELL_CONTROL;
 +    }
 +#endif
      if (s->scanouts_made) {
          reims_graphics_scanouts_follow(s);
      }
-@@ -1379,6 +1476,12 @@ static void reims_graphics_doorbells_write(void *opaque, hwaddr offset,
+@@ -1379,6 +1481,12 @@ static void reims_graphics_doorbells_write(void *opaque, hwaddr offset,
      ReimsGraphicsPCIState *s = opaque;
 
      rvg_graphics_device_doorbell_write(s->device, offset, value);
 +#ifdef CONFIG_WHPX_IS_POSSIBLE
 +    if (whpx_enabled() && size == 4 &&
 +        !(offset % RVG_GRAPHICS_DOORBELL_PAGE_SIZE)) {
-+        whpx_device_notified = true;
++        whpx_device_notified = WHPX_DOORBELL_QUEUE;
 +    }
 +#endif
  }
 
  static const MemoryRegionOps reims_graphics_doorbells_ops = {
-@@ -2887,6 +2990,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
+@@ -2887,6 +2995,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
              QSIMPLEQ_REMOVE_HEAD(&s->events, next);
              reims_graphics_event_free(event);
          }
@@ -665,7 +699,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
      }
      g_clear_pointer(&s->input_owed, g_free);
      for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
-@@ -3731,13 +3835,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3731,13 +3840,20 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
  {
      ERRP_GUARD();
      ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
@@ -689,7 +723,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
  #ifdef CONFIG_EVENTFD
          .route_doorbell = reims_graphics_route_doorbell_cb,
  #endif
-@@ -3753,7 +3864,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3753,7 +3869,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
      RvgWindowConfig window_configs[RVG_GRAPHICS_DISPLAYS_MAX];
      const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
@@ -697,7 +731,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
      /*
       * The guest's architecture is this QEMU's target: the device answers an
       * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
-@@ -3981,10 +4091,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3981,10 +4096,18 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
          goto fail;
      }
@@ -720,7 +754,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..fcde059a631e9631bec71b2b57ef0111
 
      pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
                       PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
-@@ -4108,6 +4226,7 @@ static void reims_graphics_pci_finalize(Object *obj)
+@@ -4108,6 +4231,7 @@ static void reims_graphics_pci_finalize(Object *obj)
          QSIMPLEQ_REMOVE_HEAD(&s->events, next);
          reims_graphics_event_free(event);
      }
@@ -1776,27 +1810,39 @@ index 0000000000000000000000000000000000000000..77ada3b43c3b4834290471790e39d8fe
 +
 +#endif
 diff --git a/include/system/whpx.h b/include/system/whpx.h
-index 69ba36403c01689beb408189ce73bcf3ea6004a5..485df8ba385c63ecf86587b2d82266763f8c4f6b 100644
+index 69ba36403c01689beb408189ce73bcf3ea6004a5..6c4f738fd2b42152ad96956e6d2a5bf0a0457081 100644
 --- a/include/system/whpx.h
 +++ b/include/system/whpx.h
-@@ -26,6 +26,12 @@
+@@ -26,6 +26,16 @@
  #ifdef CONFIG_WHPX_IS_POSSIBLE
  extern bool whpx_allowed;
  extern bool whpx_irqchip_in_kernel;
-+/*
-+ * Set by a device which notified its worker during this thread's MMIO
-+ * write. No state is shared with the recipient. The vCPU may hand off
-+ * once the write and the register update have both succeeded.
-+ */
-+extern __thread bool whpx_device_notified;
++/* Set only during this thread's MMIO write, read after advancing RIP. */
++typedef enum WhpxDoorbell {
++    WHPX_DOORBELL_NONE,
++    WHPX_DOORBELL_CONTROL,
++    WHPX_DOORBELL_QUEUE,
++} WhpxDoorbell;
++extern __thread WhpxDoorbell whpx_device_notified;
++
++/* An optional scheduling hint after a direct device interrupt. */
++void whpx_device_progress(void);
  #define whpx_enabled() (whpx_allowed)
  #define whpx_irqchip_in_kernel() (whpx_irqchip_in_kernel)
  /*
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..c89d4b726c79238586bf51583a2f4946b99ee483 100644
+index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..f42e12fa72935d03c330443adcaf441101baf05f 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
-@@ -1251,6 +1251,77 @@ static int emulate_msr_instruction(CPUState *cpu,
+@@ -30,6 +30,7 @@
+ #include "hw/i386/apic_internal.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
++#include "qemu/timer.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-types-common.h"
+ #include "qapi/qapi-type-infos-common.h"
+@@ -1251,6 +1252,77 @@ static int emulate_msr_instruction(CPUState *cpu,
      return 0;
  }
 
@@ -1874,7 +1920,7 @@ index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..c89d4b726c79238586bf51583a2f4946
  /*
   * Whether an exit is of a plain MOV to memory (@write) or from it that
   * the short paths below take: @mov is then the MOV, and @source the value it
-@@ -1263,22 +1334,25 @@ static bool whpx_decode_mmio(CPUState *cpu,
+@@ -1263,22 +1335,25 @@ static bool whpx_decode_mmio(CPUState *cpu,
      const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
      const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
 
@@ -1906,7 +1952,7 @@ index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..c89d4b726c79238586bf51583a2f4946
      unsigned int reg_count = 0;
 
      if (write && !mov->immediate) {
-@@ -1292,6 +1366,16 @@ static bool whpx_decode_mmio(CPUState *cpu,
+@@ -1292,6 +1367,16 @@ static bool whpx_decode_mmio(CPUState *cpu,
      if (mov->has_index) {
          names[reg_count++] = whpx_register_names_for_vmexit[mov->index_reg];
      }
@@ -1923,7 +1969,7 @@ index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..c89d4b726c79238586bf51583a2f4946
      if (reg_count && FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
          whpx_global.partition, cpu->cpu_index, names, reg_count, values))) {
          return false;
-@@ -1300,7 +1384,13 @@ static bool whpx_decode_mmio(CPUState *cpu,
+@@ -1300,7 +1385,13 @@ static bool whpx_decode_mmio(CPUState *cpu,
      uint64_t ea = whpx_mov_ea(
          mov, vp->Rip, mov->has_base ? values[base_slot].Reg64 : 0,
          mov->has_index ? values[index_slot].Reg64 : 0);
@@ -1938,7 +1984,191 @@ index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..c89d4b726c79238586bf51583a2f4946
          return false;
      }
 
-@@ -1323,11 +1413,42 @@ static int whpx_try_mmio_write(CPUState *cpu,
+@@ -1310,6 +1401,183 @@ static bool whpx_decode_mmio(CPUState *cpu,
+     return true;
+ }
+
++/*
++ * A hypervisor VP can run for the whole time slice even with many device
++ * threads ready. On a saturated host, let one VP step aside briefly after
++ * a work queue doorbell. A successful MSI is an opportunity to resume,
++ * never an acknowledgement of a particular submission.
++ */
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++
++typedef struct WhpxHandoff {
++    HANDLE progress;
++    HANDLE timer;
++    bool disabled;
++} WhpxHandoff;
++
++static __thread WhpxHandoff handoff;
++static HANDLE handoff_target;
++static SRWLOCK handoff_lifetime = SRWLOCK_INIT;
++static unsigned handoff_cores;
++static unsigned handoff_sampling;
++static unsigned handoff_load;
++static int64_t handoff_next;
++
++/* The denominator is physical cores, independent of SMT and VP count. */
++static unsigned whpx_count_cores(void)
++{
++    DWORD size = 0;
++    unsigned cores = 0;
++    g_autofree uint8_t *data = NULL;
++
++    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &size);
++    if (!size || size > 1024 * 1024) {
++        return 0;
++    }
++    data = g_try_malloc(size);
++    if (!data ||
++        !GetLogicalProcessorInformationEx(
++            RelationProcessorCore,
++            (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)data, &size)) {
++        return 0;
++    }
++    for (size_t off = 0; off < size; ) {
++        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entry = (void *)(data + off);
++        size_t header = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
++                                 Size) + sizeof(entry->Size);
++
++        if (size - off < header || entry->Size < header ||
++            entry->Size > size - off) {
++            return 0;
++        }
++        cores += entry->Relationship == RelationProcessorCore;
++        off += entry->Size;
++    }
++    return cores;
++}
++
++static uint64_t whpx_filetime(FILETIME t)
++{
++    return ((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime;
++}
++
++/* Sample only at queue writes. The single sampler owns both baselines. */
++static bool whpx_busy(int64_t now)
++{
++    static int64_t last;
++    static uint64_t previous;
++    unsigned load = qatomic_read(&handoff_load);
++
++    if (!handoff_cores) {
++        return false;
++    }
++    if (now >= qatomic_read(&handoff_next) &&
++        !qatomic_cmpxchg(&handoff_sampling, 0, 1)) {
++        if (now >= qatomic_read(&handoff_next)) {
++            FILETIME start, end, kernel, user;
++
++            if (GetProcessTimes(GetCurrentProcess(), &start, &end,
++                                &kernel, &user)) {
++                uint64_t total = whpx_filetime(kernel) + whpx_filetime(user);
++
++                load = whpx_mmio_load(qatomic_read(&handoff_load),
++                                      handoff_cores, now - last,
++                                      last && total >= previous ?
++                                      total - previous : UINT64_MAX);
++                previous = total;
++                last = now;
++            } else {
++                last = 0;
++                load = 0;
++            }
++            qatomic_set(&handoff_load, load);
++            qatomic_set(&handoff_next, now + 32 * SCALE_MS);
++        }
++        qatomic_store_release(&handoff_sampling, 0);
++    }
++    return load >= WHPX_MMIO_BUSY;
++}
++
++/*
++ * Only retirement takes the exclusive lock. MSI delivery never waits
++ * for the VP or for teardown. A late wake can at worst shorten a later
++ * handoff. No correctness decision depends on the outcome of the wait.
++ */
++void whpx_device_progress(void)
++{
++    if (qatomic_read(&handoff_target) &&
++        TryAcquireSRWLockShared(&handoff_lifetime)) {
++        HANDLE event = qatomic_read(&handoff_target);
++
++        if (event) {
++            SetEvent(event);
++        }
++        ReleaseSRWLockShared(&handoff_lifetime);
++    }
++}
++
++static void whpx_close_handoff(void)
++{
++    if (handoff.progress) {
++        AcquireSRWLockExclusive(&handoff_lifetime);
++        CloseHandle(handoff.progress);
++        ReleaseSRWLockExclusive(&handoff_lifetime);
++        handoff.progress = NULL;
++    }
++    if (handoff.timer) {
++        CloseHandle(handoff.timer);
++        handoff.timer = NULL;
++    }
++}
++
++static bool whpx_open_handoff(void)
++{
++    if (!handoff.disabled && !handoff.timer) {
++        handoff.progress = CreateEventW(NULL, FALSE, FALSE, NULL);
++        handoff.timer = CreateWaitableTimerExW(
++            NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++            TIMER_MODIFY_STATE | SYNCHRONIZE);
++        if (!handoff.progress || !handoff.timer) {
++            whpx_close_handoff();
++            handoff.disabled = true;
++        }
++    }
++    return !handoff.disabled;
++}
++
++static void whpx_after_doorbell(CPUState *cpu)
++{
++    int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    LARGE_INTEGER due;
++
++    SwitchToThread();
++    if (whpx_device_notified != WHPX_DOORBELL_QUEUE || !whpx_busy(start) ||
++        qatomic_read(&handoff_target) || !whpx_open_handoff() ||
++        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start >= 250 * SCALE_US ||
++        !ResetEvent(handoff.progress) ||
++        qatomic_cmpxchg(&handoff_target, NULL, handoff.progress)) {
++        return;
++    }
++
++    /*
++     * Relative due times are in units of 100 ns. No fallback to a coarse
++     * sleep on systems without a high resolution timer. The requested
++     * interval excludes any delay in being scheduled again.
++     */
++    due.QuadPart = -2500;
++    if (!qatomic_load_acquire(&cpu->exit_request) &&
++        !cpu_test_interrupt(cpu, -1) && !bql_locked() &&
++        SetWaitableTimer(handoff.timer, &due, 0, NULL, NULL, FALSE)) {
++        HANDLE events[] = { handoff.progress, handoff.timer };
++
++        WaitForMultipleObjects(ARRAY_SIZE(events), events, FALSE, 1);
++        CancelWaitableTimer(handoff.timer);
++    }
++    qatomic_store_release(&handoff_target, NULL);
++}
++
+ /* Returns 1 if the original emulator must handle the exit. */
+ static int whpx_try_mmio_write(CPUState *cpu,
+                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+@@ -1323,11 +1591,42 @@ static int whpx_try_mmio_write(CPUState *cpu,
          return 1;
      }
 
@@ -1950,7 +2180,7 @@ index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..c89d4b726c79238586bf51583a2f4946
 +    MemTxResult result;
 +
 +    /* Only a device called by this store can request a handoff. */
-+    whpx_device_notified = false;
++    whpx_device_notified = WHPX_DOORBELL_NONE;
 +
 +    /* Once dispatched, the write must never be replayed by the emulator. */
 +    if (store.size == 2) {
@@ -1985,29 +2215,46 @@ index 5f4bcd5d80bde2af57152e6f711fafbbc6f341f7..c89d4b726c79238586bf51583a2f4946
 
      if (result != MEMTX_OK) {
          qemu_log_mask(LOG_GUEST_ERROR,
-@@ -1360,6 +1481,20 @@ static int whpx_try_mmio_write(CPUState *cpu,
+@@ -1360,6 +1659,19 @@ static int whpx_try_mmio_write(CPUState *cpu,
          error_report("WHPX: Failed to finish an MMIO write, hr=%08lx", hr);
          return -1;
      }
 +    /*
 +     * A busy guest can keep every vCPU runnable while the device it rang
-+     * waits for a time slice. Give a ready thread one opportunity here,
-+     * after dropping all dispatch locks and advancing RIP. This neither
-+     * waits for the device nor retries the instruction. Leave exceptions,
-+     * guest critical sections and outstanding kicks to the regular loop.
++     * waits for a time slice. Hand off only after dropping all dispatch
++     * locks and advancing RIP. Leave exceptions, guest critical sections
++     * and outstanding kicks to the regular loop.
 +     */
 +    if (whpx_device_notified &&
 +        whpx_mmio_can_yield(result, vp->Rflags, vp->Cr8) &&
 +        !cpu->accel->loadvm_pending && !X86_CPU(cpu)->env.exception_injected &&
 +        !qatomic_load_acquire(&cpu->exit_request) &&
 +        !cpu_test_interrupt(cpu, -1) && !bql_locked()) {
-+        SwitchToThread();
++        whpx_after_doorbell(cpu);
 +    }
      return 0;
  }
 
+@@ -2389,6 +2701,8 @@ void whpx_arch_destroy_vcpu(CPUState *cpu)
+ {
+     X86CPU *x86cpu = X86_CPU(cpu);
+     CPUX86State *env = &x86cpu->env;
++
++    whpx_close_handoff();
+     g_free(env->emu_mmio_buf);
+     qemu_vfree(env->xsave_buf);
+     env->xsave_buf = NULL;
+@@ -4119,6 +4433,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+
+     whpx->tsc_deadline_refused = whpx_tsc_deadline_refused(&processor_features);
+
++    /* The userspace APIC has no direct MSI to shorten this wait. */
++    handoff_cores = whpx_irqchip_in_kernel() ? whpx_count_cores() : 0;
+     whpx_memory_init(&features);
+     /*
+      * The guest's clocks go on over a hold. macOS's kernel has 32 s here for
 diff --git a/target/i386/whpx/whpx-mmio.h b/target/i386/whpx/whpx-mmio.h
-index 38ebca2b72bd73e54ee093faa5114626f3db05ca..cc5d2e9b2eea110cf31db15298ee571712735768 100644
+index 38ebca2b72bd73e54ee093faa5114626f3db05ca..2d42d40ade6801f88ad70cfae0e6e4340893f3bf 100644
 --- a/target/i386/whpx/whpx-mmio.h
 +++ b/target/i386/whpx/whpx-mmio.h
 @@ -8,14 +8,14 @@
@@ -2104,13 +2351,37 @@ index 38ebca2b72bd73e54ee093faa5114626f3db05ca..cc5d2e9b2eea110cf31db15298ee5717
  }
 
  /*
-@@ -62,8 +122,17 @@ static inline uint64_t whpx_mmio_read_value(MemTxResult result, uint64_t data,
+@@ -62,8 +122,41 @@ static inline uint64_t whpx_mmio_read_value(MemTxResult result, uint64_t data,
   * memory access.
   */
  #define WHPX_RFLAGS_TF (1ULL << 8)
 +#define WHPX_RFLAGS_IF (1ULL << 9)
  #define WHPX_RFLAGS_RF (1ULL << 16)
 
++/* Process CPU time, in thousandths of physical core capacity. */
++#define WHPX_MMIO_BUSY 930
++
++/*
++ * GetProcessTimes counts 100 ns ticks, elapsed is in ns. Forget old
++ * pressure after an idle interval or invalid sample. Filter out the
++ * coarse updates of process time without sampling at every doorbell.
++ */
++static inline unsigned whpx_mmio_load(unsigned prior, unsigned cores,
++                                      int64_t elapsed, uint64_t ticks)
++{
++    uint64_t sample;
++
++    if (!cores || elapsed <= 0 || elapsed > 120000000 ||
++        ticks > UINT64_MAX / 100000) {
++        return 0;
++    }
++    sample = (ticks * 100000) / (elapsed * (uint64_t)cores);
++    if (sample > 2000) {
++        sample = 2000;
++    }
++    return prior ? (sample + prior * 2) / 3 : sample;
++}
++
 +/* A guest in a critical section should get the processor back at once. */
 +static inline bool whpx_mmio_can_yield(MemTxResult result, uint64_t flags,
 +                                       uint64_t cr8)
@@ -2122,7 +2393,7 @@ index 38ebca2b72bd73e54ee093faa5114626f3db05ca..cc5d2e9b2eea110cf31db15298ee5717
  static inline bool whpx_mmio_rflags_valid(uint64_t rflags)
  {
      return !(rflags & WHPX_RFLAGS_TF);
-@@ -85,24 +154,32 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
+@@ -85,24 +178,32 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
  }
 
  /*
@@ -2164,7 +2435,7 @@ index 38ebca2b72bd73e54ee093faa5114626f3db05ca..cc5d2e9b2eea110cf31db15298ee5717
              return false;
          }
      }
-@@ -120,7 +197,8 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
+@@ -120,7 +221,8 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
      unsigned int index = 4;
      unsigned int scale = 1;
 
@@ -2174,7 +2445,7 @@ index 38ebca2b72bd73e54ee093faa5114626f3db05ca..cc5d2e9b2eea110cf31db15298ee5717
          return false;
      }
      if (has_sib) {
-@@ -140,7 +218,7 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
+@@ -140,7 +242,7 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
 
      len += disp_size;
      if (immediate) {
@@ -2183,7 +2454,7 @@ index 38ebca2b72bd73e54ee093faa5114626f3db05ca..cc5d2e9b2eea110cf31db15298ee5717
      }
      if (len > available || (exit_len && len != exit_len)) {
          return false;
-@@ -148,7 +226,7 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
+@@ -148,7 +250,7 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
 
      *mov = (WhpxMov) {
          .len = len,
@@ -2192,7 +2463,7 @@ index 38ebca2b72bd73e54ee093faa5114626f3db05ca..cc5d2e9b2eea110cf31db15298ee5717
          .reg = reg + ((rex & 4) ? 8 : 0),
          .immediate = immediate,
          .has_base = has_base,
-@@ -163,10 +241,23 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
+@@ -163,10 +265,23 @@ static inline bool whpx_decode_mov(const uint8_t *bytes,
      } else if (disp_size == 1) {
          mov->disp = (int8_t)*disp;
      }
@@ -2944,7 +3215,7 @@ index 006f5e579c6ba1bf83ff665d1c811cd4acab1606..de05a9164e911832b27c2acd7352efb7
      }
 
 diff --git a/tests/unit/test-whpx-mmio.c b/tests/unit/test-whpx-mmio.c
-index 26ac14aba9cbcac53dcd7b6b1f0acc77b70fc4d0..e35b29b3396bc547b175c9f17264daf2afef07c8 100644
+index 26ac14aba9cbcac53dcd7b6b1f0acc77b70fc4d0..e816c2e104633fee7915d954269736c25bf58f91 100644
 --- a/tests/unit/test-whpx-mmio.c
 +++ b/tests/unit/test-whpx-mmio.c
 @@ -139,6 +139,8 @@ static const DecodeCase stores[] = {
@@ -2977,10 +3248,34 @@ index 26ac14aba9cbcac53dcd7b6b1f0acc77b70fc4d0..e35b29b3396bc547b175c9f17264daf2
      }
  }
 
-@@ -425,6 +432,20 @@ static void test_address_valid(void)
+@@ -425,6 +432,44 @@ static void test_address_valid(void)
      g_assert_false(whpx_mmio_address_valid(0xfebf1014, gva + 4, gva + 4, 8));
  }
 
++static void test_handoff_load(void)
++{
++    const int64_t span = 32000000;
++    /* Busy for 32 ms on every core, then idle for the same interval. */
++    for (unsigned n = 1; n <= 128; n *= 2) {
++        uint64_t ticks = span / 100 * n;
++
++        g_assert_cmpuint(whpx_mmio_load(0, n, span, ticks), ==, 1000);
++        g_assert_cmpuint(whpx_mmio_load(0, n, span, ticks * 93 / 100),
++                         ==, WHPX_MMIO_BUSY);
++        g_assert_cmpuint(whpx_mmio_load(0, n, span, ticks * 92 / 100),
++                         <, WHPX_MMIO_BUSY);
++        g_assert_cmpuint(whpx_mmio_load(1000, n, span, 0), ==, 666);
++        g_assert_cmpuint(whpx_mmio_load(750, n, span, ticks * 3 / 2),
++                         ==, 1000);
++        g_assert_cmpuint(whpx_mmio_load(0, n, span, ticks * 3), ==, 2000);
++    }
++    g_assert_cmpuint(whpx_mmio_load(1000, 0, span, 500), ==, 0);
++    g_assert_cmpuint(whpx_mmio_load(1000, 1, 0, 0), ==, 0);
++    g_assert_cmpuint(whpx_mmio_load(1000, 1, -1, 500), ==, 0);
++    g_assert_cmpuint(whpx_mmio_load(1000, 1, 120000001, 500), ==, 0);
++    g_assert_cmpuint(whpx_mmio_load(1000, 1, span, UINT64_MAX), ==, 0);
++}
++
 +static void test_handoff(void)
 +{
 +    g_assert_true(whpx_mmio_can_yield(MEMTX_OK, 0x246, 0));
@@ -2998,7 +3293,7 @@ index 26ac14aba9cbcac53dcd7b6b1f0acc77b70fc4d0..e35b29b3396bc547b175c9f17264daf2
  /*
   * RFLAGS as an Intel host gives them with every exit on a memory access, RF
   * set: the short path takes the instruction, and RF is clear after it. A
-@@ -466,9 +487,178 @@ static void test_doorbell_store(void)
+@@ -466,9 +511,178 @@ static void test_doorbell_store(void)
      g_assert_false(whpx_mmio_address_valid(0xfebf0ffe, ea, ea, 4));
  }
 
@@ -3177,11 +3472,12 @@ index 26ac14aba9cbcac53dcd7b6b1f0acc77b70fc4d0..e35b29b3396bc547b175c9f17264daf2
      g_test_add_func("/whpx-mmio/decode/stores", test_decode_stores);
      g_test_add_func("/whpx-mmio/decode/loads", test_decode_loads);
      g_test_add_func("/whpx-mmio/decode/refused", test_decode_refused);
-@@ -476,6 +666,7 @@ int main(int argc, char **argv)
+@@ -476,6 +690,8 @@ int main(int argc, char **argv)
      g_test_add_func("/whpx-mmio/address-valid", test_address_valid);
      g_test_add_func("/whpx-mmio/read-value", test_read_value);
      g_test_add_func("/whpx-mmio/rflags", test_rflags);
 +    g_test_add_func("/whpx-mmio/handoff", test_handoff);
++    g_test_add_func("/whpx-mmio/load", test_handoff_load);
      g_test_add_func("/whpx-mmio/doorbell-store", test_doorbell_store);
      return g_test_run();
  }
