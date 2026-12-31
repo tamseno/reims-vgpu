@@ -2379,19 +2379,63 @@ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
 	std::vector<std::shared_ptr<void>> uses = enc->takeSurfaceUses();
 	if (gCachedLive.load(std::memory_order_relaxed) == 0)
 		return uses;
+	constexpr size_t kLinearLimit = 16;
 	std::vector<RgfxSurfaceShadow *> named;
 	std::vector<RgfxOpSurfaceUse> ops;
+	// Open-addressed table of 1-based indexes into `named`/`ops`, allocated only once more than
+	// kLinearLimit distinct cached surfaces appear in a single command buffer.
+	std::vector<size_t> buckets;
+	auto hashShadow = [](const RgfxSurfaceShadow *s) -> size_t {
+		uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s));
+		h ^= h >> 16;
+		h *= 0x9e3779b97f4a7c15ull;
+		h ^= h >> 32;
+		return static_cast<size_t>(h);
+	};
+	auto rehash = [&](size_t cap) {
+		buckets.assign(cap, 0);
+		const size_t mask = cap - 1;
+		for (size_t i = 0; i < named.size(); i++) {
+			size_t slot = hashShadow(named[i]) & mask;
+			while (buckets[slot] != 0)
+				slot = (slot + 1) & mask;
+			buckets[slot] = i + 1;
+		}
+	};
 	auto name = [&](const std::shared_ptr<void> &p, bool writes) {
 		auto *s = static_cast<RgfxSurfaceShadow *>(p.get());
 		if (!s->cached)
 			return;
-		auto it = std::find(named.begin(), named.end(), s);
-		if (it != named.end()) {
-			if (writes)
-				ops[it - named.begin()].flags |= RGFX_SURFACE_USE_WRITES;
-			return;
+		size_t insertSlot = 0;
+		if (named.size() < kLinearLimit) {
+			auto it = std::find(named.begin(), named.end(), s);
+			if (it != named.end()) {
+				if (writes)
+					ops[it - named.begin()].flags |= RGFX_SURFACE_USE_WRITES;
+				return;
+			}
+		} else {
+			if (buckets.empty())
+				rehash(64);
+			else if ((named.size() + 1) * 2 > buckets.size())
+				rehash(buckets.size() * 2);
+			const size_t mask = buckets.size() - 1;
+			size_t slot = hashShadow(s) & mask;
+			while (buckets[slot] != 0) {
+				const size_t idx = buckets[slot] - 1;
+				if (named[idx] == s) {
+					if (writes)
+						ops[idx].flags |= RGFX_SURFACE_USE_WRITES;
+					return;
+				}
+				slot = (slot + 1) & mask;
+			}
+			insertSlot = slot;
 		}
+		const size_t idx = named.size();
 		named.push_back(s);
+		if (!buckets.empty())
+			buckets[insertSlot] = idx + 1;
 		RgfxOpSurfaceUse op = {};
 		op.block_offset = s->block.offset;
 		// As the kext left it at the surface's last read-write CPU lock, in any process.

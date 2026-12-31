@@ -571,7 +571,7 @@ void noteReserve();
 void noteReleases();
 void noteZeroing();
 void unwire(void *pages);
-bool soleHolderAlone(IOMemoryDescriptor *md, UInt64 length);
+bool soleHolderAlone(IOMemoryDescriptor *md, UInt64 length, RgfxRunList *collectedOut = nullptr);
 bool pagesWiredAlready(task_t task, const RgfxPagesRange &range, UInt64 page,
                        IODirection direction);
 bool releaseAnswered(OSObject *, UInt64 seqno, UInt32 status);
@@ -928,13 +928,21 @@ void releaseFreedBlocks(thread_call_param_t accelerator, thread_call_param_t)
 					dormantStats.deferredUnattached++;
 					dormantStats.changes++;
 				}
+				const bool hasBlock =
+				    hostPages && rgfxBlockIndex(blockTable, block.offset) >= 0;
 				const bool held =
-				    !hostPages || rgfxBlockSetWired(blockTable, block.offset, hostPages);
+				    !hostPages || rgfxBlockHoldWire(blockTable, block.offset, hostPages);
 				IOLockUnlock(contextLock);
-				if (!held)
-					IOLog("RgfxAccelerator: the deferred block 0x%llx's pages stay wired for "
-					      "good: its block is gone\n",
-					      block.offset);
+				if (hostPages && !held) {
+					if (hasBlock) {
+						hostPages->complete(kIODirectionOutIn);
+						hostPages->release();
+					} else {
+						IOLog("RgfxAccelerator: the deferred block 0x%llx's pages stay wired for "
+						      "good: its block is gone\n",
+						      block.offset);
+					}
+				}
 				release.flags = rgfxSurfaceCacheReleaseFlags(block.offset, surface);
 				surface->release();
 			}
@@ -2109,14 +2117,15 @@ bool writableBlockMeets(const RgfxPageRun *runs, uint32_t count)
 	return false;
 }
 
-// Whether the `length` bytes `md` holds, a sole holder's memory wired for reading (pagesBlock),
-// may take a block marked unchanging: no pages block of writable memory is being made
-// (writableMakes), and no block of the kext's holding a wire for writing covers a page of them
-// (writableBlockMeets). A wire holds no reference to the memory it wires, so the bundle's count
-// leaves these out; a writable wire made from here on is refused the pages, whose mapping's
-// maximum protection holds no write (RgfxPagesBlock.hpp). Their runs are sorted and made apart in
-// memory of their own first; false where it could not be had. The first refusal is logged.
-bool soleHolderAlone(IOMemoryDescriptor *md, UInt64 length)
+void freeRunList(RgfxRunList &list)
+{
+	if (list.runs) {
+		IOFree(list.runs, static_cast<vm_size_t>(list.capacity) * sizeof(RgfxPageRun));
+		list = {nullptr, 0, 0};
+	}
+}
+
+bool collectPagesRuns(IOMemoryDescriptor *md, UInt64 length, RgfxRunList *out)
 {
 	auto segment = [md](uint64_t at, uint64_t *bytes) -> uint64_t {
 		IOByteCount n = 0;
@@ -2124,18 +2133,84 @@ bool soleHolderAlone(IOMemoryDescriptor *md, UInt64 length)
 		*bytes = n;
 		return phys;
 	};
-	const uint32_t count = rgfxPagesRuns(length, segment, nullptr, 0);
-	const vm_size_t listBytes = static_cast<vm_size_t>(count) * sizeof(RgfxPageRun);
-	RgfxPageRun *runs = count ? static_cast<RgfxPageRun *>(IOMalloc(listBytes)) : nullptr;
-	bool alone = runs && rgfxPagesRuns(length, segment, runs, count) == count;
-	if (alone) {
-		const uint32_t apart = rgfxRunsSorted(runs, count);
-		IOLockLock(contextLock);
-		alone = writableMakes == 0 && !writableBlockMeets(runs, apart);
-		IOLockUnlock(contextLock);
+	constexpr uint32_t kInitialCap = 256;
+	const uint64_t pages = length ? (length - 1) / kPage + 1 : 0;
+	const uint32_t initialCap = pages > kInitialCap ? kInitialCap : static_cast<uint32_t>(pages);
+	return rgfxPagesRunsCollect(
+	    length, segment, initialCap,
+	    [](uint64_t bytes) -> void * { return IOMalloc(static_cast<vm_size_t>(bytes)); },
+	    [](void *ptr, uint64_t bytes) { IOFree(ptr, static_cast<vm_size_t>(bytes)); }, out);
+}
+
+// Hands a sole holder's virtual-order runs from pagesBlock to pagesBlockOver without changing
+// RgfxAccelerator.hpp; bounded fixed table under contextLock.
+constexpr uint32_t kPreCollectedSlots = 16;
+struct PreCollectedSlot {
+	const IOMemoryDescriptor *md;
+	RgfxRunList list;
+};
+PreCollectedSlot preCollectedRuns[kPreCollectedSlots] = {};
+
+bool stashPreCollectedRuns(const IOMemoryDescriptor *md, const RgfxRunList &list)
+{
+	bool stored = false;
+	IOLockLock(contextLock);
+	for (uint32_t i = 0; i < kPreCollectedSlots; i++) {
+		if (!preCollectedRuns[i].md) {
+			preCollectedRuns[i] = {md, list};
+			stored = true;
+			break;
+		}
 	}
-	if (runs)
-		IOFree(runs, listBytes);
+	IOLockUnlock(contextLock);
+	return stored;
+}
+
+RgfxRunList takePreCollectedRuns(const IOMemoryDescriptor *md)
+{
+	RgfxRunList list = {nullptr, 0, 0};
+	IOLockLock(contextLock);
+	for (uint32_t i = 0; i < kPreCollectedSlots; i++) {
+		if (preCollectedRuns[i].md == md) {
+			list = preCollectedRuns[i].list;
+			preCollectedRuns[i] = {nullptr, {nullptr, 0, 0}};
+			break;
+		}
+	}
+	IOLockUnlock(contextLock);
+	return list;
+}
+
+// Whether the `length` bytes `md` holds, a sole holder's memory wired for reading (pagesBlock),
+// may take a block marked unchanging: no pages block of writable memory is being made
+// (writableMakes), and no block of the kext's holding a wire for writing covers a page of them
+// (writableBlockMeets). A wire holds no reference to the memory it wires, so the bundle's count
+// leaves these out; a writable wire made from here on is refused the pages, whose mapping's
+// maximum protection holds no write (RgfxPagesBlock.hpp). Runs are collected in one pass in
+// virtual-address order; a temporary copy is sorted and made apart for the overlap check so
+// `collectedOut` stays in virtual-address order for pagesBlockOver. The first refusal is logged.
+bool soleHolderAlone(IOMemoryDescriptor *md, UInt64 length, RgfxRunList *collectedOut)
+{
+	if (collectedOut)
+		*collectedOut = {nullptr, 0, 0};
+	RgfxRunList collected = {nullptr, 0, 0};
+	bool alone = false;
+	if (collectPagesRuns(md, length, &collected)) {
+		const vm_size_t sortedBytes = static_cast<vm_size_t>(collected.count) * sizeof(RgfxPageRun);
+		RgfxPageRun *sorted = static_cast<RgfxPageRun *>(IOMalloc(sortedBytes));
+		if (sorted) {
+			memcpy(sorted, collected.runs, sortedBytes);
+			const uint32_t apart = rgfxRunsSorted(sorted, collected.count);
+			IOLockLock(contextLock);
+			alone = writableMakes == 0 && !writableBlockMeets(sorted, apart);
+			IOLockUnlock(contextLock);
+			IOFree(sorted, sortedBytes);
+		}
+	}
+	if (alone && collectedOut)
+		*collectedOut = collected;
+	else
+		freeRunList(collected);
 	static char refused;
 	if (!alone && rgfxFirstCalls(&refused, 0, 1)) {
 		char name[32] = {};
@@ -3595,11 +3670,14 @@ IOReturn RgfxAccelerator::pagesBlock(RgfxAcceleratorUserClient *client, UInt32 c
 		md->release();
 		return failMake(kIOReturnBadArgument);
 	}
-	if (wiring.soleHolder && !soleHolderAlone(md, range.length)) {
+	RgfxRunList collected = {nullptr, 0, 0};
+	if (wiring.soleHolder && !soleHolderAlone(md, range.length, &collected)) {
 		md->complete(direction);
 		md->release();
 		return kIOReturnNotPermitted;
 	}
+	if (collected.runs && !stashPreCollectedRuns(md, collected))
+		freeRunList(collected);
 	// Only read-only memory outside WindowServer can carry REFUSABLE.
 	// Query the live MMIO register only where this bit can affect the result.
 	const bool server = client->isWindowServer();
@@ -3682,17 +3760,22 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 		*bytes = n;
 		return phys;
 	};
-	// A 64 KiB range can straddle seventeen 4 KiB pages. Keep the runs of this
-	// already wired descriptor for the copy to its block, just until that copy.
-	// Longer or unusually fragmented ranges use the full counting path.
+	// Reuse virtual-order runs already collected by soleHolderAlone (4x -> 1x walk); for ranges
+	// up to 17 pages keep runs on the stack; longer ranges collect in a single pass (2x -> 1x).
 	constexpr uint32_t small = 17;
+	RgfxRunList collected = takePreCollectedRuns(md);
 	RgfxPageRun local[small];
-	const uint32_t listed =
-	    length <= small * 4096ull ? rgfxPagesRuns(length, segment, local, small) : 0;
-	const uint32_t count = listed ? listed : rgfxPagesRuns(length, segment, nullptr, 0);
-	uint64_t firstBytes = 0;
-	const UInt64 first = listed ? local[0].address : segment(0, &firstBytes);
+	uint32_t listed = 0;
+	if (!collected.runs) {
+		if (length <= small * 4096ull)
+			listed = rgfxPagesRuns(length, segment, local, small);
+		if (!listed)
+			collectPagesRuns(md, length, &collected);
+	}
+	const uint32_t count = collected.runs ? collected.count : listed;
+	const UInt64 first = collected.runs ? collected.runs[0].address : (listed ? local[0].address : 0);
 	if (!count) {
+		freeRunList(collected);
 		unwire(wired);
 		if (writableMake) {
 			IOLockLock(contextLock);
@@ -3718,6 +3801,7 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 		writableMakes--;
 	IOLockUnlock(contextLock);
 	if (made != kRgfxBlockOk) {
+		freeRunList(collected);
 		unwire(wired);
 		if (made == kRgfxBlockNoSpace)
 			return kIOReturnNoSpace;
@@ -3728,15 +3812,17 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 	bool written = false;
 	IOMemoryMap *own = nullptr;
 	if (auto *runs = static_cast<RgfxPageRun *>(writeBackSpan(region, at, bytes, &own))) {
-		if (listed) {
-			memcpy(runs, local, listed * sizeof(*runs));
+		if (collected.runs) {
+			memcpy(runs, collected.runs, static_cast<size_t>(count) * sizeof(*runs));
 			written = true;
 		} else {
-			written = rgfxPagesRuns(length, segment, runs, count) == count;
+			memcpy(runs, local, static_cast<size_t>(listed) * sizeof(*runs));
+			written = true;
 		}
 		if (own)
 			own->release();
 	}
+	freeRunList(collected);
 	UInt64 viewAddress = 0;
 	UInt32 status = RGFX_STATUS_OK;
 	IOReturn r = written ? postPages(context, at, bytes, at, length, count, flags, &status,

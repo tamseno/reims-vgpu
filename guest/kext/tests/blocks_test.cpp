@@ -501,6 +501,39 @@ int main()
 		check(!rgfxBlockHoldWire(x.t, held, nullptr), "and no wiring is none to hold");
 	}
 	{
+		// Deferred release retry: letGoBlock attached the first wire before BLOCK_RELEASE, and
+		// releaseFreedBlocks calls rgfxBlockHoldWire again; the second wire must be rejected
+		// (so the caller unwires it) while the first stays attached until release answers OK.
+		Table x;
+		int firstWire = 0, retryWire = 0;
+		uint64_t deferred = 0, missing = 0x999000;
+		check(rgfxBlockAlloc(x.t, a, 1, 0x1000, 0x1000, &deferred) == kRgfxBlockOk &&
+		          rgfxBlockFree(x.t, a, deferred) == kRgfxBlockOk,
+		      "a freed deferred block awaiting BLOCK_RELEASE");
+		RgfxBlock rel = {};
+		check(rgfxBlockNextRelease(x.t, &rel, nullptr), "its release queued");
+		const bool firstHeld = rgfxBlockHoldWire(x.t, deferred, &firstWire);
+		check(firstHeld && x.t.blocks[rgfxBlockIndex(x.t, deferred)].wired == &firstWire,
+		      "first wire attached");
+		const bool retryHasBlock = rgfxBlockIndex(x.t, deferred) >= 0;
+		const bool retryHeld = rgfxBlockHoldWire(x.t, deferred, &retryWire);
+		check(retryHasBlock && !retryHeld &&
+		          x.t.blocks[rgfxBlockIndex(x.t, deferred)].wired == &firstWire,
+		      "retry sees existing block and preserves first wire for caller unwire");
+		check(rgfxBlockIndex(x.t, missing) < 0 && !rgfxBlockHoldWire(x.t, missing, &retryWire),
+		      "missing block fails hold without claiming hasBlock");
+		void *releasedWire = nullptr;
+		rgfxBlockReleased(x.t, deferred, rel.serial, false, &releasedWire);
+		check(releasedWire == nullptr &&
+		          x.t.blocks[rgfxBlockIndex(x.t, deferred)].wired == &firstWire,
+		      "refused release retains first wire");
+		check(rgfxBlockRetryRefused(x.t) == 1 && rgfxBlockNextRelease(x.t, &rel, nullptr),
+		      "refused deferred release re-queued after close");
+		rgfxBlockReleased(x.t, deferred, rel.serial, true, &releasedWire);
+		check(releasedWire == &firstWire && rgfxBlockIndex(x.t, deferred) < 0,
+		      "OK release hands back first wire exactly once");
+	}
+	{
 		// A block kept for good (a close not answered, or a create naming it) is not posted
 		// again by a later close: it is not `refused`.
 		Table x;

@@ -53,6 +53,7 @@
 #import "RgfxUnsupported.h"
 #import "RgfxUploads.h"
 
+#import <objc/runtime.h>
 #include <Block.h>
 #include <algorithm>
 #include <atomic>
@@ -759,9 +760,11 @@ void fillColor(RgfxRenderPassColorAttachment *c, const RgfxPassTextures::Color &
 	c->level = static_cast<uint32_t>(d.level);
 	c->slice = static_cast<uint32_t>(d.slice);
 	c->depth_plane = static_cast<uint32_t>(d.depthPlane);
-	c->resolve_level = static_cast<uint32_t>(d.resolveLevel);
-	c->resolve_slice = static_cast<uint32_t>(d.resolveSlice);
-	c->resolve_depth_plane = static_cast<uint32_t>(d.resolveDepthPlane);
+	if (t.resolve != nil) {
+		c->resolve_level = static_cast<uint32_t>(d.resolveLevel);
+		c->resolve_slice = static_cast<uint32_t>(d.resolveSlice);
+		c->resolve_depth_plane = static_cast<uint32_t>(d.resolveDepthPlane);
+	}
 }
 
 /// Records on `enc` the textures a pass writes, its attachments and their resolve targets: those
@@ -886,12 +889,33 @@ RgfxRenderTargetSize rgfxTargetSize(MTLRenderPassDescriptor *d)
 	return size;
 }
 
+/// Lock-free single-class cache for `respondsToSelector:` so hot pass paths skip the linear
+/// method-list walk while staying exact for private subclasses (`MTLRenderPassDescriptorInternal`)
+/// and test doubles.
+bool rgfxClassRespondsCached(std::atomic<uintptr_t> &cache, __unsafe_unretained id obj, SEL sel)
+{
+	if (obj == nil)
+		return false;
+	const uintptr_t cls = reinterpret_cast<uintptr_t>((__bridge void *)object_getClass(obj));
+	if (__builtin_expect(cls != 0 && (cls & 1u) == 0, 1)) {
+		const uintptr_t cached = cache.load(std::memory_order_relaxed);
+		if (__builtin_expect((cached & ~uintptr_t{1}) == cls, 1))
+			return (cached & 1u) != 0;
+		const bool has = [obj respondsToSelector:sel];
+		cache.store(cls | (has ? 1u : 0u), std::memory_order_relaxed);
+		return has;
+	}
+	return [obj respondsToSelector:sel];
+}
+
 /// Whether pass `d` is in OpenGL's mode, a private property of Metal's (`openGLModeEnabled`) that
 /// the system's OpenGL renderer sets on each of its passes; false where the descriptor lacks it.
 bool openGLPass(MTLRenderPassDescriptor *d)
 {
-	const id<RgfxOpenGLPassDescriptor> spi = (id)d;
-	return [spi respondsToSelector:@selector(openGLModeEnabled)] && [spi openGLModeEnabled];
+	static std::atomic<uintptr_t> cached{0};
+	__unsafe_unretained const id<RgfxOpenGLPassDescriptor> spi = (id)d;
+	return rgfxClassRespondsCached(cached, spi, @selector(openGLModeEnabled)) &&
+	       [spi openGLModeEnabled];
 }
 
 /// Translates pass `d` into the wire's pass descriptor `desc` (its size, depth and stencil) and its
@@ -961,9 +985,11 @@ uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
 		desc->depth.level = static_cast<uint32_t>(dep.level);
 		desc->depth.slice = static_cast<uint32_t>(dep.slice);
 		desc->depth.depth_plane = static_cast<uint32_t>(dep.depthPlane);
-		desc->depth.resolve_level = static_cast<uint32_t>(dep.resolveLevel);
-		desc->depth.resolve_slice = static_cast<uint32_t>(dep.resolveSlice);
-		desc->depth.resolve_depth_plane = static_cast<uint32_t>(dep.resolveDepthPlane);
+		if (textures->depth.resolve != nil) {
+			desc->depth.resolve_level = static_cast<uint32_t>(dep.resolveLevel);
+			desc->depth.resolve_slice = static_cast<uint32_t>(dep.resolveSlice);
+			desc->depth.resolve_depth_plane = static_cast<uint32_t>(dep.resolveDepthPlane);
+		}
 		desc->depth.depth_resolve_filter = static_cast<uint32_t>(dep.depthResolveFilter);
 	}
 
@@ -979,9 +1005,11 @@ uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
 		desc->stencil.level = static_cast<uint32_t>(st.level);
 		desc->stencil.slice = static_cast<uint32_t>(st.slice);
 		desc->stencil.depth_plane = static_cast<uint32_t>(st.depthPlane);
-		desc->stencil.resolve_level = static_cast<uint32_t>(st.resolveLevel);
-		desc->stencil.resolve_slice = static_cast<uint32_t>(st.resolveSlice);
-		desc->stencil.resolve_depth_plane = static_cast<uint32_t>(st.resolveDepthPlane);
+		if (textures->stencil.resolve != nil) {
+			desc->stencil.resolve_level = static_cast<uint32_t>(st.resolveLevel);
+			desc->stencil.resolve_slice = static_cast<uint32_t>(st.resolveSlice);
+			desc->stencil.resolve_depth_plane = static_cast<uint32_t>(st.resolveDepthPlane);
+		}
 		desc->stencil.stencil_resolve_filter = static_cast<uint32_t>(st.stencilResolveFilter);
 		desc->stencil.clear_stencil = static_cast<uint32_t>(st.clearStencil);
 	}
@@ -5810,7 +5838,9 @@ static constexpr uint64_t kCutLook = 8 * 1024;
 	self = [super initWithEncoder:enc device:device];
 	if (self) {
 		_emitEnd = emitEnd;
-		_meshes = [(id)device respondsToSelector:@selector(rgfxMakesMeshPipelines)] &&
+		static std::atomic<uintptr_t> sMeshDeviceCache{0};
+		const SEL meshSel = @selector(rgfxMakesMeshPipelines);
+		_meshes = rgfxClassRespondsCached(sMeshDeviceCache, (id)device, meshSel) &&
 		          [(id<RgfxMeshPipelineDevice>)device rgfxMakesMeshPipelines];
 		_restartIndex = kRgfxRestartAtAllOnes;
 		_cutAt = UINT64_MAX;
@@ -5844,7 +5874,7 @@ RGFX_ANSWERS(RgfxEncoder *, rgfxSegment, _segment.get())
 	_objectSurfaces.clear();
 	_meshSurfaces.clear();
 	// What is left of its run of the inline bytes' chunk, for the buffer's next encoder.
-	if (_uploads != nullptr)
+	if (_uploads != nullptr && _uploadCursor.bytes != nullptr)
 		_uploads->release(_uploadCursor);
 	// Last: the buffer may go with it, and its RgfxEncoder with it.
 	[self rgfxHoldCommandBuffer:nil];
@@ -7107,7 +7137,7 @@ RGFX_ANSWERS(MTLDispatchType, dispatchType, _dispatchType)
 	_enc->endEncoder();
 	_surfaces.clear();
 	// What is left of its run of the inline bytes' chunk, for the buffer's next encoder.
-	if (_uploads != nullptr)
+	if (_uploads != nullptr && _uploadCursor.bytes != nullptr)
 		_uploads->release(_uploadCursor);
 	// Last: the buffer may go with it, and its RgfxEncoder with it.
 	[self rgfxHoldCommandBuffer:nil];

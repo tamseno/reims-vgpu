@@ -51,10 +51,10 @@
 //
 // The range a call names is rounded out to whole pages, as the wiring takes them; the device's
 // view starts at the first page, so a buffer over the call's first byte lies at its offset in that
-// page (rgfxPagesRange). Its runs are counted in one pass over the wired range's physical
-// segments, then written in a second straight into the block, through the kernel's mapping of it,
-// so no scratch copy of them is made however large the range (rgfxPagesRuns): the wiring holds the
-// pages, so both passes see the same segments.
+// page (rgfxPagesRange). Its runs are collected in one pass over the wired range's physical
+// segments (rgfxPagesRunsCollect, or rgfxPagesRuns into a small stack buffer for <= 17 pages), and
+// written straight into the block through the kernel's mapping of it: the wiring holds the pages,
+// so the collected runs stay valid until copied.
 //
 // Header-only and free of the kernel's headers, so its native test (tests/pages_block_test.cpp)
 // builds it as the kext does.
@@ -227,6 +227,82 @@ inline uint32_t rgfxPagesRuns(uint64_t length, Segment segment, RgfxPageRun *run
 	if (count && runs)
 		runs[count - 1] = last;
 	return count;
+}
+
+// A growable list of runs collected in one pass (rgfxPagesRunsCollect): `runs` holds `count`
+// entries out of `capacity` allocated slots (capacity * sizeof(RgfxPageRun) bytes).
+struct RgfxRunList {
+	RgfxPageRun *runs;
+	uint32_t count;
+	uint32_t capacity;
+};
+
+// Collects the runs of a wired range of `length` bytes in a single pass over `segment(at, &bytes)`,
+// using caller-supplied `alloc(bytes)` and `freeFn(ptr, bytes)` callbacks (header-only, no kernel
+// headers). On success, returns true with `out->runs != nullptr` and `out->count >= 1` in
+// virtual-address order; the caller frees `out->runs` with `out->capacity * sizeof(RgfxPageRun)`.
+// On failure (empty range, missing segment, overflow, or allocation failure), frees any partial
+// buffer, resets `*out` to empty, and returns false.
+template <typename Segment, typename Alloc, typename Free>
+inline bool rgfxPagesRunsCollect(uint64_t length, Segment segment, uint32_t initialCap,
+                                 Alloc alloc, Free freeFn, RgfxRunList *out)
+{
+	*out = {nullptr, 0, 0};
+	if (length == 0)
+		return false;
+	uint32_t capacity = initialCap ? initialCap : 1;
+	if (static_cast<uint64_t>(capacity) > UINT64_MAX / sizeof(RgfxPageRun))
+		return false;
+	RgfxPageRun *buf =
+	    static_cast<RgfxPageRun *>(alloc(static_cast<uint64_t>(capacity) * sizeof(RgfxPageRun)));
+	if (!buf)
+		return false;
+	auto fail = [&]() {
+		freeFn(buf, static_cast<uint64_t>(capacity) * sizeof(RgfxPageRun));
+		*out = {nullptr, 0, 0};
+		return false;
+	};
+	uint32_t count = 0;
+	RgfxPageRun last = {0, 0};
+	for (uint64_t at = 0; at < length;) {
+		uint64_t bytes = 0;
+		const uint64_t phys = segment(at, &bytes);
+		if (phys == 0 || bytes == 0)
+			return fail();
+		if (bytes > length - at)
+			bytes = length - at;
+		if (count && last.length <= UINT64_MAX - last.address &&
+		    last.address + last.length == phys) {
+			last.length += bytes;
+		} else {
+			if (count)
+				buf[count - 1] = last;
+			if (count == UINT32_MAX)
+				return fail();
+			if (count == capacity) {
+				const uint32_t newCap = capacity > UINT32_MAX / 2 ? UINT32_MAX : capacity * 2;
+				if (static_cast<uint64_t>(newCap) > UINT64_MAX / sizeof(RgfxPageRun))
+					return fail();
+				RgfxPageRun *grown = static_cast<RgfxPageRun *>(
+				    alloc(static_cast<uint64_t>(newCap) * sizeof(RgfxPageRun)));
+				if (!grown)
+					return fail();
+				for (uint32_t i = 0; i < count; i++)
+					grown[i] = buf[i];
+				freeFn(buf, static_cast<uint64_t>(capacity) * sizeof(RgfxPageRun));
+				buf = grown;
+				capacity = newCap;
+			}
+			count++;
+			last = {phys, bytes};
+		}
+		at += bytes;
+	}
+	if (count == 0)
+		return fail();
+	buf[count - 1] = last;
+	*out = {buf, count, capacity};
+	return true;
 }
 
 // The `count` runs at `runs` sorted by address, and those that meet or overlap made one: how many

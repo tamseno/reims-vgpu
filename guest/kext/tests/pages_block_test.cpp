@@ -9,6 +9,7 @@
 #include "check.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace {
@@ -311,6 +312,99 @@ int main()
 	      "fewer bytes than a COMPLETE: no answer");
 	check(sizeof(RgfxComplete) == 24 && sizeof(RgfxPagesAnswer) == 32,
 	      "a COMPLETE of 24 bytes, a pages answer of 32");
+
+	// Single-pass collector (rgfxPagesRunsCollect): walks each page once, grows across multiple
+	// doublings, matches rgfxPagesRuns in virtual-address order, and keeps alloc/free balanced on
+	// success, missing segment, empty range, and allocation failure.
+	{
+		struct TrackedAlloc {
+			uint64_t live = 0;
+			uint64_t allocs = 0;
+			uint64_t frees = 0;
+			uint64_t failAfter = UINT64_MAX;
+		};
+		TrackedAlloc mem;
+		auto allocFn = [&](uint64_t bytes) -> void * {
+			if (mem.allocs >= mem.failAfter)
+				return nullptr;
+			void *p = std::malloc(static_cast<size_t>(bytes));
+			if (p) {
+				mem.live += bytes;
+				mem.allocs++;
+			}
+			return p;
+		};
+		auto freeFn = [&](void *ptr, uint64_t bytes) {
+			std::free(ptr);
+			mem.live -= bytes;
+			mem.frees++;
+		};
+		struct CountingPages {
+			std::vector<uint64_t> pages;
+			uint64_t *calls = nullptr;
+			uint64_t operator()(uint64_t at, uint64_t *bytes) const
+			{
+				if (calls)
+					(*calls)++;
+				const uint64_t i = at / kPage;
+				if (i >= pages.size() || pages[i] == 0) {
+					*bytes = 0;
+					return 0;
+				}
+				*bytes = kPage - at % kPage;
+				return pages[i] + at % kPage;
+			}
+		};
+		uint64_t calls = 0;
+		CountingPages many = {{}, &calls};
+		for (uint64_t i = 0; i < 100; i++)
+			many.pages.push_back((200 - i) * 0x2000);
+		RgfxRunList list = {};
+		check(rgfxPagesRunsCollect(100 * kPage, many, 2, allocFn, freeFn, &list),
+		      "single-pass collector grows across doublings");
+		check(calls == 100 && list.count == 100 && list.capacity >= 100,
+		      "walks each page exactly once");
+		bool orderOk = true;
+		for (uint32_t i = 0; i < 100; i++)
+			orderOk = orderOk && list.runs[i].address == (200 - i) * 0x2000 &&
+			          list.runs[i].length == kPage;
+		check(orderOk, "preserves virtual-address order");
+		freeFn(list.runs, static_cast<uint64_t>(list.capacity) * sizeof(RgfxPageRun));
+		check(mem.live == 0 && mem.allocs == mem.frees, "alloc/free balanced on success");
+
+		// Contiguous merge across all pages into one run.
+		many.pages = {0x50'000, 0x51'000, 0x52'000, 0x80'000};
+		calls = 0;
+		check(rgfxPagesRunsCollect(4 * kPage, many, 1, allocFn, freeFn, &list) &&
+		          calls == 4 && list.count == 2 && list.runs[0].address == 0x50'000 &&
+		          list.runs[0].length == 3 * kPage && list.runs[1].address == 0x80'000 &&
+		          list.runs[1].length == kPage,
+		      "merges contiguous runs in one pass");
+		freeFn(list.runs, static_cast<uint64_t>(list.capacity) * sizeof(RgfxPageRun));
+		check(mem.live == 0, "alloc/free balanced after merge");
+
+		// Missing segment midway frees partial allocation cleanly.
+		many.pages = {0x10'000, 0x30'000, 0};
+		check(!rgfxPagesRunsCollect(3 * kPage, many, 1, allocFn, freeFn, &list) &&
+		          list.runs == nullptr && list.count == 0 && mem.live == 0,
+		      "missing segment frees partial buffer");
+
+		// Empty range allocates nothing.
+		const uint64_t beforeEmpty = mem.allocs;
+		check(!rgfxPagesRunsCollect(0, many, 4, allocFn, freeFn, &list) &&
+		          mem.allocs == beforeEmpty && mem.live == 0,
+		      "empty range allocates nothing");
+
+		// Allocation failure during growth frees previous buffer cleanly.
+		many.pages.clear();
+		for (uint64_t i = 0; i < 8; i++)
+			many.pages.push_back((10 + i) * 0x2000);
+		mem.failAfter = mem.allocs + 1;
+		check(!rgfxPagesRunsCollect(8 * kPage, many, 2, allocFn, freeFn, &list) &&
+		          list.runs == nullptr && list.count == 0 && mem.live == 0 &&
+		          mem.allocs == mem.frees,
+		      "growth allocation failure frees prior buffer");
+	}
 
 	std::printf("pages_block_test: OK (%d checks)\n", checks);
 	return 0;
