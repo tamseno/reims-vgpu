@@ -2942,7 +2942,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         // chunks, one a thread, where work its queue committed before is not yet complete
         // ([`DEALT_BEHIND_WORK`]). Short, pass-dense streams may use one chunk per
         // thread instead. A stream its take ruled out is not read for cuts.
-        let cuts = (split.as_mut().filter(|_| deal_passes != 0))
+        let cuts = split
+            .as_mut()
+            .filter(|s| deal_passes != 0 && s.rate.try_helpers(s.since))
             .map(|s| {
                 let room = TAKE_IN_FLIGHT_MAX.saturating_sub(s.in_flight.load(Ordering::Acquire));
                 let width = if dense_passes(ops.len(), deal_passes) {
@@ -4343,9 +4345,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         // End the helper before accounting for the walk, also on an unwind through deal_here.
         drop(walking);
         let s = &deal.stats;
+        let ended = clock.now_mono();
         // Every chunk walked in its deal: what its queue's next buffer is cut by.
         if let Some(split) = split.as_ref().filter(|_| deal.next == n) {
             split.rate.dealt(ops.len(), s.walk_here + s.walk_helper);
+            split.rate.waited_for_helpers(ended, s.walk_here, s.waited);
         }
         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
         let bytes = |theirs: bool| -> u64 {
@@ -4370,7 +4374,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 ns(s.walk_helper),
                 ns(s.waited),
                 s.waits,
-                ns(clock.now_mono().saturating_duration_since(handed)),
+                ns(ended.saturating_duration_since(handed)),
             ],
         );
         walked

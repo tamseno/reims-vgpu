@@ -791,6 +791,8 @@ impl Progress {
 pub(crate) struct QueueRate {
     /// GPU time to walk time, its `f64`'s bits; 0 before the first.
     gpu: AtomicU64,
+    /// Earliest time to try helpers again on this queue. Zero before a slow handoff.
+    retry_helpers: AtomicU64,
     /// The nanoseconds a thread walked a MiB of ops in; 0 before the first.
     walk: AtomicU64,
     /// The GPU time a thread of the device's dispatches, whatever queue ran them.
@@ -834,6 +836,25 @@ impl QueueRate {
         if let Some(ns) = (walk.as_nanos() << 20).checked_div(bytes as u128) {
             let ns = u64::try_from(ns).unwrap_or(u64::MAX);
             self.walk.store(ns, Ordering::Relaxed);
+        }
+    }
+
+    /// Use the ordinary single-thread walk while an extra handoff is expensive.
+    /// This only changes where future work is recorded. The parts, waits, and
+    /// completion records of buffers already handed out stay with their owners.
+    pub(crate) fn try_helpers(&self, now: MonoTime) -> bool {
+        now.as_nanos() >= self.retry_helpers.load(Ordering::Relaxed)
+    }
+
+    /// A short local walk followed by a long wait for helpers can turn each
+    /// chunk into another scheduling delay when the host is saturated. Try
+    /// again after a bounded multiple of the wait. Idle queues recover without
+    /// a counter to drain. No other state is published with this estimate.
+    pub(crate) fn waited_for_helpers(&self, now: MonoTime, local: Duration, waited: Duration) {
+        if waited >= PART_WALK_MOST && waited > local {
+            let delay = waited.saturating_mul(16).min(Duration::from_millis(128));
+            self.retry_helpers
+                .fetch_max(now.saturating_add(delay).as_nanos(), Ordering::Relaxed);
         }
     }
 
@@ -1269,6 +1290,39 @@ mod tests {
 
     /// When the tests' parts are committed, and when they wait, unless they say otherwise.
     const AT: MonoTime = MonoTime::from_nanos(1_000_000_000);
+
+    #[test]
+    fn a_slow_helper_defers_deals_only_on_its_own_queue() {
+        let a = QueueRate::default();
+        let b = QueueRate::default();
+        let short = Duration::from_micros(90);
+        let wait = Duration::from_millis(2);
+        assert!(a.try_helpers(AT));
+        a.waited_for_helpers(AT, short, wait - Duration::from_nanos(1));
+        a.waited_for_helpers(AT, wait, wait);
+        assert!(a.try_helpers(AT));
+
+        a.waited_for_helpers(AT, short, wait);
+        assert!(!a.try_helpers(AT));
+        assert!(b.try_helpers(AT));
+        assert!(!a.try_helpers(AT.saturating_add(Duration::from_millis(31))));
+        assert!(a.try_helpers(AT.saturating_add(Duration::from_millis(32))));
+    }
+
+    #[test]
+    fn helper_retry_is_bounded_and_a_late_sample_cannot_shorten_it() {
+        let queue = QueueRate::default();
+        let later = AT.saturating_add(Duration::from_millis(1));
+        queue.waited_for_helpers(later, Duration::ZERO, Duration::MAX);
+        queue.waited_for_helpers(AT, Duration::ZERO, Duration::from_millis(2));
+        assert!(!queue.try_helpers(later.saturating_add(Duration::from_millis(127))));
+        assert!(queue.try_helpers(later.saturating_add(Duration::from_millis(128))));
+
+        let end = MonoTime::from_nanos(u64::MAX - 1);
+        queue.waited_for_helpers(end, Duration::ZERO, Duration::from_millis(10));
+        assert!(!queue.try_helpers(end));
+        assert!(queue.try_helpers(MonoTime::from_nanos(u64::MAX)));
+    }
 
     /// A part estimated by its walk alone.
     fn by_walk(walk: Duration) -> Part {
