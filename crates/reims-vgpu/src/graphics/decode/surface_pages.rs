@@ -3362,16 +3362,18 @@ const RUNS_READ_AGAIN: u64 = 1 << 20;
 /// commits take back what the mapping cost: **measured** 2026-12-27 on a Radeon 780M, of single 4 KiB
 /// pages, 5 us a commit either way for 64 KiB, 24 against 29 us for 1 MiB, whose mapping took 130
 /// us, and 1.0 against 2.2 ms for 16 MiB, whose mapping took 1.9 ms.
-/// Windows must split a placeholder and map and later unmap a section per piece. For runs
-/// averaging at least four guest pages, take the copy from RAM directly there. Keep the
-/// mapping for scattered single pages and preserve its refusal of physical address zero.
+/// Windows must split a placeholder and map and later unmap a section per piece. Read
+/// directly from long runs there, and cap the number of sections made for short runs at
+/// the page count of a short copy. A 4,557-piece read-only view held up the guest for
+/// 23 ms on Windows. The copy still reads the pages anew at each use.
 fn copied_from_runs(access: PagesAccess, length: u64, runs: &[(u64, u64)]) -> bool {
     match access {
         PagesAccess::Writable => false,
         PagesAccess::ReadOnly => {
             length <= RUNS_READ_AGAIN
                 || (cfg!(windows)
-                    && runs.len().to_u64() <= length / (4 * GUEST_PAGE)
+                    && (runs.len().to_u64() <= length / (4 * GUEST_PAGE)
+                        || runs.len().to_u64() > RUNS_READ_AGAIN / GUEST_PAGE)
                     && runs.iter().all(|&(address, _)| address != 0)
                     // A failed run import could consume the saved address before the mapped retry.
                     && reims_vgpu_vulkan::core::platform::made_again::import_asked().is_none())
@@ -8905,11 +8907,10 @@ pub(in crate::graphics) mod tests {
         drop(platform);
     }
 
-    /// The platform's copy of a read-only block's pages is made of their runs, with nothing mapped,
-    /// where it reads them once, however long the block, or where the block is short. Long
-    /// views made of isolated pages keep one mapping for every subsequent read.
+    /// Where Windows would need a section per isolated page, crossing the short-copy
+    /// limit still reads from the runs. Other hosts keep the mapping for repeated reads.
     #[test]
-    fn a_long_read_only_view_of_single_pages_is_mapped() {
+    fn the_cost_of_mapping_single_pages_decides_where_a_long_copy_reads() {
         let from_runs = |access| {
             [RUNS_READ_AGAIN, RUNS_READ_AGAIN + GUEST_PAGE].map(|length| {
                 let runs: Vec<_> = (1..=length / GUEST_PAGE)
@@ -8918,7 +8919,7 @@ pub(in crate::graphics) mod tests {
                 copied_from_runs(access, length, &runs)
             })
         };
-        assert_eq!(from_runs(PagesAccess::ReadOnly), [true, false]);
+        assert_eq!(from_runs(PagesAccess::ReadOnly), [true, cfg!(windows)]);
         assert_eq!(from_runs(PagesAccess::Writable), [false, false]);
         for copy_on_write in [false, true] {
             assert_eq!(
@@ -8928,35 +8929,44 @@ pub(in crate::graphics) mod tests {
         }
     }
 
-    /// A read-only block of long runs takes no extra mapping on Windows. The same run list
-    /// cannot change the choice for writable pages or bypass the mapping's address check.
+    /// Both long runs and many short runs can supply a Windows copy. Neither can
+    /// change the choice for writable pages, replay, or the refusal at address zero.
     #[test]
     fn long_read_only_runs_can_supply_the_copy_directly() {
-        let len = 4 * RUNS_READ_AGAIN;
-        let mut runs: Vec<_> = (1..=len / (4 * GUEST_PAGE))
-            .map(|i| (8 * i * GUEST_PAGE, 4 * GUEST_PAGE))
-            .collect();
-        assert_eq!(
-            copied_from_runs(PagesAccess::ReadOnly, len, &runs),
-            cfg!(windows)
-        );
-        assert!(!copied_from_runs(PagesAccess::Writable, len, &runs));
-        use reims_vgpu_vulkan::core::platform::made_again::{self, ImportCapture, Number};
-        let saved = ImportCapture {
-            imported: false,
-            alloc_len: len,
-            offset: 0,
-            len,
-            gpu_address: 0x6_0000_0000,
-            opaque_buffer_address: 1,
-            opaque_memory_address: 2,
-        };
-        made_again::with(Some(Number::Import(saved)), || {
+        let limit = RUNS_READ_AGAIN / GUEST_PAGE;
+        for (count, pages) in [(limit, 4), (limit + 1, 2)] {
+            let stride = pages * GUEST_PAGE;
+            let len = count * stride;
+            let mut runs: Vec<_> = (1..=count).map(|i| (2 * i * stride, stride)).collect();
+            if pages == 2 {
+                assert!(!copied_from_runs(
+                    PagesAccess::ReadOnly,
+                    len - stride,
+                    &runs[1..]
+                ));
+            }
+            assert_eq!(
+                copied_from_runs(PagesAccess::ReadOnly, len, &runs),
+                cfg!(windows)
+            );
+            assert!(!copied_from_runs(PagesAccess::Writable, len, &runs));
+            use reims_vgpu_vulkan::core::platform::made_again::{self, ImportCapture, Number};
+            let saved = ImportCapture {
+                imported: false,
+                alloc_len: len,
+                offset: 0,
+                len,
+                gpu_address: 0x6_0000_0000,
+                opaque_buffer_address: 1,
+                opaque_memory_address: 2,
+            };
+            made_again::with(Some(Number::Import(saved)), || {
+                assert!(!copied_from_runs(PagesAccess::ReadOnly, len, &runs));
+                assert_eq!(made_again::import_asked(), Some(saved));
+            });
+            runs[1].0 = 0;
             assert!(!copied_from_runs(PagesAccess::ReadOnly, len, &runs));
-            assert_eq!(made_again::import_asked(), Some(saved));
-        });
-        runs[1].0 = 0;
-        assert!(!copied_from_runs(PagesAccess::ReadOnly, len, &runs));
+        }
     }
 
     /// On the rt platform, multi-run read-only and unchanging pages blocks are imported directly
@@ -8966,6 +8976,17 @@ pub(in crate::graphics) mod tests {
     /// runs.
     #[test]
     fn on_vulkan_scattered_read_only_and_unchanging_views_skip_remapping() {
+        check_scattered_pages(3);
+    }
+
+    /// A fragmented copy just above 1 MiB must still see later CPU writes.
+    #[cfg(windows)]
+    #[test]
+    fn on_vulkan_a_large_fragmented_windows_view_reads_live_pages() {
+        check_scattered_pages(RUNS_READ_AGAIN / GUEST_PAGE + 1);
+    }
+
+    fn check_scattered_pages(count: u64) {
         use reims_vgpu_graphics::wire::{RgfxBufferOverPages, RgfxPageRun, RgfxSurfacePages};
         use reims_vgpu_vulkan::RtPlatform;
         use reims_vgpu_vulkan::answer::counted;
@@ -8976,32 +8997,29 @@ pub(in crate::graphics) mod tests {
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
         use reims_vgpu_vulkan::rt_platform::IMPORTS_SCATTERED;
 
-        let (platform, device, ram, lease, mut dec, page) = rt_pages_rig(8);
+        assert!(count >= 3 && count % 2 == 1);
+        let (platform, device, ram, lease, mut dec, page) = rt_pages_rig(2 * count);
         let queue = device.new_command_queue().expect("a queue");
+        let physical = |i| 2 * ((i + count - 1) % count) + 1;
         let fill_page = |idx: u64, byte: u8| {
-            let at = ram.at.wrapping_add((idx * page).to_usize());
-            // SAFETY: within `ram`'s 8 pages.
+            let at = ram.at.wrapping_add((physical(idx) * page).to_usize());
+            // SAFETY: physical returns a page below 2 * count.
             unsafe { std::ptr::write_bytes(at, byte, page.to_usize()) };
         };
-        fill_page(5, 0xaa);
-        fill_page(1, 0xbb);
-        fill_page(3, 0xcc);
+        fill_page(0, 0xaa);
+        fill_page(count / 2, 0xbb);
+        fill_page(count - 1, 0xcc);
 
-        let runs = [
-            RgfxPageRun {
-                address: super::guest_ram::RAM + 5 * page,
+        let runs: Vec<_> = (0..count)
+            .map(|i| RgfxPageRun {
+                address: super::guest_ram::RAM + physical(i) * page,
                 length: page,
-            },
-            RgfxPageRun {
-                address: super::guest_ram::RAM + page,
-                length: page,
-            },
-            RgfxPageRun {
-                address: super::guest_ram::RAM + 3 * page,
-                length: page,
-            },
-        ];
-        let total = 3 * page;
+            })
+            .collect();
+        let total = count * page;
+        let block_size =
+            0x1000 + (std::mem::size_of_val(&runs[..]).to_u64()).next_multiple_of(0x1000);
+        assert!(block_size <= 0x8000);
 
         let read_gpu = |buf: &<RtPlatform as Platform>::Buffer| -> Vec<u8> {
             let out = device.new_buffer_of_length(total, 0).expect("out");
@@ -9023,7 +9041,9 @@ pub(in crate::graphics) mod tests {
             let slice = unsafe {
                 std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), total.to_usize())
             };
-            [0, 1, 2].map(|i| slice[i * page.to_usize()]).to_vec()
+            [0, count / 2, count - 1]
+                .map(|i| slice[(i * page).to_usize()])
+                .to_vec()
         };
 
         // 1. Multi-run ReadOnly pages block: zero-remap scattered view + live CPU updates.
@@ -9032,9 +9052,9 @@ pub(in crate::graphics) mod tests {
         let m1 = RgfxSurfacePages {
             header: header(RGFX_CMD_SURFACE_PAGES),
             context: 0,
-            run_count: 3,
+            run_count: u32::try_from(count).unwrap(),
             block_offset: b1,
-            block_size: 0x2000,
+            block_size,
             runs_offset: b1 + 0x1000,
             length: total,
         };
@@ -9067,7 +9087,7 @@ pub(in crate::graphics) mod tests {
             obj_id: 101,
             gpu_address: at1,
             block_offset: b1,
-            block_size: 0x2000,
+            block_size,
             offset: 0,
             length: total,
             options: READ_ONLY_OPTION,
@@ -9082,7 +9102,7 @@ pub(in crate::graphics) mod tests {
         assert_eq!(buf1.gpu_address(), at1);
         assert_eq!(read_gpu(&buf1), vec![0xaa, 0xbb, 0xcc]);
 
-        fill_page(1, 0xdd);
+        fill_page(count / 2, 0xdd);
         assert_eq!(read_gpu(&buf1), vec![0xaa, 0xdd, 0xcc]);
         drop(buf1);
 
@@ -9103,7 +9123,7 @@ pub(in crate::graphics) mod tests {
         dec.end_message();
         assert_ne!(buf.gpu_address(), at1);
         assert_eq!(read_gpu(&buf), vec![0xaa, 0xdd, 0xcc]);
-        fill_page(1, 0xee);
+        fill_page(count / 2, 0xee);
         assert_eq!(
             read_gpu(&buf),
             vec![0xaa, 0xee, 0xcc],
@@ -9141,9 +9161,9 @@ pub(in crate::graphics) mod tests {
         dec.flush_surfaces();
 
         // Refill guest RAM pages and recreate an Unchanging block over the same runs.
-        fill_page(5, 0x12);
-        fill_page(1, 0x34);
-        fill_page(3, 0x56);
+        fill_page(0, 0x12);
+        fill_page(count / 2, 0x34);
+        fill_page(count - 1, 0x56);
         let b3 = BLOCK + 0x18000;
         let m3 = RgfxSurfacePages {
             block_offset: b3,
@@ -9169,7 +9189,7 @@ pub(in crate::graphics) mod tests {
             obj_id: 103,
             gpu_address: at3,
             block_offset: b3,
-            block_size: 0x2000,
+            block_size,
             offset: 0,
             length: total,
             options: READ_ONLY_OPTION,
