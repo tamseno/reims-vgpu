@@ -2473,12 +2473,17 @@ impl<P: Platform> SurfaceViews<P> {
         Some(view)
     }
 
-    /// A read-only copy larger than a Shared unit takes its own Vulkan allocation. On a
-    /// miss, return an idle copy of the same length to the allocator before asking for a new
-    /// one. The cache retains the mapping. A new import reads its own pages and gets its own
-    /// address. A hit on the same pages, a live alias or a block awaiting its view must keep
-    /// its import. The runtime decides when a returned allocation can be reused.
+    /// A read-only copy larger than a Shared unit takes its own Vulkan allocation. Retain up to
+    /// two recently freed idle copies within a bounded 64 MiB cap (further bounded by
+    /// `self.bounds.bytes`) so alternating assets reuse cached imports instead of thrashing;
+    /// once past either cap, return the oldest idle copy (preferring the same length) to the
+    /// allocator before asking for a new one. All retained copies stay in `self.cache`, so
+    /// `reset()`, `copy_room::Unheld::let_go()`, and cache bounds release them immediately.
+    /// A hit on the same pages, a live alias or a block awaiting its view must keep its import.
+    /// The runtime decides when a returned allocation can be reused.
     fn return_idle_copy(views: &ViewsLock<P>, access: PagesAccess, length: u64) {
+        const LONG_COPIES_KEPT: usize = 2;
+        const LONG_COPIES_MAX_BYTES: u64 = 64 << 20;
         if !cfg!(windows)
             || access != PagesAccess::ReadOnly
             || length <= copy_room::LEAST
@@ -2487,19 +2492,40 @@ impl<P: Platform> SurfaceViews<P> {
             return;
         }
         let mut v = views.lock();
-        let oldest = v.cache.imported().rev().find_map(|(turn, c)| {
-            (c.known
+        let byte_cap = LONG_COPIES_MAX_BYTES.min(v.bounds.bytes);
+        let mut idle_long_count = 0usize;
+        let mut idle_long_bytes = 0u64;
+        let mut oldest_same_len = None;
+        let mut oldest_any_long = None;
+        for (turn, c) in v.cache.imported().rev() {
+            let len = c.view.length();
+            if !(c.known
                 && c.access == access
-                && c.view.length() == length
+                && len > copy_room::LEAST
                 && c.idle()
                 && !v.held_known(&c.view)
                 && !v
                     .private
                     .values()
                     .any(|p| p.view.is_none() && p.access == access && p.runs == c.runs))
-            .then_some(turn)
-        });
-        let Some(import) = oldest.and_then(|turn| v.cache.drop_import(turn)) else {
+            {
+                continue;
+            }
+            idle_long_count += 1;
+            idle_long_bytes = idle_long_bytes.saturating_add(len);
+            if oldest_any_long.is_none() {
+                oldest_any_long = Some(turn);
+            }
+            if len == length && oldest_same_len.is_none() {
+                oldest_same_len = Some(turn);
+            }
+        }
+        let over_bytes = idle_long_bytes.saturating_add(length) > byte_cap;
+        if idle_long_count < LONG_COPIES_KEPT && !over_bytes {
+            return;
+        }
+        let candidate = oldest_same_len.or(oldest_any_long);
+        let Some(import) = candidate.and_then(|turn| v.cache.drop_import(turn)) else {
             return;
         };
         v.counts.imports_dropped += 1;
@@ -3390,17 +3416,28 @@ fn resolve_host_runs<P: Platform>(
     memory: &MemoryMap<P>,
     key: &[(u64, u64)],
 ) -> Option<Vec<(HostPtr, u64)>> {
+    let ranges = memory.ranges();
     let mut out: Vec<(HostPtr, u64)> = Vec::with_capacity(key.len());
     // Adjacent numeric addresses in different host mappings need not belong to one allocation.
     let mut previous = None;
+    let mut last_idx: Option<usize> = None;
     for &(address, length) in key {
         let end = address.checked_add(length)?;
         let mut at = address;
         while at < end {
-            let range = memory
-                .ranges()
-                .iter()
-                .find(|r| at >= r.physical_address && at < r.physical_end)?;
+            let idx = last_idx
+                .filter(|&i| {
+                    ranges
+                        .get(i)
+                        .is_some_and(|r| at >= r.physical_address && at < r.physical_end)
+                })
+                .or_else(|| {
+                    ranges
+                        .iter()
+                        .position(|r| at >= r.physical_address && at < r.physical_end)
+                })?;
+            let range = ranges.get(idx)?;
+            last_idx = Some(idx);
             let step = (range.physical_end.min(end)) - at;
             let host = memory.virtual_address_for_physical(at, step);
             if host.is_null() {
@@ -8028,6 +8065,74 @@ pub(in crate::graphics) mod tests {
         assert_eq!(make(&mut r, 5, 1), b, "newer import stayed");
         assert_ne!(make(&mut r, 6, 0), a, "same mapping, fresh import");
         assert_eq!(r.dec.views_of_surfaces().counts().imports_again, 1);
+    }
+
+    /// Up to two idle long read-only copies are retained inside the cache (within the byte cap)
+    /// so alternating misses reuse their imports; a third miss evicts the oldest, lowering the
+    /// cache byte bound returns the idle copy on the next miss, and both `copy_room::Unheld`
+    /// reclaim and `reset()` release retained copies immediately.
+    #[test]
+    fn long_read_only_copies_stay_bounded_and_release_on_budget_room_and_reset() {
+        use copy_room::Unheld as _;
+        if !cfg!(windows) {
+            return;
+        }
+        let page = FakePlatform::new().vm().page_size();
+        let length = copy_room::LEAST + page;
+        let count = length / page;
+        let mut r = rig(4 * count);
+        let log: Arc<Mutex<KnownLog>> = Arc::default();
+        r.dec.set_view_imports(logged_imports(&log, 0x2000_0000));
+        let flags = RGFX_SURFACE_PAGES_PRIVATE | RGFX_SURFACE_PAGES_READ_ONLY;
+        let block = |i: u64| BLOCK + i * 0x8000;
+        let make = |r: &mut Rig, i, index: u64| {
+            assert_eq!(
+                r.pages_flagged(block(i), 0, &[(index * count, count)], length, flags),
+                RGFX_STATUS_OK
+            );
+            let address = r.dec.pages_address(&r.device, block(i));
+            assert_ne!(address, 0);
+            address
+        };
+        let release = |r: &Rig, i| {
+            r.dec
+                .block_released(&r.device, block(i), 0, || (), Box::new(|| ()), no_raise());
+            r.dec.flush_surfaces();
+        };
+
+        let a = make(&mut r, 0, 0);
+        release(&r, 0);
+        let b = make(&mut r, 1, 1);
+        assert!(log.lock().1.is_empty(), "first idle copy retained");
+        release(&r, 1);
+        assert_eq!(make(&mut r, 2, 0), a, "alternating miss hits retained copy");
+        release(&r, 2);
+        let _c = make(&mut r, 3, 2);
+        assert_eq!(log.lock().1, [b], "third distinct miss returns oldest");
+        release(&r, 3);
+
+        // Over-budget bound forces immediate return on the next miss.
+        r.dec
+            .views_of_surfaces()
+            .set_cache_bounds(length, KEPT_IMPORTS);
+        let _d = make(&mut r, 4, 3);
+        assert_eq!(log.lock().1, [b, a], "over-budget returns oldest copy");
+        release(&r, 4);
+        assert_eq!(r.dec.views_of_surfaces().cache.kept().imports, 1);
+
+        // Copy-room reclaim drops retained idle read-only copies immediately.
+        let freed = r.dec.shared.surface_views.let_go();
+        assert!(freed >= length);
+        assert_eq!(r.dec.views_of_surfaces().cache.kept().imports, 0);
+
+        // Reset releases cached long views immediately.
+        r.dec
+            .views_of_surfaces()
+            .set_cache_bounds(CACHED_BYTES, KEPT_IMPORTS);
+        let _e = make(&mut r, 5, 0);
+        release(&r, 5);
+        r.dec.views_of_surfaces().reset();
+        assert_eq!(r.dec.views_of_surfaces().len(), (0, 0));
     }
 
     /// Two block offsets can take the same cached import. Replacing one

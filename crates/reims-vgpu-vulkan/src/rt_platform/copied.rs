@@ -265,7 +265,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::iter::Peekable;
 use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use metal2vulkan_runtime as rt;
@@ -2044,6 +2044,13 @@ mod base {
 
 use base::Base;
 
+/// Number of whole-copy restores of a non-contiguous [`Kind::Unchanging`] copy before promoting it
+/// to an owned contiguous host snapshot freed immediately when the copy drops.
+const UNCHANGING_PROMOTE_AFTER: u32 = 4;
+
+/// Maximum byte size of an owned contiguous snapshot promoted for a [`Kind::Unchanging`] copy.
+const UNCHANGING_PROMOTE_MAX_BYTES: usize = 64 << 20;
+
 /// One mapped run, and the position of its end in the logical buffer.
 struct Run {
     first: NonNull<u8>,
@@ -2085,6 +2092,22 @@ impl Home {
     /// `at` and `past` are chunk boundaries within the home. Each source run is readable
     /// and the target is the copy's own mapping, separate and writable to `past`.
     unsafe fn copy_into(&self, copy: NonNull<u8>, at: usize, past: usize) {
+        let mut cursor = 0_usize;
+        // SAFETY: forwarded from caller.
+        unsafe { self.copy_into_from(copy, at, past, &mut cursor) };
+    }
+
+    /// [`Self::copy_into`] reusing and updating a linear `cursor` into [`Home::Runs`] across
+    /// ascending ranges, falling back to binary search only if `at` precedes the cursor's run.
+    ///
+    /// # Safety
+    ///
+    /// `at` and `past` are chunk boundaries within the home. Each source run is readable
+    /// and the target is the copy's own mapping, separate and writable to `past`.
+    unsafe fn copy_into_from(&self, copy: NonNull<u8>, at: usize, past: usize, cursor: &mut usize) {
+        if at >= past {
+            return;
+        }
         // SAFETY: all offsets lie within the source run and destination the caller holds.
         unsafe {
             match self {
@@ -2105,17 +2128,34 @@ impl Home {
                     }
                 }
                 Self::Runs(runs) => {
-                    let i = runs.partition_point(|r| r.end <= at);
+                    let mut i = *cursor;
+                    if i >= runs.len() || (i > 0 && at < runs[i - 1].end) {
+                        i = runs.partition_point(|r| r.end <= at);
+                    } else {
+                        while i < runs.len() && runs[i].end <= at {
+                            i += 1;
+                        }
+                    }
                     let mut start = if i == 0 { 0 } else { runs[i - 1].end };
-                    for run in &runs[i..] {
+                    for (offset, run) in runs[i..].iter().enumerate() {
                         let from = at.max(start);
                         let end = past.min(run.end);
-                        std::ptr::copy_nonoverlapping(
-                            run.first.as_ptr().add(from - start),
-                            copy.as_ptr().add(from),
-                            end - from,
-                        );
+                        let count = end - from;
+                        if count == CHUNK {
+                            std::ptr::copy_nonoverlapping(
+                                run.first.as_ptr().add(from - start),
+                                copy.as_ptr().add(from),
+                                CHUNK,
+                            );
+                        } else {
+                            std::ptr::copy_nonoverlapping(
+                                run.first.as_ptr().add(from - start),
+                                copy.as_ptr().add(from),
+                                count,
+                            );
+                        }
                         if end == past {
+                            *cursor = i + offset + usize::from(past == run.end);
                             break;
                         }
                         start = run.end;
@@ -2125,13 +2165,14 @@ impl Home {
         }
     }
 
-    /// Pointer to the first byte of `chunk` (`chunk < len / CHUNK`).
+    /// Pointer to the first byte of `chunk` (`chunk < len / CHUNK`), advancing a linear `cursor`
+    /// into [`Home::Runs`] across ascending chunk accesses.
     ///
     /// # Safety
     ///
     /// `chunk` lies within the copy's chunks (`chunk * CHUNK < len`).
     #[inline]
-    unsafe fn chunk_ptr(&self, chunk: usize) -> *mut u8 {
+    unsafe fn chunk_ptr_from(&self, chunk: usize, cursor: &mut usize) -> *mut u8 {
         match self {
             // SAFETY: `chunk * CHUNK < len`, lying in the contiguous mapping.
             Home::Contiguous(first) => unsafe { first.as_ptr().add(chunk * CHUNK) },
@@ -2139,7 +2180,15 @@ impl Home {
             Home::Scattered(pages) => unsafe { pages.get_unchecked(chunk).as_ptr() },
             Home::Runs(runs) => {
                 let at = chunk * CHUNK;
-                let i = runs.partition_point(|r| r.end <= at);
+                let mut i = *cursor;
+                if i >= runs.len() || (i > 0 && at < runs[i - 1].end) {
+                    i = runs.partition_point(|r| r.end <= at);
+                } else {
+                    while i < runs.len() && runs[i].end <= at {
+                        i += 1;
+                    }
+                }
+                *cursor = i;
                 let start = if i == 0 { 0 } else { runs[i - 1].end };
                 // SAFETY: the selected run contains the whole chunk.
                 unsafe { runs[i].first.as_ptr().add(at - start) }
@@ -2172,6 +2221,12 @@ pub struct Copied {
     /// For [`Kind::Drops`]: how many committed command buffers with a writing use are still in
     /// flight over this copy.
     writers_in_flight: AtomicUsize,
+    /// Whole-copy restores observed on a non-contiguous [`Kind::Unchanging`] copy.
+    unchanging_restores: AtomicU32,
+    /// Owned contiguous host snapshot promoted only for non-contiguous [`Kind::Unchanging`] copies
+    /// after [`UNCHANGING_PROMOTE_AFTER`] restores, and freed immediately on drop. Never populated
+    /// for [`Kind::Drops`] or [`Kind::Merges`].
+    promoted: Mutex<Option<Box<[u8]>>>,
 }
 
 // SAFETY: the pointers are to the pages, which stay mapped until the copy's release runs, and to
@@ -2197,6 +2252,7 @@ impl Drop for Copied {
                 BASE_BYTES[0].fetch_sub((made * CHUNK).to_u64(), Ordering::AcqRel);
             }
         }
+        drop(self.promoted.get_mut().take());
         let release = self.release.lock().take();
         if let Some(release) = release {
             release();
@@ -2213,6 +2269,12 @@ impl Copied {
     /// A read-only mapping whose underlying bytes the guest can still change.
     pub(super) fn rereads_pages(&self) -> bool {
         self.kind == Kind::Drops
+    }
+
+    /// Whether a non-contiguous unchanging copy currently holds a promoted contiguous snapshot.
+    #[cfg(test)]
+    fn is_promoted(&self) -> bool {
+        self.promoted.lock().is_some()
     }
 
     /// The bytes its base holds, its chunks' ([`BASE_MOST_KIB_CODE`]).
@@ -2285,6 +2347,8 @@ impl Copied {
             release: Mutex::new(None),
             gpu_dirty: AtomicBool::new(false),
             writers_in_flight: AtomicUsize::new(0),
+            unchanging_restores: AtomicU32::new(0),
+            promoted: Mutex::new(None),
         })
     }
 
@@ -2312,6 +2376,7 @@ impl Copied {
         let none = Ranges::EMPTY;
         let mut writes = writes.map(|(set, Room(()))| set.chunks(&none, self.len).peekable());
         let mut now = [0_u64; WORDS];
+        let mut cursor = 0_usize;
         let (mut written, mut scanned, mut made) = (0_u64, 0_u64, 0_usize);
         for chunk in chunks.flatten() {
             scanned += CHUNK.to_u64();
@@ -2321,7 +2386,7 @@ impl Copied {
             // second 4 KiB stack copy (`agreed`) when a chunk has no base (>96% of live bytes) and
             // lets `first_diff_block` compare memory no one writes meanwhile.
             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
-            unsafe { read_chunk(self.home.chunk_ptr(chunk), &mut now) };
+            unsafe { read_chunk(self.home.chunk_ptr_from(chunk, &mut cursor), &mut now) };
             let given = base.is_given(chunk);
             let need_base = !given && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
             if let Some(was) = base.of(chunk) {
@@ -2419,6 +2484,7 @@ impl Copied {
             return (len, len);
         }
         let mut written = 0_u64;
+        let mut run_cursor = 0_usize;
         for run in chunks {
             let (at, past) = (run.start * CHUNK, (run.end * CHUNK).min(self.len));
             if at >= past {
@@ -2427,7 +2493,10 @@ impl Copied {
             // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
             // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
             // write at any time is read.
-            unsafe { self.home.copy_into(self.copy, at, past) };
+            unsafe {
+                self.home
+                    .copy_into_from(self.copy, at, past, &mut run_cursor);
+            }
             written += (past - at).to_u64();
         }
         (written, written)
@@ -2439,6 +2508,7 @@ impl Copied {
     /// left as it is ("The base").
     fn merge_back(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
         let mut base = self.base.lock();
+        let mut cursor = 0_usize;
         let mut written = 0;
         let mut scanned = 0;
         for chunk in chunks.flatten() {
@@ -2471,7 +2541,7 @@ impl Copied {
                     let gpu = unsafe { read_word(copy_at.add(8 * i)) };
                     if gpu != *was {
                         // SAFETY: `8 * i` lies in `chunk`'s home page, 8-byte aligned and writable.
-                        let to = unsafe { self.home.chunk_ptr(chunk).add(8 * i) };
+                        let to = unsafe { self.home.chunk_ptr_from(chunk, &mut cursor).add(8 * i) };
                         // SAFETY: as above.
                         let cpu = unsafe { read_word(to) };
                         // SAFETY: as above.
@@ -2493,6 +2563,40 @@ impl Copied {
 
     /// [`Self::copy_whole`] with [`Self::base`] already locked.
     fn copy_whole_locked(&self) -> u64 {
+        if matches!(self.kind, Kind::Unchanging { .. }) && !matches!(self.home, Home::Contiguous(_))
+        {
+            let mut promoted = self.promoted.lock();
+            if let Some(snapshot) = promoted.as_deref() {
+                // SAFETY: `snapshot` holds exactly `self.len` bytes, disjoint from `self.copy`,
+                // which is writable for at least `self.len` bytes (`new_home`'s contract).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(snapshot.as_ptr(), self.copy.as_ptr(), self.len);
+                }
+                return self.len.to_u64();
+            }
+            let restores = self
+                .unchanging_restores
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if restores >= UNCHANGING_PROMOTE_AFTER && self.len <= UNCHANGING_PROMOTE_MAX_BYTES {
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(self.len).is_ok()
+                    && let Some(dst) = NonNull::new(buf.as_mut_ptr())
+                {
+                    // Copy straight from the immutable home pages so concurrent GPU writes to
+                    // `self.copy` can never taint the snapshot.
+                    // SAFETY: `self.home` stays mapped readable until drop, `dst` has exclusive
+                    // capacity `self.len`, and `self.copy` is writable for `self.len` bytes.
+                    unsafe {
+                        self.home.copy_into(dst, 0, self.len);
+                        buf.set_len(self.len);
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), self.copy.as_ptr(), self.len);
+                    }
+                    *promoted = Some(buf.into_boxed_slice());
+                    return self.len.to_u64();
+                }
+            }
+        }
         // SAFETY: the pages' `len` bytes are readable until the copy goes (`new`'s contract), and
         // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
         // read.
@@ -4571,6 +4675,203 @@ mod tests {
         }
         drop(commit(false));
         assert_eq!(bytes(copied.copy, CHUNK), bytes(home, CHUNK), "they agree");
+        Ok(())
+    }
+
+    /// Non-contiguous [`Kind::Unchanging`] copies promote to an owned contiguous snapshot only
+    /// after [`UNCHANGING_PROMOTE_AFTER`] restores, keep restoring the exact original bytes after
+    /// GPU overwrites, and release the snapshot immediately on drop.
+    #[test]
+    fn unchanging_scattered_and_runs_promote_after_threshold_and_release_on_drop()
+    -> Result<(), &'static str> {
+        for use_runs in [false, true] {
+            for copy_on_write in [false, true] {
+                let mut p0 = chunks(2);
+                let mut p1 = chunks(2);
+                let mut p2 = chunks(2);
+                let r0 = NonNull::new(p0.as_mut_ptr().cast::<u8>()).ok_or("r0")?;
+                let r1 = NonNull::new(p1.as_mut_ptr().cast::<u8>()).ok_or("r1")?;
+                let r2 = NonNull::new(p2.as_mut_ptr().cast::<u8>()).ok_or("r2")?;
+                let span = 2 * CHUNK;
+                let len = 3 * span;
+                // SAFETY: each run is owned by this test for `span` bytes and outlives the copy.
+                unsafe {
+                    r0.as_ptr().write_bytes(0x11, span);
+                    r1.as_ptr().write_bytes(0x22, span);
+                    r2.as_ptr().write_bytes(0x33, span);
+                    r1.as_ptr().add(span - 1).write(0x7e);
+                }
+                let home = if use_runs {
+                    Home::runs(
+                        &[
+                            (r0, span.to_u64()),
+                            (r1, span.to_u64()),
+                            (r2, span.to_u64()),
+                        ],
+                        len.to_u64(),
+                    )
+                    .ok_or("runs home")?
+                } else {
+                    let mut pages = Vec::with_capacity(len / CHUNK);
+                    for base in [r0, r1, r2] {
+                        for i in 0..2 {
+                            // SAFETY: `i * CHUNK < span` inside each run.
+                            let page =
+                                unsafe { NonNull::new_unchecked(base.as_ptr().add(i * CHUNK)) };
+                            pages.push(page);
+                        }
+                    }
+                    Home::Scattered(pages.into_boxed_slice())
+                };
+                let mut staging = chunks(len / CHUNK);
+                let copy = NonNull::new(staging.as_mut_ptr().cast::<u8>()).ok_or("copy")?;
+                // SAFETY: source runs and `staging` outlive `copied`.
+                let copied = Arc::new(
+                    unsafe {
+                        Copied::new_home(
+                            home,
+                            len,
+                            Kind::Unchanging { copy_on_write },
+                            (copy, len, None),
+                        )
+                    }
+                    .ok_or("unchanging copy")?,
+                );
+                let expected = bytes(copy, len);
+                let released = Arc::new(AtomicBool::new(false));
+                let released_flag = Arc::clone(&released);
+                *copied.release.lock() = Some(Box::new(move || {
+                    released_flag.store(true, Ordering::Release);
+                }));
+                let weak = Arc::downgrade(&copied);
+
+                for restore in 1..=(UNCHANGING_PROMOTE_AFTER + 2) {
+                    // SAFETY: overwrite the GPU copy inside `len`.
+                    unsafe {
+                        copy.as_ptr().write_bytes(0xaa, CHUNK);
+                        copy.as_ptr().add(span + CHUNK).write_bytes(0xbb, CHUNK);
+                    }
+                    assert_eq!(copied.copy_whole(), len.to_u64());
+                    assert_eq!(bytes(copy, len), expected);
+                    assert_eq!(
+                        copied.is_promoted(),
+                        restore >= UNCHANGING_PROMOTE_AFTER,
+                        "use_runs={use_runs} cow={copy_on_write} restore={restore}"
+                    );
+                }
+
+                drop(copied);
+                assert!(weak.upgrade().is_none(), "copy released immediately");
+                assert!(released.load(Ordering::Acquire), "release hook ran on drop");
+            }
+        }
+        Ok(())
+    }
+
+    /// Mutable read-only (`Kind::Drops`) views over [`Home::Runs`] and [`Home::Scattered`] must
+    /// never promote to a static snapshot and must always re-read live guest pages across commits,
+    /// ascending partial ranges, out-of-order ranges, and GPU writes.
+    #[test]
+    fn mutable_runs_and_scattered_always_reread_live_pages_after_n_commits()
+    -> Result<(), &'static str> {
+        for use_runs in [false, true] {
+            let mut p0 = chunks(2);
+            let mut p1 = chunks(1);
+            let mut p2 = chunks(3);
+            let r0 = NonNull::new(p0.as_mut_ptr().cast::<u8>()).ok_or("r0")?;
+            let r1 = NonNull::new(p1.as_mut_ptr().cast::<u8>()).ok_or("r1")?;
+            let r2 = NonNull::new(p2.as_mut_ptr().cast::<u8>()).ok_or("r2")?;
+            let total_chunks = 6;
+            let len = total_chunks * CHUNK;
+            let home = if use_runs {
+                Home::runs(
+                    &[
+                        (r0, (2 * CHUNK).to_u64()),
+                        (r1, CHUNK.to_u64()),
+                        (r2, (3 * CHUNK).to_u64()),
+                    ],
+                    len.to_u64(),
+                )
+                .ok_or("runs home")?
+            } else {
+                let mut pages = Vec::with_capacity(total_chunks);
+                for (base, n) in [(r0, 2), (r1, 1), (r2, 3)] {
+                    for i in 0..n {
+                        // SAFETY: `i * CHUNK` lies inside each owned buffer.
+                        pages.push(unsafe { NonNull::new_unchecked(base.as_ptr().add(i * CHUNK)) });
+                    }
+                }
+                Home::Scattered(pages.into_boxed_slice())
+            };
+            let mut staging = chunks(total_chunks);
+            let copy = NonNull::new(staging.as_mut_ptr().cast::<u8>()).ok_or("copy")?;
+            // SAFETY: all buffers live until the end of this loop iteration.
+            let copied = Arc::new(
+                unsafe { Copied::new_home(home, len, Kind::Drops, (copy, len, None)) }
+                    .ok_or("drops copy")?,
+            );
+
+            for step in 0..u8::try_from(UNCHANGING_PROMOTE_AFTER * 3).unwrap_or(12) {
+                // SAFETY: mutate first byte, middle run, and final byte on every commit.
+                unsafe {
+                    r0.as_ptr().write(step);
+                    r1.as_ptr().add(17).write(step.wrapping_add(1));
+                    r2.as_ptr().add(3 * CHUNK - 1).write(step.wrapping_add(2));
+                }
+                let used = Used::default();
+                if step % 2 == 0 {
+                    // Ascending disjoint chunks exercise `Home::Runs` linear cursor advancement.
+                    used.add_ranges(&copied, false, 0, std::iter::once(0..1));
+                    used.add_ranges(
+                        &copied,
+                        false,
+                        (2 * CHUNK).to_u64(),
+                        std::iter::once(0..CHUNK.to_u64()),
+                    );
+                    used.add_ranges(
+                        &copied,
+                        false,
+                        (5 * CHUNK).to_u64(),
+                        std::iter::once((CHUNK - 1).to_u64()..CHUNK.to_u64()),
+                    );
+                } else {
+                    // Simulate GPU overwrite followed by a reading/writing commit.
+                    // SAFETY: inside `staging`.
+                    unsafe { copy.as_ptr().add(CHUNK).write(0xee) };
+                    used.add(Some(&copied), true);
+                }
+                copy_in(&used.take()).map_err(|_| "copy_in failed")?;
+                assert!(!copied.is_promoted(), "mutable view must never promote");
+                let got = bytes(copy, len);
+                assert_eq!(got[0], step, "use_runs={use_runs} step={step} first");
+                assert_eq!(
+                    got[2 * CHUNK + 17],
+                    step.wrapping_add(1),
+                    "use_runs={use_runs} step={step} middle"
+                );
+                assert_eq!(
+                    got[len - 1],
+                    step.wrapping_add(2),
+                    "use_runs={use_runs} step={step} last"
+                );
+                if step % 2 == 1 {
+                    assert_eq!(got[CHUNK], 0, "whole restore cleared simulated GPU write");
+                }
+            }
+
+            // Exercise backward jump fallback past `cursor` on `Home::Runs`.
+            let mut cursor = 0_usize;
+            // SAFETY: ranges lie inside `len`.
+            unsafe {
+                copied
+                    .home
+                    .copy_into_from(copy, 3 * CHUNK, 6 * CHUNK, &mut cursor);
+                r0.as_ptr().add(5).write(0x5a);
+                copied.home.copy_into_from(copy, 0, CHUNK, &mut cursor);
+            }
+            assert_eq!(bytes(copy, 6)[5], 0x5a);
+            assert!(!copied.is_promoted());
+        }
         Ok(())
     }
 }
