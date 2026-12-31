@@ -308,6 +308,14 @@ class ScreenReviewChecks(unittest.TestCase):
         self.assertEqual(rows[0]["change_pct"]["gfx"], -12.5)
         self.assertFalse(rows[1]["repeat"])
 
+    def test_standby_can_take_over_completion(self):
+        cycles = self.b["scenes"][2]["host"]["cycles"]
+        cycles["m2v-standby"] = cycles.pop("m2v-complete")
+        self.assertEqual(compare_screen([self.a], [self.b])[2]["change_pct"]["gfx"], 0)
+        del cycles["m2v-standby"]
+        with self.assertRaises(ValueError):
+            compare_screen([self.a], [self.b])
+
     def test_workload_change_requires_review(self):
         self.b["scenes"][0]["host"]["counts"]["rt-passes"] = 110000
         self.assertEqual(compare_screen([self.a], [self.b])[0]["repeat"], ["work"])

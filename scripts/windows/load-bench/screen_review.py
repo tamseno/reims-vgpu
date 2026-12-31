@@ -28,7 +28,7 @@ def metrics(scene, cpus):
         raise ValueError("Incomplete scene")
     if not all(
         any(k.startswith(name) and v > 0 for k, v in h["cycles"].items())
-        for name in ("graphics-lane", "m2v-submit", "m2v-complete")
+        for name in ("graphics-lane", "m2v-submit", ("m2v-complete", "m2v-standby"))
     ):
         raise ValueError("Missing graphics thread measurements")
     gfx = sum(v for k, v in h["cycles"].items() if k.startswith(("graphics-", "m2v-")))
