@@ -73,6 +73,22 @@ For a release comparison, record mirrored curves under separate labels.
 
 The six segments use 74, 93, 128, 128, 93 and 74 moving cards. Each has a 750 ms warm-up followed by 2.1 s of measurement. The reverse pass reveals drift within the run. Keep the four-second pair for each density separate. Compare like densities in `curve.json` with the same binary, protocol, refresh rate and client size. Use a fresh label on the next build. Repeat if the two halves disagree.
 
+To reproduce a burst of guest CPU work without rebooting, use the following command on a
+quiet host with an otherwise idle guest.
+
+```powershell
+.\Measure-Load.ps1 @bench -Test contention -Label burst
+```
+
+This opt-in probe briefly loads up to 16 guest CPUs with independent compression jobs.
+It measures the same 74-card scene between changes in guest load, including recovery.
+The middle pair uses one worker per guest CPU up to the cap. The adjacent pair uses
+one fewer. The outside pair has no active workers. The intervals run consecutively,
+each with 400 ms of settling and 1.8 s of measurement. The guest never writes the data.
+Compare the throughput of the background jobs as well as presentations per second.
+Keep low-count intervals in the results as stalls. The short probe cannot measure
+rare tail latency or substitute for first login, storage pressure, or application tests.
+
 The guest can report 160 callbacks per second while the host presents just 53 distinct updates per second. Use presentation counts for throughput. Inspect the callbacks, passes per frame and host activity to spot a change in workload. Presentation counts alone cannot reveal unchanged pixels, so use the live scroll and image probes too.
 
 Capture measures physical client pixels even on a scaled Windows desktop. The captured client can be smaller than the 3840 × 2160 guest framebuffer. The probe checks the capture bounds and rejects inconsistent dimensions. Discard visual comparisons recorded with the old DPI handling.
@@ -87,6 +103,7 @@ Capture measures physical client pixels even on a scaled Windows desktop. The ca
 | `verify` | Live test followed by local feed | Decide whether a change improves the original symptom and the repeatable local workload |
 | `assets` | Fresh and immediately repeated bundle identities, then normal and utility reads of fixed images | Per-slot pixel equality, actual read bytes and redraw work. `-Rounds` controls repetitions inside each run |
 | `visual` | Four real Finder sweeps in A/B/B/A order with and without experimental preparation of only the test bundles | End-to-end time including preparation, reference identity and the uncertainty in the last visible arrival |
+| `contention` | 74 moving cards at three guest CPU loads in one process | Presentation rate, worker throughput and recovery in `contention.json` |
 | `screen` | A 4K check with the same live glass and 74, 82, 93 and 128 moving cards | 1.8 seconds per density after 350 ms of settling. Compare `screen.json` only with matching screen runs. Recheck promising changes with `curve` and application workloads. A screen run cannot establish tail latency or a cold launch gain. |
 | `curve` | A mirrored 4K sequence with 74, 93 and 128 moving cards and live glass | QMP presentations per second, render passes, loaded guest ticks and host CPU over approximately 18 seconds. The guest screen must already be awake |
 | `motion` | Four paired 4K animation sweeps at two scene densities | Presentation counters, guest ticks, read throughput and CPU time. Guest ticks alone cannot measure presented frames |

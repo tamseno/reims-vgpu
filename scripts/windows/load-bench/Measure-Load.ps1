@@ -7,7 +7,7 @@ param(
   [Parameter(Mandatory)][string]$LabDirectory,
   [string]$SccacheArchive='',
   [Parameter(Mandatory)][string]$KeyFile,
-  [ValidateSet('setup','quick','detail','feed','store','verify','assets','icons','media','visual','motion','curve','screen','screen-compare','all','clean','compare')][string]$Test='quick',
+  [ValidateSet('setup','quick','detail','feed','store','verify','assets','icons','media','visual','motion','curve','screen','screen-compare','contention','all','clean','compare')][string]$Test='quick',
   [ValidateSet('idle','utility','equal','read','login')][string]$Load='utility',
   [ValidateSet('fast','daily')][string]$Pace='fast',
   [ValidateSet('finder','workspace')][string]$Api='finder',
@@ -82,7 +82,9 @@ try {
         $tag=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
         $env:W8RESULTS=Join-Path $work $tag
         if ($proc.HasExited) {throw 'VM exited'}
-        if ($Test -eq 'screen') {
+        if ($Test -eq 'contention') {
+            & $Python -B -X utf8 "$PSScriptRoot\contention.py"
+        } elseif ($Test -eq 'screen') {
             & $Python -B -X utf8 "$PSScriptRoot\curve.py" --screen
         } elseif ($Test -eq 'curve') {
             & $Python -B -X utf8 "$PSScriptRoot\curve.py"

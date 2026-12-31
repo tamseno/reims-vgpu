@@ -5,6 +5,8 @@ import numpy as np
 
 from analyze import compare
 from animation import sequence, timing_ok, fingerprint
+from contention import reduced, work_sample
+from contentionguest import loads
 from grab import capture_origin
 from detail import measure
 from feed import assets, movement, travel
@@ -236,6 +238,48 @@ class BenchChecks(unittest.TestCase):
         visible[[6, 11]] = visible[[11, 6]]
         visible[2] = 0
         self.assertEqual(match_original(visible, rgba)["bad"], [2, 6, 11])
+
+
+class ContentionChecks(unittest.TestCase):
+    def test_profile_is_mirrored_and_bounded(self):
+        self.assertEqual(loads(8), [0, 7, 8, 8, 7, 0])
+        self.assertEqual(loads(64), [0, 15, 16, 16, 15, 0])
+        for wrong in (None, 0, 1):
+            with self.assertRaises(ValueError):
+                loads(wrong)
+
+    def test_keeps_low_counts_and_the_cost_to_background_work(self):
+        profile = loads(8)
+        rows = []
+        for i, workers in enumerate(profile):
+            work = dict(
+                workers=workers,
+                elapsed_ns=1_800_000_000,
+                cpu_ns=workers * 1_700_000_000,
+                blocks=workers * 180,
+            )
+            row = work_sample(work, workers)
+            n = 26 if i == 2 else 144
+            rows.append(dict(row, presents=n, presented_hz=n / 1.8))
+        groups = reduced(rows, profile)
+        self.assertEqual([r["workers"] for r in groups], [0, 7, 8])
+        self.assertEqual(groups[-1]["short_samples"], 1)
+        self.assertAlmostEqual(groups[-1]["blocks_per_second"], 800)
+        self.assertLess(groups[-1]["lowest_hz"], 15)
+        self.assertEqual(groups[0]["short_samples"], 0)
+        with self.assertRaises(ValueError):
+            reduced(rows[:-1], profile)
+
+    def test_changed_or_missing_work_is_not_a_faster_machine(self):
+        work = dict(workers=4, cpu_ns=7_000_000_000, elapsed_ns=1_800_000_000, blocks=8)
+        for bad in (
+            dict(work, blocks=0),
+            dict(work, workers=3),
+            dict(work, elapsed_ns=800_000_000),
+            dict(work, cpu_ns=9_000_000_000),
+        ):
+            with self.assertRaises(ValueError):
+                work_sample(bad, 4)
 
 
 class ScreenReviewChecks(unittest.TestCase):

@@ -40,7 +40,7 @@ def sample(q):
     return (start + end) // 2, counters, end - start
 
 
-def measure(task, index, level, refresh, timing):
+def measure(task, index, level, refresh, timing, *, allow_short=False):
     # Cover lazy thread creation and move connection setup and the initial
     # counter-log scan into the settling interval before the first timed sample.
     time.sleep(timing.settle_ms / 2000)
@@ -92,7 +92,14 @@ def measure(task, index, level, refresh, timing):
             f"probes {call1 / 1e6:.2f} and {call2 / 1e6:.2f}ms)"
         )
     n = counts["rt-presents"]
-    if n < 40 or n / elapsed > refresh * 1.04 or counts["rt-passes"] / n < 3 * level:
+    # Contention deliberately drives some guests below 40 presentations. A
+    # low count there is a stall to preserve. The content checks above still
+    # require positive counts, and the ordinary screen keeps its original gate.
+    if (
+        (n < 40 and not allow_short)
+        or n / elapsed > refresh * 1.04
+        or counts["rt-passes"] / n < 3 * level
+    ):
         raise RuntimeError(
             "Unexpected frame count or content. Check guest display power and visibility"
         )
