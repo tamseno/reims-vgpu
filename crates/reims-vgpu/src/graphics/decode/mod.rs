@@ -6523,15 +6523,47 @@ impl<P: Platform> GraphicsDecoder<P> {
                     obj_id,
                     (managed, handle, shown_view),
                 );
+                // After the object that lay in it.
+                drop(own_block);
             } else {
-                if let Some(copy) = managed {
-                    drop_refused(obj_id, copy);
+                // Keep `handle` inline so resource ids and GPU addresses return before the next
+                // ring-0 create may reuse them; defer auxiliary drops (`managed`, `shown_view`,
+                // `own_block`) off the lane in order behind `handle`.
+                struct DeferredAux<P: Platform> {
+                    obj_id: u64,
+                    managed: Option<managed::ManagedCopy<P>>,
+                    shown_view: Option<Arc<crate::graphics::ShownView<P>>>,
+                    own_block: Option<Arc<crate::pool::ObjectBlock>>,
                 }
+
+                impl<P: Platform> Drop for DeferredAux<P> {
+                    fn drop(&mut self) {
+                        if let Some(copy) = self.managed.take() {
+                            drop_refused(self.obj_id, copy);
+                        }
+                        if let Some(view) = self.shown_view.take() {
+                            drop_refused(self.obj_id, view);
+                        }
+                        // After the object that lay in it (dropped inline before enqueue).
+                        drop(self.own_block.take());
+                    }
+                }
+
                 drop_refused(obj_id, handle);
-                drop_refused(obj_id, shown_view);
+                if managed.is_some() || shown_view.is_some() || own_block.is_some() {
+                    let key = span.map_or(obj_id, |(offset, _)| offset);
+                    (self.shared.views_let_go).drop_later_unbounded(
+                        key,
+                        obj_id,
+                        DeferredAux {
+                            obj_id,
+                            managed,
+                            shown_view,
+                            own_block,
+                        },
+                    );
+                }
             }
-            // After the object that lay in it.
-            drop(own_block);
         }
         if retired.texture {
             self.forget_surface_texture(obj_id);
@@ -17110,5 +17142,35 @@ lacks {part}"
             );
         }
         assert_eq!(called(), 3);
+    }
+
+    /// Destroying a non-`over_view` object removes it and drops its handle inline while deferring
+    /// its auxiliary `shown_view` (and `managed`/`own_block`) to `views_let_go`.
+    #[test]
+    fn destroy_non_over_view_defers_auxiliary_drops_to_views_let_go() -> Result<(), &'static str> {
+        let (_p, device, dec) = creator_decoder();
+        let ctx = dec.context_state(1).ok_or("context 1")?;
+        let event = device.new_event().ok_or("event")?;
+        let id = context_obj(20);
+        let view: Arc<crate::graphics::ShownView<FakePlatform>> = Arc::default();
+        let weak_view = Arc::downgrade(&view);
+        let mut entry = Entry::of(ObjHandle::Event(event));
+        entry.shown_view = Some(view);
+        let _ = ctx.insert_after(id, entry, None, Vec::new());
+
+        dec.views_let_go().hold();
+        dec.remove(id);
+        assert!(dec.object(id).is_none(), "removed from live table inline");
+        assert!(
+            weak_view.upgrade().is_some(),
+            "shown_view deferred while views_let_go is held"
+        );
+        dec.views_let_go().release();
+        dec.views_let_go().flush();
+        assert!(
+            weak_view.upgrade().is_none(),
+            "deferred shown_view dropped on flush"
+        );
+        Ok(())
     }
 }
