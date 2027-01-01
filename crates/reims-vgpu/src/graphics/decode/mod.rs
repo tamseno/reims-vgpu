@@ -6627,6 +6627,20 @@ impl<P: Platform> GraphicsDecoder<P> {
                 }
 
                 drop_refused(obj_id, handle);
+                // Every plane-zero texture gets a cell. Most are only sampled by
+                // the compositor, so their cell never acquires a display texture.
+                // Prove exclusive ownership before checking the cell. A pending
+                // presenter can still fill an apparently empty shared cell.
+                let mut shown_view = shown_view;
+                if managed.is_none()
+                    && own_block.is_none()
+                    && shown_view
+                        .as_mut()
+                        .and_then(Arc::get_mut)
+                        .is_some_and(|view| !view.is_made())
+                {
+                    shown_view = None;
+                }
                 if managed.is_some() || shown_view.is_some() || own_block.is_some() {
                     let key = span.map_or(obj_id, |(offset, _)| offset);
                     (self.shared.views_let_go).drop_later_unbounded(
@@ -17219,6 +17233,45 @@ lacks {part}"
             );
         }
         assert_eq!(called(), 3);
+    }
+
+    /// Only an unobserved, empty cell can be dropped inline. A present
+    /// may still make the view after the guest has destroyed the texture.
+    #[test]
+    fn destroy_skips_only_an_unmade_exclusive_display_cell() {
+        use reims_vgpu_graphics::wire::RgfxSurfaceFacts;
+        let (_, device, mut dec) = creator_decoder();
+        let facts = RgfxSurfaceFacts {
+            surface_pixel_format: u32::from_be_bytes(*b"BGRA"),
+            width: PIN_SIZE.0 as u32,
+            height: PIN_SIZE.1 as u32,
+            ..RgfxSurfaceFacts::default()
+        };
+        for n in 20..23 {
+            let m = surface_texture_message(n, surface_desc(80, PIN_SIZE), PIN_ROW, &facts);
+            assert_eq!(dec.decode(&device, &m).unwrap(), Ok(()));
+        }
+        dec.end_message();
+        let pending = dec.surface_present(0x40 + 21).expect("a pending present");
+        let made = dec.surface_present(0x40 + 22).expect("a present");
+        assert!(made.view.of(&made.texture).is_some());
+        drop(made);
+        dec.flush_surfaces();
+        let worker = dec.views_let_go();
+        worker.hold();
+        let mut jobs = Vec::new();
+        for n in 20..23 {
+            dec.remove(context_obj(n));
+            jobs.push(dec.views_let_go_bound().held().0);
+        }
+        worker.release();
+        worker.flush();
+        assert_eq!(jobs, [0, 1, 2]);
+        assert!(!pending.view.is_made());
+        assert!(pending.view.of(&pending.texture).is_some());
+        for n in 20..23 {
+            assert!(dec.surface_present(0x40 + n).is_none());
+        }
     }
 
     /// Destroying a non-`over_view` object removes it and drops its handle inline while deferring
