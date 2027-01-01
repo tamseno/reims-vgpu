@@ -17,7 +17,7 @@ NATIVE_TESTS = $(patsubst tests/%.cpp,$(BUILD)/tests/%,$(wildcard tests/*_test.c
 # 16 KiB pages and no write-combined part, the pointer's transport and scroll slot, the host's name whole, no video
 # published, VT_STATUS among the waited answers.
 ARM64_TESTS = $(patsubst %,$(BUILD)/tests/%_arm64_test,surface_hold control_ring pointer_motion \
-	device_name features block_zero video_codecs lifecycle_answers)
+	device_name features block_zero block_first_fit video_codecs lifecycle_answers)
 TESTS = $(NATIVE_TESTS) $(ARM64_TESTS)
 
 # The region's rules are the arm64e kext's alone (RgfxRegionMapping.hpp).

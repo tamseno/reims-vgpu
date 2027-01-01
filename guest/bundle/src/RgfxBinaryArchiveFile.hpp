@@ -86,8 +86,10 @@ enum class RgfxArchiveFileKind {
 RgfxArchiveFileKind rgfxReadArchiveFile(const uint8_t *bytes, size_t length,
                                         std::vector<RgfxArchiveSection> &sections);
 
-/// The file of `sections`, in their order, each section's entries sorted.
-std::vector<uint8_t> rgfxWriteArchiveFile(const std::vector<RgfxArchiveSection> &sections);
+/// The file of `sections`, in their order, each section's entries sorted. When
+/// populatedOnly, omit empty sections and return no bytes if none remain.
+std::vector<uint8_t> rgfxWriteArchiveFile(const std::vector<RgfxArchiveSection> &sections,
+                                          bool populatedOnly = false);
 
 /// An entry's key: the SHA-256 of "rgfx-archive-v1", the kind, then each field added, each an
 /// integer of a fixed width or a length and its bytes, so that no two field lists hash alike.

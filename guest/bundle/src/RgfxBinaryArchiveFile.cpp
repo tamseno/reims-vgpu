@@ -105,7 +105,9 @@ RgfxArchiveFileKind rgfxReadArchiveFile(const uint8_t *bytes, size_t length,
 				RgfxArchiveEntry e;
 				if (!r.take(&e.kind, 1) || !r.take(e.key, sizeof(e.key)))
 					return RgfxArchiveFileKind::Invalid;
-				s.entries.insert(e);
+				// Our writer emits sorted keys. Use the end hint for amortized
+				// constant-time insertion; the set still sorts noncanonical files.
+				s.entries.insert(s.entries.end(), e);
 			}
 			read.push_back(std::move(s));
 		}
@@ -118,11 +120,20 @@ RgfxArchiveFileKind rgfxReadArchiveFile(const uint8_t *bytes, size_t length,
 	                                                                   : RgfxArchiveFileKind::Invalid;
 }
 
-std::vector<uint8_t> rgfxWriteArchiveFile(const std::vector<RgfxArchiveSection> &sections)
+std::vector<uint8_t> rgfxWriteArchiveFile(const std::vector<RgfxArchiveSection> &sections,
+                                          bool populatedOnly)
 {
+	uint32_t count = 0;
+	for (const RgfxArchiveSection &s : sections)
+		if (!populatedOnly || !s.entries.empty())
+			count++;
+	if (populatedOnly && !count)
+		return {};
 	std::vector<uint8_t> out(kMagic, kMagic + sizeof(kMagic));
-	put32(out, static_cast<uint32_t>(sections.size()));
+	put32(out, count);
 	for (const RgfxArchiveSection &s : sections) {
+		if (populatedOnly && s.entries.empty())
+			continue;
 		put32(out, static_cast<uint32_t>(s.architecture.size()));
 		out.insert(out.end(), s.architecture.begin(), s.architecture.end());
 		put32(out, static_cast<uint32_t>(s.entries.size()));

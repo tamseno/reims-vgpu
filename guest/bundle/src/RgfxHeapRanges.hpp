@@ -24,6 +24,7 @@
 
 #include <iterator>
 #include <map>
+#include <utility>
 
 class RgfxHeapRanges {
 public:
@@ -47,11 +48,16 @@ public:
 			if (!alignUp(start, align, &at) || at >= end || end - at < size)
 				continue;
 			// The run splits into what lies before the taken bytes and what lies after them.
-			m_free.erase(it);
-			if (at > start)
-				m_free[start] = at - start;
-			if (at + size < end)
-				m_free[at + size] = end - (at + size);
+			const uint64_t tail = at + size;
+			if (at > start) {
+				it->second = at - start;
+				if (tail < end)
+					m_free.emplace_hint(std::next(it), tail, end - tail);
+			} else if (tail < end) {
+				rekey(it, tail, end - tail);
+			} else {
+				m_free.erase(it);
+			}
 			m_used += size;
 			*offset = at;
 			return true;
@@ -66,21 +72,23 @@ public:
 		if (size == 0)
 			return;
 		m_used -= size < m_used ? size : m_used;
-		uint64_t start = offset, length = size;
 		auto after = m_free.lower_bound(offset);
+		const bool joinsAfter = after != m_free.end() && after->first == offset + size;
 		if (after != m_free.begin()) {
 			auto before = std::prev(after);
-			if (before->first + before->second == start) {
-				start = before->first;
-				length += before->second;
-				m_free.erase(before);
+			if (before->first + before->second == offset) {
+				before->second += size;
+				if (joinsAfter) {
+					before->second += after->second;
+					m_free.erase(after);
+				}
+				return;
 			}
 		}
-		if (after != m_free.end() && after->first == offset + size) {
-			length += after->second;
-			m_free.erase(after);
-		}
-		m_free[start] = length;
+		if (joinsAfter)
+			rekey(after, offset, size + after->second);
+		else
+			m_free.emplace_hint(after, offset, size);
 	}
 
 	/// The bytes taken and not given back.
@@ -103,6 +111,17 @@ public:
 	}
 
 private:
+	// Move an interval endpoint, not its map allocation. The interval remains between
+	// the same neighbors, so its old successor is the exact insertion hint.
+	void rekey(std::map<uint64_t, uint64_t>::iterator it, uint64_t first, uint64_t length)
+	{
+		auto next = std::next(it);
+		auto node = m_free.extract(it);
+		node.key() = first;
+		node.mapped() = length;
+		m_free.insert(next, std::move(node));
+	}
+
 	static bool powerOfTwo(uint64_t align) { return (align & (align - 1)) == 0; }
 
 	static bool alignUp(uint64_t v, uint64_t align, uint64_t *out)

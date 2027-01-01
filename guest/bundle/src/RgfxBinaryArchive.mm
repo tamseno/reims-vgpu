@@ -684,17 +684,13 @@ RGFX_ANSWERS(NSUInteger, options, _options)
 	std::vector<uint8_t> bytes;
 	{
 		std::lock_guard<std::mutex> hold(_lock);
-		std::vector<RgfxArchiveSection> kept;
-		for (const RgfxArchiveSection &s : _sections)
-			if (!s.entries.empty())
-				kept.push_back(s);
-		if (kept.empty()) {
+		bytes = rgfxWriteArchiveFile(_sections, true);
+		if (bytes.empty()) {
 			if (error)
 				*error = archiveError(MTLBinaryArchiveErrorCompilationFailure,
 				                      @"Nothing to serialize");
 			return NO;
 		}
-		bytes = rgfxWriteArchiveFile(kept);
 	}
 	// Written whole beside the file and renamed over it (RgfxWriteFileWhole), with the bundle's own
 	// file calls: a sandboxed app's profile takes each of them (RgfxFiles.hpp).

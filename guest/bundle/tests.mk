@@ -90,6 +90,7 @@ WRAP_OBJ_ARCH  = $(WRAP_SRCS:src/%.mm=$(BUILD)/obj/$(ARCH)/shell/%.o)
 
 SER_TESTBIN   = $(BUILD)/serializer_tests
 AIR_TESTBIN   = $(BUILD)/air_arguments_test
+AIR_BITS_TESTBIN = $(BUILD)/air_bits_test
 SHELL_TESTBIN = $(BUILD)/shell_tests
 INHERIT_TESTBIN = $(BUILD)/inherited_tests
 MEMBERS_TESTBIN = $(BUILD)/protocol_members_tests
@@ -257,6 +258,12 @@ $(AIR_TESTBIN): $(AIR_TESTOBJS) tests/air_arguments_test.cpp $(HEADERS) $(MK)
 	@mkdir -p $(@D)
 	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(AIR_TESTOBJS) tests/air_arguments_test.cpp -o $@
 
+# Standalone test of the production bit reader, including reads across the last byte.
+# It includes the implementation to check the private reader without exposing a new API.
+$(AIR_BITS_TESTBIN): tests/air_bits_test.cpp src/RgfxAirArguments.cpp $(HEADERS) $(MK)
+	@mkdir -p $(@D)
+	$(CXX) -arch $(ARCH) $(CXXFLAGS) $< -o $@
+
 # --- the device's base-class check (x86_64, Rosetta) --------------------------
 # Loads the bundle and checks, at run time, that every creator of the device's base classes is
 # answered by the device or listed as left to the base (tests/inherited_tests.mm).
@@ -326,11 +333,12 @@ TEST_LIBS = $(CI_KERNEL) $(AIR_REFLECTED) $(patsubst %,$(BUILD)/%.metallib,air_a
 	stage_attributes predicated_arguments undecided_locations stitchable stitch_constants patch \
 	stage_in_oracle oracle_bundle_ds program_scope annotations pipeline_refusals)
 
-test: $(SER_TESTBIN) $(AIR_TESTBIN) $(SHELL_TESTBIN) $(TEST_LIBS) $(INHERIT_TESTBIN) \
+test: $(SER_TESTBIN) $(AIR_TESTBIN) $(AIR_BITS_TESTBIN) $(SHELL_TESTBIN) $(TEST_LIBS) $(INHERIT_TESTBIN) \
 	$(MEMBERS_TESTBIN) $(TOOLS_TESTBIN) $(VIDEO_TESTBIN) $(VIDEO_H265_TESTBIN) $(VIDEO_DRIVER_TESTBIN) \
 	$(BUNDLEBIN)
 	bash tests/bundle_exit_check.sh $(BUNDLEBIN) $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH)
 	arch -$(ARCH) $(SER_TESTBIN)
+	arch -$(ARCH) $(AIR_BITS_TESTBIN)
 	RGFX_AIR_ARGUMENTS=$(BUILD)/air_arguments.metallib RGFX_AIR_MODULE=$(AIR_MODULE) \
 		RGFX_AIR_ARGUMENTS_OLD=$(BUILD)/air_arguments_old.metallib \
 		RGFX_AIR_ARGUMENTS_11=$(BUILD)/air_arguments_11.metallib \
