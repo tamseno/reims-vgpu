@@ -3111,6 +3111,25 @@ void checkHevcEncodeInCodingOrder()
 	g_encodeRates = kCqpVbr;
 }
 
+static void checkBitstreamCapacity()
+{
+	using rgfx::video::bitstreamCapacity;
+	for (bool growing : {false, true}) {
+		const size_t floor = growing ? 256 * 1024 : 16 * 1024;
+		CHECK(bitstreamCapacity(0, growing) == 0, "no empty unit");
+		CHECK(bitstreamCapacity(1, growing) == floor, "one byte");
+		for (size_t n = floor; n <= 8 * 1024 * 1024; n *= 2) {
+			CHECK(bitstreamCapacity(n - 1, growing) == n, "just below a boundary");
+			CHECK(bitstreamCapacity(n, growing) == n, "exactly full");
+			CHECK(bitstreamCapacity(n + 1, growing) == 2 * n, "across the boundary");
+		}
+		const size_t top = SIZE_MAX / 2 + 1;
+		CHECK(bitstreamCapacity(top, growing) == top, "last power of two");
+		CHECK(bitstreamCapacity(top + 1, growing) == 0, "cannot round up");
+		CHECK(bitstreamCapacity(SIZE_MAX, growing) == 0, "too large");
+	}
+}
+
 // Runs a check, naming it first where VIDEO_TESTS_TRACE is set, so a crash names its check.
 #define RUN(check)                                       \
 	do {                                             \
@@ -3124,6 +3143,7 @@ int main(int argc, char **argv)
 	if (argc == 9 && std::strcmp(argv[1], "listed") == 0)
 		return listedChild(argv);
 	g_self = argv[0];
+	RUN(checkBitstreamCapacity);
 	RUN(checkEncodeListedApart);
 	void *table = nullptr;
 	uint8_t params[64] = {}, identity[64] = {};

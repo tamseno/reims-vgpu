@@ -14355,6 +14355,52 @@ struct QueueFixture {
 	}
 };
 
+// Even after the buffer goes away, a retained encoder reports the
+// original device while it lives, and does not keep it alive.
+void test_render_device_ownership()
+{
+	QueueFixture f;
+	__weak id<MTLCommandBuffer> watchedBuffer = nil;
+	__weak id<MTLDevice> watchedDevice = nil;
+	id<MTLRenderCommandEncoder> first = nil, last = nil, sub = nil;
+	@autoreleasepool {
+		id<MTLDevice> device = (id<MTLDevice>)[RgfxAppleFamilyDevice new];
+		watchedDevice = device;
+		@autoreleasepool {
+			RgfxCmdBuffer *cb = [RgfxCmdBuffer commandBufferForQueue:f.queue
+			                                                    ring:&f.submitWriter
+			                                                 cbObjId:0x7100
+			                                                retained:YES
+			                                                  device:device
+			                                              serializer:&f.ser];
+			watchedBuffer = cb;
+			auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			pass.colorAttachments[0].texture = handle(42);
+			for (unsigned i = 0; i < 80; ++i) {
+				last = [cb renderCommandEncoderWithDescriptor:pass];
+				CHECK(last != nil && last.device == device);
+				CHECK([(id<RgfxEncoderBufferView>)last commandBuffer] == cb);
+				if (i == 0) {
+					first = last;
+					first.label = @"first";
+				} else {
+					CHECK(first != last && [first.label isEqualToString:@"first"]);
+					CHECK([(id<RgfxEncoderBufferView>)first commandBuffer] == nil);
+				}
+				[last endEncoding];
+			}
+			auto p = [cb parallelRenderCommandEncoderWithDescriptor:pass];
+			sub = [p renderCommandEncoder];
+			CHECK(sub.device == device && p.device == device);
+			[sub endEncoding];
+			[p endEncoding];
+		}
+		CHECK(!watchedBuffer && first.device == device && last.device == device);
+		CHECK(sub.device == device);
+	}
+	CHECK(!watchedDevice && !first.device && !last.device && !sub.device);
+}
+
 // An encoder holds its command buffer until its own end, even
 // when the application has already let go of the buffer. Ended siblings answer nil.
 void test_encoder_owners()
@@ -15268,6 +15314,116 @@ void test_mixed_kept_prefix()
 			CHECK(weakA == nil && weakB == nil);
 		}
 	}
+}
+
+// Replay records from the parent and its joined segments. The reference is
+// the original linear pass over every write, then every read. Distinct views
+// may share one allocation and its lifetime. Syncs remain independent.
+void test_surface_plan_at_commit()
+{
+	using Views = std::vector<std::shared_ptr<void>>;
+	TestRing ring(0x1000);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, 1, TestRing::doorbell, nullptr);
+	for (size_t n : {0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u, 64u, 65u, 129u, 257u}) {
+		RgfxEncoder enc(writer, 1, 7);
+		Views writes, uses, syncs;
+		auto storage = std::make_shared<std::vector<unsigned>>(n);
+		std::weak_ptr<std::vector<unsigned>> lifetime = storage;
+		auto view = [&](size_t i) { return std::shared_ptr<void>(storage, &(*storage)[i]); };
+		auto read = [&](RgfxEncoder &part, size_t i) {
+			uses.push_back(view(i));
+			part.noteSurfaceUse(uses.back());
+		};
+		auto write = [&](RgfxEncoder &part, size_t i) {
+			writes.push_back(view(i));
+			part.noteSurfaceWrite(writes.back());
+		};
+		for (size_t i = 0; i < n; ++i)
+			read(enc, i);
+		for (unsigned pass = 0; pass < 2; ++pass) {
+			RgfxEncoder part(RgfxEncoder::SegmentOf{enc});
+			for (size_t j = 0; j < n; ++j) {
+				const size_t i = pass ? j : n - 1 - j;
+				read(part, i);
+				if (i % (2 + pass) == 0) {
+					write(part, i);
+					write(part, i);
+				}
+				if (j == 0) {
+					syncs.push_back(view(i));
+					part.noteSurfaceSync(syncs.back());
+				}
+			}
+			enc.appendSegment(part, 0, {});
+		}
+		Views expectedWrites, expectedReads;
+		auto has = [](const Views &list, const auto &v) {
+			return std::find(list.begin(), list.end(), v) != list.end();
+		};
+		for (const auto &v : writes) {
+			if (!has(expectedWrites, v))
+				expectedWrites.push_back(v);
+		}
+		for (const auto &v : uses) {
+			if (!has(expectedWrites, v) && !has(expectedReads, v))
+				expectedReads.push_back(v);
+		}
+		auto outWrites = enc.takeSurfaceWrites();
+		auto outReads = enc.takeSurfaceUses();
+		CHECK(outWrites == expectedWrites);
+		CHECK(outReads == expectedReads);
+		CHECK(enc.takeSurfaceSyncs() == syncs);
+		writes.clear();
+		uses.clear();
+		syncs.clear();
+		expectedWrites.clear();
+		expectedReads.clear();
+		storage.reset();
+		CHECK(lifetime.expired() == (n == 0));
+		outWrites.clear();
+		CHECK(lifetime.expired() == outReads.empty());
+		outReads.clear();
+		CHECK(lifetime.expired());
+	}
+}
+
+// A hit leaves CheckTexture alone. The first missing stage classifies
+// the resource and owns it until that specific stage is cleared.
+void test_surface_resident_stages()
+{
+	using Kind = RgfxSurfaceBindings::Residency;
+	RgfxSurfaceBindings stages[4];
+	__weak NSObject *last = nil;
+	@autoreleasepool {
+		NSObject *resources[129] = {};
+		for (unsigned i = 0; i < 129; ++i)
+			resources[i] = (i & 1) ? (NSObject *)handle(0x9000 + i) : [NSObject new];
+		last = resources[128];
+		for (unsigned round = 0; round < 2; ++round) {
+			for (unsigned s = 0; s < 4; ++s) {
+				const bool fresh = !round || s == 1;
+				for (unsigned j = 0; j < 129; ++j) {
+					const unsigned i = (j * 17 + s) % 129;
+					auto kind = Kind::CheckTexture;
+					stages[s].resident(resources[i], kind);
+					const Kind expect = (i & 1) ? Kind::Texture : Kind::Buffer;
+					CHECK(kind == (fresh ? expect : Kind::CheckTexture));
+					kind = Kind::CheckTexture;
+					stages[s].resident(resources[i], kind);
+					CHECK(kind == Kind::CheckTexture);
+				}
+			}
+			if (!round)
+				stages[1].clear();
+		}
+	}
+	for (auto &stage : stages) {
+		@autoreleasepool {
+			CHECK(last != nil);
+		}
+		stage.clear();
+	}
+	CHECK(last == nil);
 }
 
 void test_resource_array_wire_boundaries()
@@ -30447,12 +30603,15 @@ int main(int argc, char **argv)
 	if (argc == 2 && std::strcmp(argv[1], "--encoder-holds") == 0) {
 		@autoreleasepool {
 			test_encoder_owners();
+			test_render_device_ownership();
 			test_encoder_owner_asked_on_another_thread();
 			test_render_pass_record_and_its_reads();
 			test_parallel_sub_encoders_start_from_defaults();
 			test_parallel_sub_encoders_on_threads();
 			test_command_buffer_keeps_once();
 			test_mixed_kept_prefix();
+			test_surface_plan_at_commit();
+			test_surface_resident_stages();
 			test_resource_array_wire_boundaries();
 			test_binds_note_shadow_writes();
 			test_iosurface_writes_named();
@@ -30641,6 +30800,7 @@ int main(int argc, char **argv)
 		if (Class listener = NSClassFromString(@"IOSurfaceSharedEventListener"))
 			test_reply_reader_event(listener);
 		test_encoder_owners();
+		test_render_device_ownership();
 		test_encoder_owner_asked_on_another_thread();
 		test_command_buffer_event_ops();
 		test_message_reserve();
@@ -30652,6 +30812,8 @@ int main(int argc, char **argv)
 		test_parallel_sub_encoders_on_threads();
 		test_command_buffer_keeps_once();
 		test_mixed_kept_prefix();
+		test_surface_plan_at_commit();
+		test_surface_resident_stages();
 		test_resource_array_wire_boundaries();
 		test_resource_ids();
 		test_reply_reader_arm();

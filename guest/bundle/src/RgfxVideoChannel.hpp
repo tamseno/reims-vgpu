@@ -31,6 +31,19 @@
 
 namespace rgfx::video {
 
+/// A decode slot starts at the next power of two for its padded access unit.
+/// Smaller streams can use all eight slots without reserving a quarter MiB
+/// apiece. Grow a used slot to at least that much to limit reallocations.
+constexpr size_t bitstreamCapacity(size_t padded, bool growing)
+{
+	if (!padded || padded > SIZE_MAX / 2 + 1)
+		return 0;
+	size_t capacity = growing ? 256 * 1024 : 16 * 1024;
+	while (capacity < padded)
+		capacity *= 2;
+	return capacity;
+}
+
 /// The host's answers for `codec` (RGFX_VIDEO_CODEC_*) in `direction` (RGFX_VIDEO_DECODE or
 /// RGFX_VIDEO_ENCODE), from the process's device: null where the process has no device of ours
 /// or the host's hardware lacks the codec.

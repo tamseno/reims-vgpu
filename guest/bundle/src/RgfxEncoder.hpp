@@ -51,6 +51,7 @@
 #include "RgfxMemoryShadow.hpp"
 #include "RgfxObjectModel.hpp"
 #include "RgfxRingWriter.hpp"
+#include "RgfxSurfacePlan.hpp"
 #include "reims_graphics_wire.h"
 
 /// A block of the device region a command buffer's message lies in, from its queue's pool
@@ -432,8 +433,13 @@ public:
 		if (m_surfaceWrites.empty() || m_surfaceWrites.back() != shadow)
 			m_surfaceWrites.push_back(std::move(shadow));
 	}
-	/// The copies recorded so far, which the caller now holds.
-	std::vector<std::shared_ptr<void>> takeSurfaceWrites() { return std::move(m_surfaceWrites); }
+	/// Taken first at commit. Keep each written view once, and settle the
+	/// read-only list for takeSurfaceUses() in the same pass.
+	std::vector<std::shared_ptr<void>> takeSurfaceWrites()
+	{
+		rgfxPlanSurfaces(m_surfaceWrites, m_surfaceUses);
+		return std::move(m_surfaceWrites);
+	}
 	/// Records that the command buffer uses the IOSurface view `shadow`, whose block is cached
 	/// on the host (opaque here: the Metal shell's RgfxSurfaceShadow), once for a run of the
 	/// same view. Held until taken.
@@ -442,7 +448,7 @@ public:
 		if (m_surfaceUses.empty() || m_surfaceUses.back() != shadow)
 			m_surfaceUses.push_back(std::move(shadow));
 	}
-	/// The uses recorded so far, which the caller now holds.
+	/// Taken after takeSurfaceWrites(), in first-use order, omitting writes.
 	std::vector<std::shared_ptr<void>> takeSurfaceUses() { return std::move(m_surfaceUses); }
 	/// Records that the command buffer runs a pipeline the host is not known to have compiled:
 	/// `compiled`, false as yet, or null where the caller cannot tell which it runs (an indirect

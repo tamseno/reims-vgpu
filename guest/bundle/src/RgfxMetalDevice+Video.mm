@@ -50,10 +50,6 @@ constexpr uint32_t kMaxLayoutAlignment = 4096;
 // last read its buffer only where this many are in flight.
 constexpr size_t kBitstreams = 8;
 
-// The least a bitstream buffer holds; one grows to the next power of two that holds an
-// access unit.
-constexpr size_t kBitstreamMin = 256 * 1024;
-
 // The source surfaces an encode session keeps textures over, past which the least recently used
 // goes: an encoder's pool of frames, which VideoToolbox hands it again and again. Each texture
 // holds its surface, so the few kept hold little.
@@ -359,14 +355,16 @@ id<MTLBuffer> copyAccessUnit(rgfx::video::Session *session, const rgfx::video::D
 		lead++;
 	const size_t bytes = decode.size - lead;
 	const size_t alignment = bitstreamAlignment(session->codec);
+	if (bytes > SIZE_MAX - (alignment - 1))
+		return nil;
 	const size_t padded = (bytes + alignment - 1) & ~(alignment - 1);
 	auto &slot = session->bitstreams[session->nextBitstream++ % kBitstreams];
 	[slot.reader waitUntilCompleted];
 	slot.reader = nil;
 	if (slot.buffer == nil || slot.buffer.length < padded) {
-		size_t length = kBitstreamMin;
-		while (length < padded)
-			length *= 2;
+		const size_t length = rgfx::video::bitstreamCapacity(padded, slot.buffer != nil);
+		if (!length)
+			return nil;
 		slot.buffer = [session->device newBufferWithLength:length
 		                                           options:MTLResourceStorageModeShared];
 		if (slot.buffer == nil || slot.buffer.contents == nullptr) {

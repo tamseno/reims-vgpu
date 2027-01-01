@@ -313,7 +313,7 @@ struct RgfxSurfaceRefillAsk {
 /// the kext's RgfxSurfaceRefill.hpp). The host fills the
 /// surface's device cache from its pages before the buffer's work where the cache holds an older
 /// generation, or the use asks it again. The answer
-/// is every surface the buffer uses, taken from `enc`, for its post to name its order by
+/// is every view the buffer only reads, taken from `enc`, for its post to name its order by
 /// (rgfxIOSurfaceNameOrder). The uses that ask a refill are added to `refills`, for a post that
 /// fails (rgfxIOSurfaceRefillsLost).
 std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
@@ -326,7 +326,7 @@ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
 void rgfxIOSurfaceRefillsLost(const std::vector<RgfxSurfaceRefillAsk> &refills);
 
 /// At the post of the command buffer of queue `queueObjId`, just before it goes on its ring:
-/// where the buffer uses or writes a surface (`uses`, rgfxIOSurfaceNameUses' answer, and
+/// where the buffer reads or writes a surface (`reads`, rgfxIOSurfaceNameUses' answer, and
 /// `writes`), names in `enc`'s op stream, once (RGFX_OP_SURFACE_ORDER), the buffers of other queues
 /// it runs after: each queue once, at its highest seqno, of the writers of every surface it uses,
 /// and the readers of every surface it writes, as the blocks hold them now. The post is where the
@@ -342,7 +342,7 @@ void rgfxIOSurfaceRefillsLost(const std::vector<RgfxSurfaceRefillAsk> &refills);
 /// a seqno of 0, none, for the upload's own buffer, whose op has it signal its end.
 std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameOrder(
     RgfxEncoder *_Nonnull enc, const std::vector<std::shared_ptr<void>> &writes,
-    const std::vector<std::shared_ptr<void>> &uses, uint64_t queueObjId,
+    std::vector<std::shared_ptr<void>> reads, uint64_t queueObjId,
     const RgfxSurfaceOrderWait *_Nullable upload,
     std::vector<RgfxSurfaceOrderWait> *_Nonnull named);
 

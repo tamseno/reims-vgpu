@@ -48,6 +48,20 @@ public:
 		return static_cast<Entry>(m_peek(m_array, peekName(), index));
 	}
 
+	// Hand each result to the caller in the full expression that reads
+	// it. A pass takes its own strong reference to each non-nil entry.
+	template <typename Read>
+	void visit(uint32_t count, Read &&read) const
+	{
+		for (uint32_t index = 0; index < count; ++index) {
+			using Entry = decltype(m_array[index]);
+			if (m_peek != nullptr)
+				read(index, static_cast<Entry>(m_peek(m_array, peekName(), index)));
+			else
+				read(index, m_array[index]);
+		}
+	}
+
 private:
 	typedef id (*Peek)(id, SEL, NSUInteger);
 	// Looked up once: a pass reads its descriptor's entries several times.

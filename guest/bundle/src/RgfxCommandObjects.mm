@@ -934,18 +934,18 @@ uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
 
 	uint32_t count = 0;
 	const auto attachments = RgfxEntriesOf(d.colorAttachments);
-	for (uint32_t i = 0; i < kRgfxPassColors; i++) {
-		MTLRenderPassColorAttachmentDescriptor *attachment = attachments[i];
-		if (attachment == nil)
-			continue;
+	auto take = [&](uint32_t i, __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *a) {
+		if (a == nil)
+			return;
 		auto &color = textures->colors[i].emplace();
-		color.descriptor = attachment;
-		color.texture = attachment.texture;
-		color.resolve = attachment.resolveTexture;
+		color.descriptor = a;
+		color.texture = a.texture;
+		color.resolve = a.resolveTexture;
 		color.textureId = rgfxId(color.texture);
 		if (color.textureId != 0)
 			count = i + 1;
-	}
+	};
+	attachments.visit(kRgfxPassColors, take);
 	for (uint32_t i = 0; i < count; i++) {
 		if (const auto &color = textures->colors[i])
 			fillColor(&colors[i], *color);
@@ -2329,9 +2329,32 @@ RGFX_ANSWERS(dispatch_group_t, rgfxCommittedGroup, _committedGroup)
 - (void)rgfxEndUploads;
 - (void)rgfxGoesOnIn:(RgfxEncoder *)enc uploads:(const std::shared_ptr<RgfxUploadArena> &)uploads;
 @end
+// One weak reference for the serial encoders of this buffer. A caller may
+// still ask an ended encoder for its device after releasing the buffer.
+// Nothing here owns the buffer, the queue, the device, or a GPU resource.
+struct RgfxSerialRender {
+	explicit RgfxSerialRender(id<MTLDevice> d) : device(d) {}
+	__weak id<MTLDevice> device;
+};
+
+static BOOL rgfxRenderMeshes(__unsafe_unretained id<MTLDevice> device)
+{
+	static std::atomic<uintptr_t> sMeshDeviceCache{0};
+	const SEL meshSel = @selector(rgfxMakesMeshPipelines);
+	return rgfxClassRespondsCached(sMeshDeviceCache, (id)device, meshSel) &&
+	       [(id<RgfxMeshPipelineDevice>)device rgfxMakesMeshPipelines];
+}
+
 // The encoders' inline bytes go to their command buffer's upload arena, handed over as the
 // command buffer vends them.
 @interface RgfxRenderCommandEncoder ()
+- (instancetype)initWithEncoder:(RgfxEncoder *)enc
+                         serial:(const std::shared_ptr<RgfxSerialRender> &)serial
+                         buffer:(RgfxCmdBuffer *)buffer
+                        uploads:(const std::shared_ptr<RgfxUploadArena> &)uploads
+                     descriptor:(MTLRenderPassDescriptor *)descriptor
+                         meshes:(BOOL)meshes
+                         openGL:(BOOL)openGL NS_DESIGNATED_INITIALIZER;
 // At a draw: each stage's bound textures over IOSurfaces its function writes, as written. Direct:
 // a draw calls it with no message.
 - (void)rgfxNoteDrawWrites __attribute__((objc_direct));
@@ -2438,6 +2461,7 @@ enum RgfxStage : unsigned {
 };
 
 @implementation RgfxCmdBuffer {
+	std::shared_ptr<RgfxSerialRender> _serialRender;
 	RgfxCommandQueue *_queue; // kept alive, as Metal's command buffers keep their queue
 	RgfxEncoder *_encoder; // owned: built incrementally, posted on commit
 	BOOL _retained;
@@ -2571,8 +2595,8 @@ enum RgfxStage : unsigned {
 	// The IOSurface copies this buffer writes, written back to their surfaces' pages
 	// when it completes (RgfxIOSurface.h).
 	std::vector<std::shared_ptr<void>> _surfaceWrites;
-	// The IOSurface views it uses, taken from its encoder at its commit, for its post to name its
-	// order by (rgfxIOSurfaceNameOrder); let go of there.
+	// Unique read-only views in first-use order. The post samples the
+	// writer slots then takes the same array as _surfaceReads.
 	std::vector<std::shared_ptr<void>> _surfaceUses;
 	// Those of its uses that ask the host to fill a device cache again, until its post
 	// (rgfxIOSurfaceRefillsLost).
@@ -2938,18 +2962,22 @@ RGFX_ANSWERS(RgfxEncoder *, rgfxBuilder, _encoder)
 {
 	[self rgfxEndAtSecondEncoder:"renderCommandEncoderWithDescriptor:"];
 	BOOL openGL = NO;
-	if (!beginRenderPass(_encoder, self.device, renderPassDescriptor, &openGL))
+	id<MTLDevice> device = self.device;
+	if (!beginRenderPass(_encoder, device, renderPassDescriptor, &openGL))
 		return nil;
 #if RgfxMakesResidencySets
 	[self rgfxDeclareOverBuffers:[self rgfxSetsInUse] pass:renderPassDescriptor];
 #endif
-	RgfxRenderCommandEncoder *enc = [[RgfxRenderCommandEncoder alloc] initWithEncoder:_encoder
-	                                                                          emitEnd:YES
-	                                                                           device:self.device];
-	[enc rgfxSetCommandBuffer:self];
-	[enc rgfxSetUploads:_uploads];
-	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
-	[enc rgfxSetOpenGLPass:openGL];
+	if (!_serialRender)
+		_serialRender = std::make_shared<RgfxSerialRender>(device);
+	RgfxRenderCommandEncoder *enc =
+	    [[RgfxRenderCommandEncoder alloc] initWithEncoder:_encoder
+	                                               serial:_serialRender
+	                                               buffer:self
+	                                              uploads:_uploads
+	                                           descriptor:renderPassDescriptor
+	                                               meshes:rgfxRenderMeshes(device)
+	                                               openGL:openGL];
 	if (openGL && _cutsPasses) {
 		if (const char *why = [enc rgfxCutsPass:renderPassDescriptor])
 			[self rgfxCutsNoPassFor:why];
@@ -3402,10 +3430,9 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
 	std::vector<RgfxSurfaceOrderWait> order;
 	RgfxSurfaceOrderWait upload = {};
 	bool afterUpload = [queue rgfxNameUpload:&upload];
-	_surfaceReads =
-	    rgfxIOSurfaceNameOrder(_encoder, _surfaceWrites, _surfaceUses, queue.rgfxObjId,
-	                           afterUpload || _isUpload ? &upload : nullptr, &order);
-	_surfaceUses.clear();
+	_surfaceReads = rgfxIOSurfaceNameOrder(_encoder, _surfaceWrites, std::move(_surfaceUses),
+	                                       queue.rgfxObjId, afterUpload || _isUpload ? &upload : nullptr,
+	                                       &order);
 	// The copies it writes, named among their writers once it is posted: its completion may
 	// clear _surfaceWrites by then.
 	std::vector<std::shared_ptr<void>> written = _surfaceWrites;
@@ -5473,7 +5500,8 @@ RGFX_LOG_UNRECOGNIZED
 	if (self) {
 		_enc = enc;
 		_commandBufferLock = OS_UNFAIR_LOCK_INIT;
-		_device = device;
+		if (device != nil)
+			_device = device;
 		_traceId = RgfxNextTraceObjectId();
 	}
 	return self;
@@ -5685,6 +5713,7 @@ RGFX_ANSWERS(NSString *, label, _encLabel)
 	// at its end (RgfxEncoder::SegmentOf); null for an encoder of its own pass.
 	std::unique_ptr<RgfxEncoder> _segment;
 	BOOL _emitEnd;
+	std::shared_ptr<RgfxSerialRender> _serial;
 	id _pipeline; // the last pipeline set, whose functions' arguments are below
 	std::shared_ptr<RgfxUploadArena> _uploads; // the command buffer's, for inline bytes
 	RgfxUploadCursor _uploadCursor;              // the run of it this encoder fills
@@ -5832,16 +5861,45 @@ static constexpr uint64_t kCutLook = 8 * 1024;
 }
 
 - (instancetype)initWithEncoder:(RgfxEncoder *)enc
+                         serial:(const std::shared_ptr<RgfxSerialRender> &)serial
+                         buffer:(RgfxCmdBuffer *)buffer
+                        uploads:(const std::shared_ptr<RgfxUploadArena> &)uploads
+                     descriptor:(MTLRenderPassDescriptor *)descriptor
+                         meshes:(BOOL)meshes
+                         openGL:(BOOL)openGL
+{
+	self = [super initWithEncoder:enc device:nil];
+	if (self) {
+		_serial = serial;
+		// Not published yet. The synchronized getter and endEncoding keep
+		// using the same strong slot.
+		_commandBufferHold = buffer;
+		_info = [buffer rgfxNewEncoderInfo];
+		_emitEnd = YES;
+		_uploads = uploads;
+		_tileWidth = descriptor.tileWidth;
+		_tileHeight = descriptor.tileHeight;
+		_meshes = meshes;
+		_openGLPass = openGL;
+		_restartIndex = kRgfxRestartAtAllOnes;
+		_cutAt = UINT64_MAX;
+	}
+	return self;
+}
+
+- (id<MTLDevice>)device
+{
+	return _serial ? _serial->device : [super device];
+}
+
+- (instancetype)initWithEncoder:(RgfxEncoder *)enc
                         emitEnd:(BOOL)emitEnd
                          device:(id<MTLDevice>)device
 {
 	self = [super initWithEncoder:enc device:device];
 	if (self) {
 		_emitEnd = emitEnd;
-		static std::atomic<uintptr_t> sMeshDeviceCache{0};
-		const SEL meshSel = @selector(rgfxMakesMeshPipelines);
-		_meshes = rgfxClassRespondsCached(sMeshDeviceCache, (id)device, meshSel) &&
-		          [(id<RgfxMeshPipelineDevice>)device rgfxMakesMeshPipelines];
+		_meshes = rgfxRenderMeshes(device);
 		_restartIndex = kRgfxRestartAtAllOnes;
 		_cutAt = UINT64_MAX;
 	}

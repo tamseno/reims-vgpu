@@ -469,10 +469,12 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 			kext &= ~static_cast<uint64_t>(kRgfxKextFeaturePool |
 			                               kRgfxKextFeaturePoolAddresses |
 			                               kRgfxKextFeaturePoolWriteCombined);
-		kext = rgfxAwaitKextWord(kext, owner->featureExt());
-		kext = rgfxBarrierKextWord(kext, owner->featureExt());
-		kext = rgfxBlockMessageKextWord(kext, owner->featureExt());
-		kext = rgfxHoldKextWord(rgfxShtexKextWord(kext, owner->featureExt()),
+		// Answer all four from the same live offer. A later call can see a new host.
+		const uint32_t offeredExt = owner->featureExt();
+		kext = rgfxAwaitKextWord(kext, offeredExt);
+		kext = rgfxBarrierKextWord(kext, offeredExt);
+		kext = rgfxBlockMessageKextWord(kext, offeredExt);
+		kext = rgfxHoldKextWord(rgfxShtexKextWord(kext, offeredExt),
 		                        owner->surfaceHold() ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0);
 		const uint32_t taken = owner->featureExtTaken();
 		if (!owner->surfaceHold() && (taken & RGFX_FEATURE_EXT_TEXTURE_CREATOR)) {
@@ -691,7 +693,10 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 	UInt64 objId = 0;
 	memcpy(&posts, message, sizeof(posts));
 	memcpy(&objId, message + kObjIdOffset, sizeof(objId));
-	const UInt32 type = rgfxSubmitAsks(posts, message, size, owner->featureExt());
+	// Only a block reference consults FEATURES_EXT. Its live BAR read can exit
+	// the guest, even when passing a plain create or destroy to rgfxSubmitAsks.
+	const UInt32 featuresExt = posts == RGFX_CMD_MESSAGE_IN_BLOCK ? owner->featureExt() : 0;
+	const UInt32 type = rgfxSubmitAsks(posts, message, size, featuresExt);
 	// Creates and destroys of the client's own objects only: QUEUE_CREATE goes through its own
 	// selector (its rings are checked), CONTEXT_CLOSE is the kext's (RgfxSubmitGate.hpp).
 	const bool pipeline = rgfxSubmitIsPipelineCreate(type);

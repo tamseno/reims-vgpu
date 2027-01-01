@@ -2379,63 +2379,12 @@ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
 	std::vector<std::shared_ptr<void>> uses = enc->takeSurfaceUses();
 	if (gCachedLive.load(std::memory_order_relaxed) == 0)
 		return uses;
-	constexpr size_t kLinearLimit = 16;
-	std::vector<RgfxSurfaceShadow *> named;
 	std::vector<RgfxOpSurfaceUse> ops;
-	// Open-addressed table of 1-based indexes into `named`/`ops`, allocated only once more than
-	// kLinearLimit distinct cached surfaces appear in a single command buffer.
-	std::vector<size_t> buckets;
-	auto hashShadow = [](const RgfxSurfaceShadow *s) -> size_t {
-		uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s));
-		h ^= h >> 16;
-		h *= 0x9e3779b97f4a7c15ull;
-		h ^= h >> 32;
-		return static_cast<size_t>(h);
-	};
-	auto rehash = [&](size_t cap) {
-		buckets.assign(cap, 0);
-		const size_t mask = cap - 1;
-		for (size_t i = 0; i < named.size(); i++) {
-			size_t slot = hashShadow(named[i]) & mask;
-			while (buckets[slot] != 0)
-				slot = (slot + 1) & mask;
-			buckets[slot] = i + 1;
-		}
-	};
+	// takeSurfaceWrites() put each view in exactly one of these lists.
 	auto name = [&](const std::shared_ptr<void> &p, bool writes) {
 		auto *s = static_cast<RgfxSurfaceShadow *>(p.get());
 		if (!s->cached)
 			return;
-		size_t insertSlot = 0;
-		if (named.size() < kLinearLimit) {
-			auto it = std::find(named.begin(), named.end(), s);
-			if (it != named.end()) {
-				if (writes)
-					ops[it - named.begin()].flags |= RGFX_SURFACE_USE_WRITES;
-				return;
-			}
-		} else {
-			if (buckets.empty())
-				rehash(64);
-			else if ((named.size() + 1) * 2 > buckets.size())
-				rehash(buckets.size() * 2);
-			const size_t mask = buckets.size() - 1;
-			size_t slot = hashShadow(s) & mask;
-			while (buckets[slot] != 0) {
-				const size_t idx = buckets[slot] - 1;
-				if (named[idx] == s) {
-					if (writes)
-						ops[idx].flags |= RGFX_SURFACE_USE_WRITES;
-					return;
-				}
-				slot = (slot + 1) & mask;
-			}
-			insertSlot = slot;
-		}
-		const size_t idx = named.size();
-		named.push_back(s);
-		if (!buckets.empty())
-			buckets[insertSlot] = idx + 1;
 		RgfxOpSurfaceUse op = {};
 		op.block_offset = s->block.offset;
 		// As the kext left it at the surface's last read-write CPU lock, in any process.
@@ -2466,37 +2415,28 @@ void rgfxIOSurfaceRefillsLost(const std::vector<RgfxSurfaceRefillAsk> &refills)
 
 std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameOrder(
     RgfxEncoder *enc, const std::vector<std::shared_ptr<void>> &writes,
-    const std::vector<std::shared_ptr<void>> &uses, uint64_t queueObjId,
+    std::vector<std::shared_ptr<void>> reads, uint64_t queueObjId,
     const RgfxSurfaceOrderWait *upload, std::vector<RgfxSurfaceOrderWait> *named)
 {
-	std::vector<std::shared_ptr<void>> reads;
 	named->clear();
-	if (uses.empty() && writes.empty() && upload == nullptr)
+	if (reads.empty() && writes.empty() && upload == nullptr)
 		return reads;
 	// The buffers of other queues it runs after, as the surfaces' blocks name them now: of each
 	// surface it writes, the writers and the readers; of each it only reads, the writers. Each
 	// was posted before its slot named it, so before this post.
-	std::vector<RgfxSurfaceShadow *> seen;
 	std::vector<RgfxSurfaceOrderWait> waits;
 	if (upload != nullptr && upload->seqno != 0)
 		waits.push_back(*upload);
 	for (const auto &w : writes) {
 		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
-		if (std::find(seen.begin(), seen.end(), s) != seen.end())
-			continue;
-		seen.push_back(s);
 		if (s->writers != nullptr)
 			nameSlots(s->writers, queueObjId, waits);
 		nameSlots(s->readers, queueObjId, waits);
 	}
-	for (const auto &u : uses) {
+	for (const auto &u : reads) {
 		auto *s = static_cast<RgfxSurfaceShadow *>(u.get());
-		if (std::find(seen.begin(), seen.end(), s) != seen.end())
-			continue;
-		seen.push_back(s);
 		if (s->writers != nullptr)
 			nameSlots(s->writers, queueObjId, waits);
-		reads.push_back(u);
 	}
 	enc->prependSurfaceOrder(waits.data(), waits.size());
 	*named = std::move(waits);
@@ -2634,53 +2574,35 @@ RgfxRegion *rgfxIOSurfaceWritesRegion(const std::vector<std::shared_ptr<void>> &
 	return nullptr;
 }
 
-// The surfaces of `writes` with shared blocks in `region`, each once: a process's own block names
-// no surface the kext knows, and no other process reads it.
-static std::vector<RgfxSurfaceShadow *>
-rgfxSharedWrites(RgfxRegion *region, const std::vector<std::shared_ptr<void>> &writes)
-{
-	std::vector<RgfxSurfaceShadow *> named;
-	for (const auto &w : writes) {
-		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
-		if (!s->shared || s->region != region ||
-		    std::find(named.begin(), named.end(), s) != named.end()) {
-			continue;
-		}
-		named.push_back(s);
-	}
-	return named;
-}
-
-static std::vector<uint64_t> rgfxWriteWords(const std::vector<RgfxSurfaceShadow *> &named)
-{
-	std::vector<uint64_t> words;
-	words.reserve(named.size() * 2);
-	for (const RgfxSurfaceShadow *s : named) {
-		words.push_back(s->block.offset);
-		words.push_back(s->surfaceId);
-	}
-	return words;
-}
-
+// One offset and id per shared view of this region, in commit order.
+// A private block names no surface the kext knows.
 std::vector<uint64_t> rgfxIOSurfaceWriteWords(RgfxRegion *region,
                                               const std::vector<std::shared_ptr<void>> &writes)
 {
-	return rgfxWriteWords(rgfxSharedWrites(region, writes));
+	std::vector<uint64_t> words;
+	words.reserve(writes.size() * 2);
+	for (const auto &w : writes) {
+		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
+		if (s->shared && s->region == region) {
+			words.push_back(s->block.offset);
+			words.push_back(s->surfaceId);
+		}
+	}
+	return words;
 }
 
 void rgfxIOSurfaceWritesPosted(RgfxRegion *region, const std::vector<std::shared_ptr<void>> &writes,
                                uint64_t queueObjId, uint64_t seqno)
 {
-	const std::vector<RgfxSurfaceShadow *> named = rgfxSharedWrites(region, writes);
-	const std::vector<uint64_t> words = rgfxWriteWords(named);
+	const std::vector<uint64_t> words = rgfxIOSurfaceWriteWords(region, writes);
 	region->noteSurfaceWrites(queueObjId, seqno, words.data(),
 	                          static_cast<uint32_t>(words.size() / 2));
 	// The kext moved each surface's seed for the GPU's write, which a copy holds: the copy now
 	// stands for the surface as of that seed, over any write a CPU's lock held meanwhile is for.
-	for (RgfxSurfaceShadow *s : named) {
-		if (s->inPlace) {
+	for (const auto &w : writes) {
+		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
+		if (!s->shared || s->region != region || s->inPlace)
 			continue;
-		}
 		ViewLock g(s->lock);
 		s->setSynced(IOSurfaceGetSeed(s->surface));
 	}
@@ -2695,13 +2617,8 @@ void rgfxIOSurfaceNoteCommitted(const std::vector<std::shared_ptr<void>> &writes
                                 uint64_t queueObjId, uint64_t seqno,
                                 const std::vector<RgfxSurfaceOrderWait> &named)
 {
-	std::vector<RgfxSurfaceShadow *> done;
 	for (const auto &w : writes) {
 		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
-		if (std::find(done.begin(), done.end(), s) != done.end()) {
-			continue;
-		}
-		done.push_back(s);
 		s->noteWriter(queue, queueObjId, seqno, named);
 	}
 }
@@ -2770,13 +2687,8 @@ bool rgfxIOSurfaceWritesInPlace(const std::vector<std::shared_ptr<void>> &writes
 
 void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes)
 {
-	std::vector<RgfxSurfaceShadow *> done;
 	for (const auto &w : writes) {
 		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
-		if (std::find(done.begin(), done.end(), s) != done.end()) {
-			continue;
-		}
-		done.push_back(s);
 		// A copy beside the view in place: under a read-write lock, which has the device cache's
 		// next use take the pages. The kext was named none of its writes, so the lock waits for none
 		// of them; it is taken before the view's own lock.
