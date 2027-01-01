@@ -763,7 +763,7 @@ index 60d24714565e4e95c91c03272869db726ac53a55..3abb28d586308061f908486aefb4687f
      g_hash_table_destroy(s->routes);
      qemu_mutex_destroy(&s->read_lock);
 diff --git a/hw/display/reims-ram-prefault.h b/hw/display/reims-ram-prefault.h
-index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7832be209 100644
+index 53fb5ec37a6cad671bf6523454db157a8b54f045..1fe8202befb3c962367e8029344e2c8c3c3c1151 100644
 --- a/hw/display/reims-ram-prefault.h
 +++ b/hw/display/reims-ram-prefault.h
 @@ -12,11 +12,9 @@
@@ -781,17 +781,18 @@ index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7
   * - nothing below 1 MiB, whose mapping the chipset changes as the firmware
   *   starts;
   * - nothing once the host has less than a quarter of its memory available,
-@@ -37,6 +35,9 @@
+@@ -37,6 +35,10 @@
 
  /* The most a call takes, at an address of its multiple. */
  #define REIMS_RAM_PREFAULT_SLICE (2 * MiB)
 +/* The immediate phase before the lower-priority tail of a WHPX
 + * prefault. This is not a cap on RAM covered by the whole operation. */
 +#define REIMS_RAM_PREFAULT_MAX (8 * GiB)
++#define REIMS_RAM_FRONT_MAX (3 * REIMS_RAM_PREFAULT_MAX)
  /* Where the RAM taken starts. */
  #define REIMS_RAM_PREFAULT_FLOOR (1 * MiB)
  /* A PC has two ranges of RAM; a machine with more has the first ones taken. */
-@@ -49,10 +50,12 @@ typedef struct ReimsRamPrefault {
+@@ -49,10 +51,12 @@ typedef struct ReimsRamPrefault {
      struct {
          uint64_t gpa;
          uint64_t size;
@@ -805,14 +806,16 @@ index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7
      uint64_t maps;     /* the maps so far */
      unsigned refusals; /* the calls that failed on RAM still mapped */
      bool ended;        /* nothing more is taken, whatever is mapped */
-@@ -65,7 +68,21 @@ typedef struct ReimsRamPrefaultSlice {
+@@ -65,7 +69,24 @@ typedef struct ReimsRamPrefaultSlice {
      uint64_t map;
  } ReimsRamPrefaultSlice;
 
 -/* The bytes of the ranges mapped, from the floor up. */
 +/*
-+ * Dynamic RAM prefault budget: reserve one quarter of host physical memory,
-+ * align down to a 2 MiB slice, and fail closed on inconsistent statistics.
++ * Leave at least one quarter of host RAM available. On a large machine
++ * the remaining headroom is not an estimate of the guest's working set.
++ * Cap speculative work at the bounded startup pass. Larger guests can
++ * still demand-map the rest of their memory on first access.
 + * Each slice still rechecks live host availability before advising WHPX.
 + */
 +static inline uint64_t reims_ram_prefault_budget(uint64_t total,
@@ -821,14 +824,15 @@ index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7
 +    if (!total || available > total || available <= total / 4) {
 +        return 0;
 +    }
-+    return QEMU_ALIGN_DOWN(available - total / 4, REIMS_RAM_PREFAULT_SLICE);
++    return MIN(QEMU_ALIGN_DOWN(available - total / 4, REIMS_RAM_PREFAULT_SLICE),
++               REIMS_RAM_FRONT_MAX);
 +}
 +
 +/* The bytes of the ranges mapped, within the bounds above. */
  static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
  {
      uint64_t bytes = 0;
-@@ -77,6 +94,18 @@ static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
+@@ -77,6 +98,18 @@ static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
      return bytes;
  }
 
@@ -847,7 +851,7 @@ index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7
  /*
   * The guest's address space has [@gpa, @gpa + @size) of the machine's RAM
   * from now on, with none of it taken.
-@@ -90,8 +119,25 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
+@@ -90,8 +123,25 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
      if (ram->ended || gpa >= end || ram->count == REIMS_RAM_PREFAULT_RANGES) {
          return;
      }
@@ -874,7 +878,7 @@ index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7
      ram->ranges[ram->count].done = 0;
      ram->ranges[ram->count].map = ++ram->maps;
      ram->count++;
-@@ -129,6 +175,25 @@ static inline bool reims_ram_prefault_next(const ReimsRamPrefault *ram,
+@@ -129,6 +179,25 @@ static inline bool reims_ram_prefault_next(const ReimsRamPrefault *ram,
          if (ram->ranges[i].done == ram->ranges[i].size) {
              continue;
          }
@@ -900,7 +904,7 @@ index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7
          gpa = ram->ranges[i].gpa + ram->ranges[i].done;
          slice->gpa = gpa;
          slice->size = MIN(ram->ranges[i].size - ram->ranges[i].done,
-@@ -196,4 +261,63 @@ static inline bool reims_ram_prefault_spares(uint64_t total,
+@@ -196,4 +265,62 @@ static inline bool reims_ram_prefault_spares(uint64_t total,
      return available >= total / 4 + REIMS_RAM_PREFAULT_SLICE;
  }
 
@@ -908,7 +912,6 @@ index 53fb5ec37a6cad671bf6523454db157a8b54f045..a6b4512bb55d0740c519fb4fe4301ed7
 + * One bounded startup pass on WHPX. The primary thread counts toward the
 + * limit. No extra thread on small hosts or without the dynamic RAM budget.
 + */
-+#define REIMS_RAM_FRONT_MAX (12 * GiB)
 +#define REIMS_RAM_FRONT_WORKERS 4
 +
 +typedef struct ReimsRamFront {
@@ -3178,13 +3181,41 @@ index 0000000000000000000000000000000000000000..a867ff1d253d7011949cfc1c0cb12418
 +    return g_test_run();
 +}
 diff --git a/tests/unit/test-reims-ram-prefault.c b/tests/unit/test-reims-ram-prefault.c
-index 68eaa206d102ffe70db85676ea463c641d3886a7..9a3b18c124b4ac99abb22ccfeb814c17c51123ff 100644
+index 68eaa206d102ffe70db85676ea463c641d3886a7..9304edb9ab08fbd9f155ff2723701105e4fa0727 100644
 --- a/tests/unit/test-reims-ram-prefault.c
 +++ b/tests/unit/test-reims-ram-prefault.c
-@@ -193,9 +193,173 @@ static void test_a_host_short_of_memory_is_left_alone(void)
+@@ -193,9 +193,203 @@ static void test_a_host_short_of_memory_is_left_alone(void)
      g_assert_false(reims_ram_prefault_spares(0, 0));
  }
 
++static void test_dynamic_prefault_budget(void)
++{
++    const uint64_t total = 128 * GiB;
++    const uint64_t reserve = total / 4;
++    const uint64_t step = REIMS_RAM_PREFAULT_SLICE;
++    const uint64_t ceiling = REIMS_RAM_FRONT_MAX;
++    ReimsRamPrefault ram = { .budgeted = true };
++
++    g_assert_cmpuint(reims_ram_prefault_budget(0, 0), ==, 0);
++    g_assert_cmpuint(reims_ram_prefault_budget(total, total + 1), ==, 0);
++    g_assert_cmpuint(reims_ram_prefault_budget(total, reserve - 1), ==, 0);
++    g_assert_cmpuint(reims_ram_prefault_budget(total, reserve + step - 1), ==, 0);
++    g_assert_cmpuint(reims_ram_prefault_budget(total, reserve + step), ==, step);
++    g_assert_cmpuint(reims_ram_prefault_budget(total, reserve + ceiling - 1),
++                     ==, ceiling - step);
++    g_assert_cmpuint(reims_ram_prefault_budget(16 * GiB, 13 * GiB), ==, 9 * GiB);
++
++    /* Capping the mapping must preserve both low RAM and the high end. */
++    ram.budget = reims_ram_prefault_budget(total, total);
++    g_assert_cmpuint(ram.budget, ==, ceiling);
++    reims_ram_prefault_map(&ram, 0, 3 * GiB);
++    reims_ram_prefault_map(&ram, 4 * GiB, 61 * GiB);
++    g_assert_cmpuint(ram.count, ==, 2);
++    g_assert_cmpuint(reims_ram_prefault_mapped(&ram), ==, ceiling);
++    g_assert_cmpuint(ram.ranges[0].gpa, ==, 1 * MiB);
++    g_assert_cmpuint(ram.ranges[1].gpa + ram.ranges[1].size, ==, 65 * GiB);
++}
++
 +static void test_front_workers(void)
 +{
 +    ReimsRamPrefault ram = { .budgeted = true, .budget = 20 * GiB };
@@ -3203,20 +3234,20 @@ index 68eaa206d102ffe70db85676ea463c641d3886a7..9a3b18c124b4ac99abb22ccfeb814c17
 +
 +static void test_front_cap(void)
 +{
-+    ReimsRamPrefault ram = { .budgeted = true, .budget = 20 * GiB };
++    ReimsRamPrefault ram = { .budgeted = true, .budget = 32 * GiB };
 +    ReimsRamFront front = { 0 };
 +    ReimsRamPrefaultSlice slice;
 +
 +    reims_ram_prefault_map(&ram, MiB, GiB - MiB);
-+    reims_ram_prefault_map(&ram, 4 * GiB, 20 * GiB);
++    reims_ram_prefault_map(&ram, 4 * GiB, 32 * GiB);
 +    while (reims_ram_front_claim(&ram, &front, &slice)) {
 +        g_assert_cmpuint(slice.size, >, 0);
 +        g_assert_cmpuint(slice.size, <=, REIMS_RAM_PREFAULT_SLICE);
 +        reims_ram_front_complete(&front, &slice);
 +    }
 +    g_assert_cmpuint(front.pending, ==, 0);
-+    g_assert_cmpuint(front.issued, ==, 12 * GiB);
-+    g_assert_cmpuint(reims_ram_prefault_done(&ram), ==, 12 * GiB);
++    g_assert_cmpuint(front.issued, ==, 24 * GiB);
++    g_assert_cmpuint(reims_ram_prefault_done(&ram), ==, 24 * GiB);
 +    /* Next byte belongs to the original paced, serial tail. */
 +    assert_next(&ram, 13 * GiB - MiB, MiB);
 +    g_assert_true(reims_ram_prefault_next(&ram, &slice));
@@ -3346,6 +3377,8 @@ index 68eaa206d102ffe70db85676ea463c641d3886a7..9a3b18c124b4ac99abb22ccfeb814c17
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/reims-ram-prefault/dynamic-budget",
++                    test_dynamic_prefault_budget);
 +    g_test_add_func("/reims-ram-prefault/high-first", test_high_first);
 +    g_test_add_func("/reims-ram-prefault/high-partial", test_high_partial);
 +    g_test_add_func("/reims-ram-prefault/front-workers", test_front_workers);
