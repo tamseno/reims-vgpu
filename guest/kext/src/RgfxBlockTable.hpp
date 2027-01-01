@@ -120,6 +120,9 @@ struct RgfxBlockTable {
 	uint64_t reservedBytes;
 	uint32_t reservedPeakCount;
 	uint64_t reservedPeakBytes;
+	// The first packed entries cover [start, end of the last one) without a gap.
+	// Kept under the table lock, shortened when a block leaves, never a next-fit hint.
+	uint32_t packed = 0;
 };
 
 enum RgfxBlockResult {
@@ -163,6 +166,8 @@ inline int64_t rgfxBlockIndex(const RgfxBlockTable &t, uint64_t offset)
 
 inline void rgfxBlockRemove(RgfxBlockTable &t, uint32_t at)
 {
+	if (at < t.packed)
+		t.packed = at;
 	if (t.blocks[at].reserved) {
 		t.reservedCount--;
 		t.reservedBytes -= t.blocks[at].size;
@@ -194,8 +199,16 @@ inline RgfxBlockResult rgfxBlockAlloc(RgfxBlockTable &t, const void *owner, uint
 	size = rgfxBlockAlignUp(size, kRgfxBlockPage);
 	if (t.count >= capacity)
 		return kRgfxBlockTableFull;
-	uint64_t cursor = t.start;
-	for (uint32_t at = 0; at <= t.count && cursor < end; at++) {
+	// Skip only proved-full bytes. Alignment gaps, however small, remain visible to
+	// every subsequent request. Rebuild a shortened prefix once, not on each allocation.
+	uint32_t first = t.packed;
+	uint64_t cursor = first ? t.blocks[first - 1].offset + t.blocks[first - 1].size : t.start;
+	while (first < t.count && cursor == t.blocks[first].offset) {
+		cursor += t.blocks[first].size;
+		first++;
+	}
+	t.packed = first;
+	for (uint32_t at = first; at <= t.count && cursor < end; at++) {
 		uint64_t start = rgfxBlockAlignUp(cursor, align);
 		uint64_t gapEnd = at < t.count && t.blocks[at].offset < end ? t.blocks[at].offset : end;
 		if (start <= gapEnd && size <= gapEnd - start) {
@@ -563,6 +576,8 @@ inline uint32_t rgfxBlockFreeOwner(RgfxBlockTable &t, const void *owner)
 		}
 		t.blocks[kept++] = b;
 	}
+	if (kept != t.count)
+		t.packed = 0; // Compaction may have removed a block anywhere in the prefix.
 	t.count = kept;
 	return freed;
 }

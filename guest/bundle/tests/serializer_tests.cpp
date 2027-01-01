@@ -6897,6 +6897,23 @@ void test_archive_file()
 	CHECK(out[1].architecture == in[1].architecture && out[1].entries == in[1].entries);
 	CHECK(file.size() == 8 + 4 + (4 + 19 + 4 + 2 * 33) + (4 + 13 + 4 + 33));
 
+	// The public writer skips empty architectures without copying the trees.
+	auto padded = in;
+	padded.insert(padded.begin() + 1, RgfxArchiveSection{});
+	CHECK(rgfxWriteArchiveFile(padded, true) == file);
+	CHECK(rgfxWriteArchiveFile({RgfxArchiveSection{}}, true).empty());
+	// A sorted writer is only an optimization: readers still take unsorted or
+	// repeated entries, with the same set semantics as a canonical file.
+	auto shuffled = file;
+	const size_t first = 12 + 4 + in[0].architecture.size() + 4;
+	for (size_t i = 0; i < 33; i++)
+		std::swap(shuffled[first + i], shuffled[first + 33 + i]);
+	CHECK(rgfxReadArchiveFile(shuffled.data(), shuffled.size(), out) == RgfxArchiveFileKind::Ours);
+	CHECK(rgfxWriteArchiveFile(out) == file);
+	std::memcpy(shuffled.data() + first, shuffled.data() + first + 33, 33);
+	CHECK(rgfxReadArchiveFile(shuffled.data(), shuffled.size(), out) == RgfxArchiveFileKind::Ours);
+	CHECK(out.size() == 2 && out[0].entries.size() == 1 && out[1].entries == in[1].entries);
+
 	for (size_t cut = 0; cut < file.size(); cut++)
 		CHECK(rgfxReadArchiveFile(file.data(), cut, out) == RgfxArchiveFileKind::Invalid);
 	std::vector<uint8_t> longer = file;

@@ -188,6 +188,14 @@ public:
 			fail();
 			return 0;
 		}
+		// A word holds the short fields even at the last bit of a byte. Do not
+		// read past the module when it ends at a mapping boundary.
+		const size_t byte = pos_ >> 3;
+		if (width <= 57 && bits_ / 8 - byte >= sizeof(uint64_t)) {
+			const uint64_t word = rgfxRead64(p_ + byte) >> (pos_ & 7);
+			pos_ += width;
+			return word & ((uint64_t(1) << width) - 1);
+		}
 		uint64_t v = 0;
 		for (unsigned got = 0; got < width;) {
 			const unsigned bit = pos_ & 7;
