@@ -587,6 +587,16 @@ allows it only on Macs with Apple silicon or a T2 chip. The app opens because th
 of an iMac with a T2 chip, but the VM has no such chip. A user told us of this; we haven't tried to
 pair an iPhone with the app ourselves.
 
+## High Performance Screen Sharing works only on some hosts
+
+When you connect to an Apple silicon guest from another Mac, Apple's Screen Sharing app offers a
+High Performance type. It needs a Linux host whose GPU encodes HEVC through VA-API, as AMD's and
+Intel's do, or a Linux or Windows host with an NVIDIA GPU. So far it has been tried on two Linux
+hosts alone: a PC with a GeForce RTX 4090 D, and an Arm board with a CIX P1, which sent only 3 to 10
+frames a second of a 4K display. Nobody has tried it with an AMD GPU or on Windows yet. It doesn't
+work on a Mac, nor on Windows with another GPU, where it may connect and show a black window. Choose
+Standard there.
+
 ## An Intel Mac VM's disk can still pause for a moment while macOS writes a lot of new data
 
 While macOS writes several gigabytes, as it does when it installs or downloads something large, the
@@ -603,7 +613,9 @@ purpose: macOS restarts by itself if its disk takes too long to save.
 If the VM's disk file is on a slow drive or a network drive, a window can also stand still for
 seconds while an app is copied or starts, because macOS waits for its own writes to reach the disk.
 The rest of the desktop usually goes on. Put the VM's disk on an SSD in the computer. A window can
-stand still for other reasons too.
+stand still for other reasons too: if the disk is the cause, the VM's log (`logs/qemu.log` in its
+folder and in a bug report) has a line "disk 'disk' was slow" for that time ("disk 'root' was slow"
+in an arm64 VM).
 
 If the computer's drive doesn't answer at all, macOS restarts with a kernel panic after 43 seconds
 ("nvme: ... Command timeout."). On a Linux or Windows host, the VM waits instead. After 25 seconds it stands
@@ -871,11 +883,11 @@ and NVIDIA's and AMD's graphics cards can't read them.
 
 From the nightly release of December 31 on, our virtual GPU unpacks ordinary ASTC textures: flat
 pictures with 8 bits a color. In Maps on macOS 27.3, two buildings in Berlin that were all black from
-close up in the map view on an NVIDIA RTX 2080 are drawn in full with it. We haven't tried an AMD
-card yet. To get it before the next weekly release, run `reims-ctl update --channel nightly`, then
-shut the VM down and start it again. An unpacked texture takes several times the memory on your
-graphics card, so an app with many of them fills the card sooner. ETC2 textures, and ASTC ones in
-HDR or on cubes, are still missing.
+close up in the map view on an NVIDIA RTX 2080 are drawn in full with it, and an AMD Radeon 780M
+draws them in full too. To get it before the next weekly release, run `reims-ctl update --channel
+nightly`, then shut the VM down and start it again. An unpacked texture takes several times the
+memory on your graphics card, so an app with many of them fills the card sooner. ETC2 textures, and
+ASTC ones in HDR or on cubes, are still missing.
 
 ## A Cycles render on the GPU never starts in Blender 3.6
 

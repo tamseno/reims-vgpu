@@ -90,8 +90,9 @@ from the nightly of 30 December 2026 or the weekly release of 4 January 2027 on,
 `reims-ctl update --channel nightly` takes the nightly; an earlier one emulates every version.
 [install.md](install.md) says more, and `reims-ctl show mac` says what runs a VM.
 
-On Windows, Rootstock needs a PC with an Intel processor and the Windows Hypervisor Platform. A prebuilt
-release has it there from the nightly of 31 December 2026 or the weekly release of 4 January 2027 on.
+On Windows, Rootstock needs the Windows Hypervisor Platform. A prebuilt release has it there from the
+weekly release of 4 January 2027 on. Of the nightlies, those published from 31 December 2026 on have it
+for a PC with an Intel processor, and those from 1 January 2027 on for one with an AMD processor too.
 `reims-ctl doctor` says whether that is on and whether Rootstock runs on your CPU. If it doesn't, the VM
 is emulated, and a start says why. A VM on Rootstock takes more memory there than its RAM: one with 6 GB
 took 12.4 GB, its graphics included, on a PC with Intel graphics. A start warns you when Windows has
@@ -340,7 +341,9 @@ key (the Windows key on Windows) is the guest's ⌘. There's nothing to click fi
 moves in and out of the window freely, unless a game holds it (below). The window resizes as any
 other does, and a click on another window or the taskbar takes you out. **Ctrl+Alt+Super** together
 (**Ctrl+Alt+Win** on Windows) gives the host its shortcuts back until you next switch to the
-window; the title names those keys while the window holds the keyboard.
+window; the title names those keys while the window holds the keyboard. On Windows, the volume keys
+change the VM's volume alone while its window has the keyboard, and the release chord gives them
+back.
 
 On Linux and Windows, **Ctrl+Alt+Enter** takes the window into full screen, without a title bar,
 and out of it again, and the guest's resolution follows. It works on a window that opened

@@ -133,7 +133,8 @@ static void check_graphics(void) {
                                NULL,
                                NULL};
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     graphics_raised = 0;
     graphics_moved = 0;
@@ -148,6 +149,7 @@ static void check_graphics(void) {
     uint8_t *region = rvg_graphics_device_region(d, &size);
     CHECK(region != NULL && ((uintptr_t)region & 0xfff) == 0);
     CHECK(size >= RVG_GRAPHICS_ALLOCATIONS_OFFSET && (size & (size - 1)) == 0);
+    CHECK(size == RVG_GRAPHICS_REGION_SIZE);
     CHECK(rvg_graphics_device_mmio_read(d, 0x000) == 0x58464752); /* MAGIC, "RGFX" */
     CHECK(rvg_graphics_device_mmio_read(d, 0x014) == (uint32_t)size);
     CHECK(rvg_graphics_device_mmio_read(d, 0x018) == (uint32_t)(size >> 32));
@@ -256,17 +258,19 @@ static void check_graphics(void) {
 
 /* A graphics device of two displays with no windows: it offers MULTI_DISPLAY, FEATURES_HI's bit
  * 16; each display reads back, black with no scanout, at 1920 x 1080, and has its cursor at
- * (0, 0); a display past the count is refused with a size of 0 x 0; it has no scanouts and no
- * plug. The same device with a connected state offers DISPLAY_CONNECT, FEATURES_EXT's bit 4, has
- * its scanouts open from the guest's take to a reset, and plugs display 1 in and out. And the
- * configs the library refuses (more than RVG_GRAPHICS_DISPLAYS_MAX displays, display windows with
- * no window). */
+ * (0, 0); a display past the count is refused with a size of 0 x 0; a display takes the mode and
+ * the rate the host sets, and one past the count is refused; it has no scanouts and no plug. The
+ * same device with a connected state offers DISPLAY_CONNECT, FEATURES_EXT's bit 4, has its
+ * scanouts open from the guest's take to a reset, and plugs display 1 in and out. And the configs
+ * the library refuses (more than RVG_GRAPHICS_DISPLAYS_MAX displays, display windows with no
+ * window). */
 static void check_displays(void) {
     RvgGraphicsCallbacks cb;
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
     CHECK(d != NULL);
@@ -311,6 +315,22 @@ static void check_displays(void) {
         rvg_graphics_device_display_frame_at(d, 2, &count, &frame, &shown, &width, &height),
         RVG_ERR_INVALID_ARGUMENT);
     CHECK(width == 0 && height == 0);
+    CHECK_STATUS(rvg_graphics_device_set_headless_mode(d, 1, 1367, 768), RVG_OK);
+    count = 0;
+    CHECK_STATUS(
+        rvg_graphics_device_display_frame_at(d, 1, &count, &frame, &shown, &width, &height),
+        RVG_OK);
+    /* Each side down to even. */
+    CHECK(frame != NULL && width == 1366 && height == 768);
+    rvg_display_frame_release(frame);
+    CHECK_STATUS(rvg_graphics_device_set_headless_mode(d, 2, 1366, 768), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_set_headless_mode(NULL, 0, 1366, 768),
+                 RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(d, 1, 120000), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(d, 1, 999), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(d, 2, 60000), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(NULL, 0, 60000),
+                 RVG_ERR_INVALID_ARGUMENT);
     /* Without a connected state: no scanouts, never open, no plug. */
     uint64_t scanouts_size = 7;
     CHECK(rvg_graphics_device_scanouts(d, &scanouts_size) == NULL && scanouts_size == 0);
@@ -328,7 +348,7 @@ static void check_displays(void) {
     if (d) {
         CHECK((rvg_graphics_device_mmio_read(d, 0x058) >> 4) & 1);
         CHECK(rvg_graphics_device_scanouts(d, &scanouts_size) != NULL);
-        CHECK(scanouts_size == 256u << 20);
+        CHECK(scanouts_size == RVG_GRAPHICS_SCANOUTS_SIZE);
         CHECK(rvg_graphics_device_scanouts_open(d) == 0);
         /* No plug before the guest's take: it would not see the display. */
         CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 1, 1), RVG_ERR_INVALID_ARGUMENT);
@@ -398,7 +418,8 @@ static void check_snapshot(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
     CHECK(d != NULL);
@@ -547,7 +568,8 @@ static void check_memory_files(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
+        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
     /* The library holds its own duplicate: the host may close its descriptor. */
@@ -713,7 +735,8 @@ static int refused_create(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, &map, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
+        sizeof c, &cb, NULL, &map, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
     CHECK(d == NULL);
@@ -742,7 +765,8 @@ static int many_opens(void) {
         memset(&cb, 0, sizeof cb);
         cb.struct_size = sizeof cb;
         RvgGraphicsDeviceConfig c = {
-            sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
+            sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
+            NULL};
         RvgGraphicsDevice *d = NULL;
         CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
         CHECK(d != NULL);

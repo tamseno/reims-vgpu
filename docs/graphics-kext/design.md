@@ -1926,6 +1926,17 @@ sit in BAR0 from 0x800.
 | 0x05c | `DRIVER_FEATURES_EXT` | RW | the bits 64-95 the guest's driver took of those `FEATURES_EXT` offers that are taken ("Negotiated features", below); a write while `STATUS` is 1 is ignored, a reset clears it, and a read answers the bits taken |
 | 0x060 | `GUEST_CLOCK` | WO | whether the kext set the guest's clock at the last `RESUMED`: 1 where it did, 2 where it found no way to; and 3, once a start, from an arm64 kext that sets it at each one ("The resume", below); reads 0, and a host that does not know it ignores the write |
 
+**BAR0 as memory.** A host whose hypervisor maps no device of its process's
+into the guest, as VMware's, has no BAR0 whose accesses it could take. There
+the guest's `IOPCIDevice` is published by the host's own kext, with the
+property `RgfxRegisterMailbox`, and its BAR0 is a page of the guest's RAM:
+the kext's two drivers make each register access a request in that page,
+which the host carries out and answers (`guest/kext/src/RgfxRegisterMailbox.hpp`
+has the page's layout and protocol). No such host is in this repository, and
+QEMU's device has no such property: the drivers ask for it once as they start,
+and then reach the registers themselves (`rgfxDeviceRead32`,
+`guest/kext/src/RgfxDeviceBars.hpp`).
+
 **The wire's version.** `VERSION` reads `RGFX_VERSION`
 (`crates/reims-vgpu-graphics/src/wire.rs`), the version of the wire the host
 speaks. The kext's framebuffer and accelerator, and the option ROM, each
@@ -2617,8 +2628,11 @@ the host answers it. A queue's `QUEUE_CREATE` goes the same way, its rings
 checked to lie in the process's blocks, and is answered once the host has the
 rings. At the process's close or death the kext destroys its queues, then
 closes its context (`CONTEXT_CLOSE`: the host takes its objects out of its
-tables, lets go of them on a worker of its own, `reims-vgpu.graphics-closes-<n>`,
-and answers once it has and the context's command buffers have finished),
+tables, and its pages blocks' views once each of its `SURFACE_PAGES` still being
+carried out has made its own, as a thread killed in its wait for one leaves the
+block with no release; it lets go of them on a worker of its own,
+`reims-vgpu.graphics-closes-<n>`, and answers once it has and the context's
+command buffers have finished),
 then, on that answer only, frees its chunks of resource ids, its blocks and its
 slot of GPU addresses. A command
 buffer is decoded once the host has carried out every control-ring message of
@@ -2698,9 +2712,13 @@ block's views and device cache and of a buffer over a view at its destroy, and
 an `ICB_CREATE`. A worker runs the jobs of one key one at a time, in the order
 they were handed over, and different keys' at once, on at most four threads. The
 surface worker's key is the block, the ICB worker's the process, so a block's
-slow view holds up only that block's later jobs. A pages block's view made after
-its answer (`IMPORT_ADDRESSES_LATER`) and the let-go of views each have a worker
-of their own, so other blocks' `SURFACE_PAGES` do not wait behind them.
+slow view holds up only that block's later jobs. The control thread hands the
+`SURFACE_PAGES` of a pages block of 64 KiB and 16 runs at most to an idle thread
+of the surface worker's itself, where no earlier message is left that it would
+wait for and that takes no wait; else it goes to the block's lane. A pages
+block's view made after its answer (`IMPORT_ADDRESSES_LATER`) and the let-go of
+views each have a worker of their own, so other blocks' `SURFACE_PAGES` do not
+wait behind them.
 
 What the guest can tell apart from one thread: two `BUFFER_OVER_PAGES` of one
 process on different blocks are made in either order, which no answer orders,
@@ -5157,7 +5175,9 @@ would else take what the command was to write for written; the commands after it
 run. A command Metal itself refuses, one that names what is not there (a buffer
 offset set on an empty slot, a copy past a texture's levels, slices or bounds,
 an indirect dispatch whose arguments run past their buffer) and a refused draw
-are counted alone, and fail nothing. Where there is no stand-in (a message too
+are counted alone, and fail nothing. A copy between two textures that starts
+inside the destination and ends past its edge is no such command: it lands the
+texels inside, as a Mac's GPU does. Where there is no stand-in (a message too
 short to name its queue, a queue the process does not hold), the error status is
 posted at once. Nothing in this lane ends the offending context or its process
 on malformed input. The host runs each op in a refusal scope

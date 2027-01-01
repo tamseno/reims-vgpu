@@ -336,9 +336,9 @@
 //! completion (metal2vulkan-runtime's, its `buffer` module's docs, "Read-only memory"), so a GPU
 //! write through its buffers never reaches the pages, as Metal's GPU drops it. The platform makes
 //! that copy from the pages' runs where they lie in the guest's RAM ([`ViewRunImports`]), but for a
-//! long view read again at each commit whose runs cost more to read separately
-//! ([`copied_from_runs`]). A view copied so maps nothing: no one address has its bytes
-//! ([`SurfaceView::first`]), and a buffer over the block that
+//! long view whose copy it reads again at each commit, which is mapped where that takes the host
+//! few enough mappings ([`copied_from_runs`]). A view copied so maps
+//! nothing: no one address has its bytes ([`SurfaceView::first`]), and a buffer over the block that
 //! the platform keeps outside the import is made over the runs mapped for it alone
 //! ([`super::GraphicsDecoder::pages_buffer`]). A view of a read-only block is cached apart: such a
 //! block takes only a cached view whose import drops the GPU's writes,
@@ -3388,10 +3388,15 @@ const RUNS_READ_AGAIN: u64 = 1 << 20;
 /// commits take back what the mapping cost: **measured** 2026-12-27 on a Radeon 780M, of single 4 KiB
 /// pages, 5 us a commit either way for 64 KiB, 24 against 29 us for 1 MiB, whose mapping took 130
 /// us, and 1.0 against 2.2 ms for 16 MiB, whose mapping took 1.9 ms.
-/// Windows must split a placeholder and map and later unmap a section per piece. Read
-/// directly from long runs there, and cap the number of sections made for short runs at
-/// the page count of a short copy. A 4,557-piece read-only view held up the guest for
-/// 23 ms on Windows. The copy still reads the pages anew at each use.
+///
+/// Windows maps each run with a split of the address range and a mapping of its own, and takes each
+/// down again, so there a long view of more runs than [`RUNS_READ_AGAIN`] has pages, 256, is read
+/// from them too. **Measured** on Windows with an RTX 5080, of 4,557 single pages (pull request 447):
+/// 40 ms to make the view mapped and 4 from its runs, and 1.4 against 1.6 ms for each full copy
+/// after; of 513, 4.3 against 0.9 ms to make, and the same over 20 copies. A view with a run at
+/// address 0 is left to the mapping, which refuses it, and so is one made again at a saved address,
+/// which a copy refused from the runs would use up.
+/// Windows also reads directly where runs average at least four guest pages.
 fn copied_from_runs(access: PagesAccess, length: u64, runs: &[(u64, u64)]) -> bool {
     match access {
         PagesAccess::Writable => false,
@@ -9072,6 +9077,37 @@ pub(in crate::graphics) mod tests {
             runs[1].0 = 0;
             assert!(!copied_from_runs(PagesAccess::ReadOnly, len, &runs));
         }
+    }
+
+    /// A long view within the section budget still takes the mapped path. More
+    /// pieces must not change the refusal at address zero or consume a saved address.
+    #[test]
+    fn fragmented_read_only_views_keep_their_address_checks() {
+        use reims_vgpu_vulkan::core::platform::made_again::{self, ImportCapture, Number};
+        let count = RUNS_READ_AGAIN / GUEST_PAGE + 1;
+        let stride = 2 * GUEST_PAGE;
+        let len = count * stride;
+        let mut runs: Vec<_> = (1..=count).map(|i| (2 * i * stride, stride)).collect();
+        let direct = |runs: &[(u64, u64)]| {
+            copied_from_runs(PagesAccess::ReadOnly, runs.len().to_u64() * stride, runs)
+        };
+        assert!(!direct(&runs[1..]));
+        assert_eq!(direct(&runs), cfg!(windows));
+        let saved = ImportCapture {
+            imported: false,
+            alloc_len: len,
+            offset: 0,
+            len,
+            gpu_address: 0x6_0000_0000,
+            opaque_buffer_address: 1,
+            opaque_memory_address: 2,
+        };
+        made_again::with(Some(Number::Import(saved)), || {
+            assert!(!direct(&runs));
+            assert_eq!(made_again::import_asked(), Some(saved));
+        });
+        runs[1].0 = 0;
+        assert!(!direct(&runs));
     }
 
     /// On the rt platform, multi-run read-only and unchanging pages blocks are imported directly

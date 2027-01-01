@@ -1232,6 +1232,16 @@ again before the VM starts: a 100 GiB image with a snapshot answered its first
 read 0.27 s after QEMU's start there, against 0.02 s without the option.
 **Unknown**: how long the count takes on a hard disk.
 
+QEMU's log says so where a guest's read, write or flush takes 100 ms or longer
+(`block/accounting.c`), with its time and size, and a bug report carries that
+log: "disk 'disk' was slow: 9 flushes took 100 ms or more, the longest 1520 ms;
+a write took 310 ms (1024 KiB)". The first is told at once, and those of the
+next 20 s in one line, so a disk that is slow all the time makes three lines a
+minute. The time is the device's own count, from the guest's request to its
+answer, and a flush's wait for the writes before it is in it. A log without
+such a line had no slow disk, but for the last 20 s before a crash. A TRIM is
+left out.
+
 A window can stand while the guest's flushes wait. QuartzCore writes a
 signpost as an app presents a frame, and where the process's log buffer is
 full, that call waits for `logd`. `logd` waits in its own file writes for
@@ -1809,6 +1819,38 @@ gave 33,599 and 33,600 callbacks. Successful presents rose from 32,161 to
 The slowest five seconds rose from 89.09 to 159.20 presents/s. The number
 of whole seconds below 138 presents/s fell from 22 to zero. This measures
 the moving glass window, not the frame rate of arbitrary applications.
+
+### Windows hosts: drawing during a long compute command buffer
+
+**Measured by the change's author**, and not repeated here, on an RTX 3070
+(621.01), WHPX, x86-64 macOS 26.7.3, 24 GiB, display on. Two boots each of `2924cecdc` and `78b2de8e9` with the
+same guest driver. The columns give the old and new results in that order.
+The second pair ran the jobs in reverse order.
+Time from a render's due time to its completion in the guest, including
+late starts. The first render was due 1 ms after the compute queue's
+commit began, then one every 1/120 s per queue. None were dropped.
+
+| work in the guest | renders per build | p95, ms | over 1/30 s |
+|---|---:|---:|---:|
+| Changing filter sizes, one queue drawing | 1,536 | 41.76 → 4.99 | 166 → 15 |
+| 257 dispatches, 1, 2, 4 or 8 queues drawing | 2,400 | 39.08 → 6.04 | 231 → 0 |
+
+The filters used a compute encoder per pass and cleared 16 targets in
+the same process or another. In the second test each encoder updated
+4,718,592 words in alternate Private buffers, 128 threads per group,
+`y[i] = x[i] * 1664525u + 1013904223u`. Each drawing queue copied a
+texture with a full-screen triangle to ten 384 × 216 Private targets.
+The guest checked both the buffers and the pixels after timing.
+
+All 15 renders over 1/30 s came in the first same-process filter burst. Its
+compute buffer took 231 ms to complete, up from 112 ms. On that boot
+the same-process p95 rose from 47.92 to 53.73 ms. The 257-dispatch
+buffers together took 13% longer in the first pair and 11% less in
+the second. These are offscreen renders. A window's input and scanout
+have their own waits. Both figures are of parts sized for 750 µs of GPU
+time. They are sized for 3 ms now, which costs a long compute buffer less
+and lets another queue wait some ms longer: `decode/split.rs`'s
+`DISPATCH_SLICE` has what each size does.
 
 ### Windows hosts: the guest's disk
 
@@ -4287,8 +4329,10 @@ where nobody has tried that macOS). Where it can, the VM runs on
 `-accel rootstock,store=FILE`, FILE being `translated-code` in the VM's directory,
 and otherwise on TCG, and the start says why (`crates/reims-ctl/src/engine.rs`).
 On Windows Rootstock runs the guest's CPUs on the Windows Hypervisor Platform, and can't
-save a VM. So far it does so on Intel's CPUs alone: nobody has run macOS on it
-on another CPU under Windows yet, so there reims-ctl takes TCG without asking.
+save a VM. Windows gives a VM on AMD's CPUs no TSC deadline timer, so there
+Rootstock uses the APIC's other timer. One such PC has been tried, a Ryzen 5 7600
+with Windows 11, by a contributor and with 0.1.0-beta.6: macOS 27.3.1 came to its
+desktop. Pausing a VM wasn't tried there.
 Windows commits the guest's RAM as QEMU starts, and Rootstock's own memory as it
 is used, in pieces of 2 MiB and up to 4 GiB: a VM of 6 GiB with macOS 27.3
 committed 12.4 GiB at most, 8.7 of it in RAM (measured with an earlier QEMU,
@@ -4318,14 +4362,21 @@ HVF's entitlement.
 
 Under KVM the VM's bundle also carries `firmware/ambrosia/kvm.plist`'s
 `Kernel` > `Patch`, after the VM's own (`crates/reims-ctl/src/prebuilt.rs`).
-macOS's kernel sets up each GIC redistributor with a pre-indexed store, which
-neither KVM's in-kernel vGIC nor QEMU completes, so without the patch the
-guest panics early in its boot; the file's comment says what the patch writes
-and in which releases' kernels it was found. A kernel the patch no longer
-fits stops at Ambrosia with `boot failed: Kernel.Patch for com.apple.kernel
-replaced 0 matches, not the 1 it requires`.
-HVF and TCG take the store as it is, and their VMs' bundles have no such
-patch.
+It has two patches, and the file's comment says what each writes and in which
+releases' kernels it was found:
+- macOS's kernel sets up each GIC redistributor with a pre-indexed store, which
+  neither KVM's in-kernel vGIC nor QEMU completes, so without the patch the
+  guest panics early in its boot. A kernel the patch no longer fits stops at
+  Ambrosia with `boot failed: Kernel.Patch for com.apple.kernel replaced 0
+  matches, not the 1 it requires`.
+- The kernel asks the CPU whether it can write to a page, and reads the answer
+  without the `isb` that Arm requires between the two. On a Cortex-A720 it then
+  reads the answer to the question before, and panics with `Kernel data abort`,
+  as when Finder copies an app from a disk image. A kernel the patch no longer
+  fits boots without it.
+
+HVF, TCG and Rootstock take the store as it is, and we know of no such panic
+there, so their VMs' bundles have neither patch.
 
 The bundle's entries for Graft, ReimsGraphics and RgfxGate are marked
 `Early`, which has the kernel register them before user space.
@@ -4978,9 +5029,9 @@ firmware/ambrosia/check-boot.sh -f <Ambrosia>/target/ambrosia.bin \
 ```
 
 On an arm64 Linux host the same check runs under KVM: `config-bundle KVM=1`
-adds `kvm.plist`'s patch (above) to the bundle, and `check-boot.sh -k`
+adds `kvm.plist`'s patches (above) to the bundle, and `check-boot.sh -k`
 boots it with `-accel kvm`, and stops before the boot where the bundle
-lacks the patch.
+lacks one of them.
 
 - **The bundle.** `config-bundle` writes `build/Config.cpio`: the module's
   `config.plist`, whose `Kernel` > `Patch` refuses Intel programs, with a

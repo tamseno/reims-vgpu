@@ -140,6 +140,9 @@
 // prefetchable, over the region's memory, which the guest maps write-back.
 #define RVG_GRAPHICS_PCI_BAR_REGION 2
 
+// The size of BAR 2, what rvg_graphics_device_region answers.
+#define RVG_GRAPHICS_REGION_SIZE 1073741824
+
 // The register the guest writes a ring's id to as its doorbell: the host's `ioeventfd` for it
 // matches the value RVG_GRAPHICS_DOORBELL_CONTROL, 4 bytes wide.
 #define RVG_GRAPHICS_REG_DOORBELL 32
@@ -166,6 +169,9 @@
 // other: 32-bit and prefetchable, over the scanouts' memory, which the guest maps write-back,
 // and which the host maps into the BAR only while rvg_graphics_device_scanouts_open answers 1.
 #define RVG_GRAPHICS_PCI_BAR_SCANOUTS 5
+
+// The size of BAR 5, what rvg_graphics_device_scanouts answers.
+#define RVG_GRAPHICS_SCANOUTS_SIZE 268435456
 
 // The size of BAR 4: RVG_GRAPHICS_DOORBELL_PAGES pages of RVG_GRAPHICS_DOORBELL_PAGE_SIZE bytes.
 #define RVG_GRAPHICS_DOORBELLS_SIZE 4194304
@@ -916,6 +922,19 @@ typedef struct {
   // through each move in several processes, which takes an emulated guest much CPU time. At
   // 0 it is sent each move as it comes. Refused (RVG_ERR_INVALID_ARGUMENT): any other value.
   uint32_t guest_cpu_emulated;
+  // The memory the device's region lies in, for a host that cannot map the library's memory
+  // into the guest and backs BAR 2 with memory of its own that both reach: its first byte, on a
+  // page boundary of the host's (16 KiB on an arm64 Mac, else 4 KiB). RVG_GRAPHICS_REGION_SIZE
+  // bytes from it are the region (rvg_graphics_device_region) and, with `connected_displays`,
+  // the RVG_GRAPHICS_SCANOUTS_SIZE bytes after them the scanouts
+  // (rvg_graphics_device_scanouts). The library cannot tell where the host's memory ends, and
+  // writes them all: the create zeroes them, before a load's host puts BAR 2's saved bytes there
+  // (rvg_graphics_device_snapshot_load). They stay mapped, readable and writable, until the
+  // process exits, and nothing else of the host's touches them while the device lives. Another
+  // device may take them once the release of this one has let go of its threads and GPU work,
+  // which the release of the process's last device waits for (rvg_graphics_device_release). NULL
+  // is memory the library makes. Refused (RVG_ERR_INVALID_ARGUMENT): memory off such a boundary.
+  void *region_memory;
 } RvgGraphicsDeviceConfig;
 
 // `write(ctx, data, length)`: take the next `length` bytes of a snapshot, at `data`, which the
@@ -1231,8 +1250,8 @@ bool rvg_check_gpu(void);
 // The device's region: its first byte, page-aligned, and, through `size` where it is not NULL,
 // its size, a power of two. The host maps it into the guest as BAR 2, once; it is memory of the
 // host's process (on Linux a shared mapping of a memfd of the library's, on macOS private
-// anonymous memory), zeroed, mapped while the device lives (rvg_graphics_device_release). Calls
-// back: never.
+// anonymous memory, or what RvgGraphicsDeviceConfig's `region_memory` gives), zeroed, mapped
+// while the device lives (rvg_graphics_device_release). Calls back: never.
 //
 // # Safety
 // `device` is a live graphics device handle; `size` is NULL or writable.
@@ -1287,6 +1306,44 @@ uint32_t rvg_graphics_device_scanouts_open(const RvgGraphicsDevice *device);
 RvgStatus rvg_graphics_device_set_display_connected(RvgGraphicsDevice *device,
                                                     uint32_t display,
                                                     uint32_t connected);
+
+// Has display `display`, which shows no window, offer `width` x `height` first in place of the
+// mode it offers: at first the config's (RvgGraphicsDeviceConfig's `headless_mode_width` and
+// `headless_mode_height`, or its own of `headless_modes`). It is for a host that shows the
+// display in a window of its own, which calls it as that window resizes. The refresh rate stays
+// (rvg_graphics_device_set_headless_refresh). Each side is rounded down to even, and a 0 in
+// either is 1920 x 1080. The width is not rounded to a multiple of 16, as a config's is, so that
+// the image covers a window of any size but for a last odd column or row; a host whose GPU draws
+// the guest's desktop in place, over the guest's own pages, which takes a multiple of 16, asks for
+// one. Where what the display offers changes, the guest is told at the display's next refresh
+// (DISPLAY_CHANGED), as at a window's resize, and asks for the displays again; the display's
+// frames (rvg_graphics_device_display_frame_at) are of the new mode from then on. The mode it
+// offers already changes nothing. Refused (RVG_ERR_INVALID_ARGUMENT): a display at or past the
+// device's count, and one with a window (RvgGraphicsDeviceConfig's `window` or
+// `display_windows`), open or not, whose mode is the window's size. On any thread, the host's
+// lock held or not: waits for nothing. Calls back: never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle.
+RvgStatus rvg_graphics_device_set_headless_mode(RvgGraphicsDevice *device,
+                                                uint32_t display,
+                                                uint16_t width,
+                                                uint16_t height);
+
+// Refreshes display `display`, which shows no window, at `refresh_mhz` thousandths of a hertz in
+// place of the rate it offers (60 Hz at first): for a host that shows the display in a window of
+// its own, the rate of the screen that window is on. The display offers its sizes at that rate
+// first, and then at those of 120 and 60 Hz below it. Its size stays, and
+// rvg_graphics_device_set_headless_mode keeps the rate. The guest is told as there, and the rate
+// the display offers already changes nothing. Refused (RVG_ERR_INVALID_ARGUMENT): a rate below
+// 1000 or above 1000000, and the displays rvg_graphics_device_set_headless_mode refuses. On any
+// thread, the host's lock held or not: waits for nothing. Calls back: never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle.
+RvgStatus rvg_graphics_device_set_headless_refresh(RvgGraphicsDevice *device,
+                                                   uint32_t display,
+                                                   uint32_t refresh_mhz);
 
 // A 32-bit read of BAR 0 at `offset`, below RVG_GRAPHICS_MSIX_OFFSET; offsets with no register
 // read 0. On any thread, the vCPU's included. Calls back: never.

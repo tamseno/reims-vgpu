@@ -197,13 +197,12 @@ inline UInt64 clockAbsolute(UInt64 ns)
 
 UInt32 ReimsGraphics::readRegister(UInt32 offset) const
 {
-	return rgfxRegisterRead32(registers + offset);
+	return rgfxDeviceRead32(registers, offset, mailbox);
 }
 
 void ReimsGraphics::writeRegister(UInt32 offset, UInt32 value)
 {
-	rgfxRegisterWriteBarrier();
-	rgfxRegisterWrite32(registers + offset, value);
+	rgfxDeviceWrite32(registers, offset, value, mailbox);
 }
 
 volatile UInt8 *ReimsGraphics::ring(UInt32 offset) const
@@ -511,11 +510,11 @@ IOReturn ReimsGraphics::postLifecycle(UInt32 type, const void *message, UInt32 s
 
 	UInt64 s = 0;
 	IOReturn r = post(type, message, size, &s, &w->seqno);
+	const UInt64 posted = mach_absolute_time();
 	// Most answers come within tens of microseconds: looked for here first (RgfxAnswerLook.hpp).
 	if (r == kIOReturnSuccess)
 		lookForAnswer(w, lookNs);
 	IOLockLock(stateLock);
-	const bool quick = download && w->done;
 	// Each waiter sleeps on its own `done`, so an answer wakes only the thread it is for, not
 	// every waiter (which, with many in flight, would herd on stateLock and starve the work loop
 	// that delivers the answers). The free event below stays the shared array, a slot's seekers'.
@@ -524,7 +523,8 @@ IOReturn ReimsGraphics::postLifecycle(UInt32 type, const void *message, UInt32 s
 		                             [&sleepOn, w] { return sleepOn(&w->done); }));
 	if (r == kIOReturnSuccess) {
 		if (download)
-			w->downloadMisses = rgfxDownloadMisses(w->downloadMisses, quick);
+			w->downloadMisses = rgfxDownloadMisses(
+			    w->downloadMisses, clockNs(mach_absolute_time() - posted));
 		UInt32 n = w->length < replyCapacity ? w->length : replyCapacity;
 		memcpy(reply, w->reply, n);
 		if (replyLength)
@@ -1200,7 +1200,7 @@ IOReturn ReimsGraphics::takeAction(OSObject *owner, void *waiter, void *, void *
 	return kIOReturnSuccess;
 }
 
-// Looks for `w`'s answer for at most kRgfxAnswerLookNs (RgfxAnswerLook.hpp), taking the
+// Looks for `w`'s answer for at most `lookNs` (rgfxAnswerLookNs, RgfxAnswerLook.hpp), taking the
 // completion ring in the work loop's gate where it holds a record the work loop has not taken,
 // and the gate is free (lookGate's attemptAction): it never waits for it, as its holder may wait
 // for a lock this thread's caller holds (the event hooks take the release table's lock and the
@@ -2564,7 +2564,7 @@ bool ReimsGraphics::start(IOService *provider)
 	UInt32 count = 0;
 	RgfxGetDisplays getDisplays = {};
 
-	if (!rgfxMapRegisters(pci, "ReimsGraphics", &registerMap, &registers))
+	if (!rgfxMapRegisters(pci, "ReimsGraphics", &registerMap, &registers, &mailbox))
 		goto fail;
 #if defined(__x86_64__)
 	// Before the region's first mapping: the guest PAT's entry 2 to write-back on every CPU, so
@@ -2574,8 +2574,8 @@ bool ReimsGraphics::start(IOService *provider)
 	rgfxPatWatchWakes();
 #endif
 
-	if (!rgfxFindRegion(pci, "ReimsGraphics", registers, RGFX_ALLOCATIONS_OFFSET + kCursorSlot,
-	                    &region, &regionSize))
+	if (!rgfxFindRegion(pci, "ReimsGraphics", registers, mailbox,
+	                    RGFX_ALLOCATIONS_OFFSET + kCursorSlot, &region, &regionSize))
 		goto fail;
 	ringMap = region->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, 0,
 	                                      RGFX_ALLOCATIONS_OFFSET);

@@ -610,13 +610,12 @@ void holdMetalName(const char *what)
 
 UInt32 RgfxAccelerator::readRegister(UInt32 offset) const
 {
-	return rgfxRegisterRead32(registers + offset);
+	return rgfxDeviceRead32(registers, offset, mailbox);
 }
 
 void RgfxAccelerator::writeRegister(UInt32 offset, UInt32 value)
 {
-	rgfxRegisterWriteBarrier();
-	rgfxRegisterWrite32(registers + offset, value);
+	rgfxDeviceWrite32(registers, offset, value, mailbox);
 }
 
 uint64_t RgfxAccelerator::featureWord() const
@@ -707,10 +706,10 @@ bool RgfxAccelerator::start(IOService *provider)
 	pci->setBusMasterEnable(true);
 #pragma clang diagnostic pop
 
-	if (!rgfxMapRegisters(pci, "RgfxAccelerator", &registerMap, &registers))
+	if (!rgfxMapRegisters(pci, "RgfxAccelerator", &registerMap, &registers, &mailbox))
 		goto fail;
 
-	if (!rgfxFindRegion(pci, "RgfxAccelerator", registers, RGFX_ALLOCATIONS_OFFSET,
+	if (!rgfxFindRegion(pci, "RgfxAccelerator", registers, mailbox, RGFX_ALLOCATIONS_OFFSET,
 	                    &region, &regionSize))
 		goto fail;
 

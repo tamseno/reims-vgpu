@@ -1226,6 +1226,17 @@ impl<P: Platform> SurfaceCache<P> {
             && (self.written_spans()).is_some_and(|written| clip(&written, &texels).is_empty())
     }
 
+    /// Whether the cache's next copy would wait for nothing: every command buffer that used the
+    /// cache since its last copy has ended, by `ends`, the queues' end events, and that copy has
+    /// landed whole. One that landed short may do so with no lock of the caches' held, past the
+    /// look that takes it back ([`Self::take_refused_out`]): the pages lack its bytes.
+    fn users_ended(&self, ends: &HashMap<u64, (P::SharedEvent, u64)>) -> bool {
+        (self.out.as_ref()).is_none_or(|out| out.landing.landed_whole())
+            && (self.users.iter()).all(|(queue, &value)| {
+                (ends.get(queue)).is_none_or(|(end, _)| end.signaled_value() >= value)
+            })
+    }
+
     /// Whether the pages hold all the cache holds, whatever marks it written: a copy out would
     /// move none of its bytes ([`Self::moves_none_out`]), or its buffer holds no memory, so no
     /// work wrote it (the module doc, "Deferred memory": a command that names a buffer whose
@@ -8567,10 +8578,30 @@ impl<P: Platform> SurfaceCaches<P> {
             answers.done();
             return Ok(());
         }
+        let moves_none = cache.moves_none_out();
+        // Such a copy only waits for the command buffers that used the cache: where they have
+        // ended the pages hold their writes, and its answer waits for no other work of the GPU's.
+        // Not inside a make in place over the pages, whose bytes are undefined until its work
+        // ends ([`shapes`]' "The hold"): the copy's command buffer goes behind that.
+        if moves_none
+            && signal.is_none()
+            && !self.making.contains_key(&block)
+            && cache.users_ended(&self.ends)
+        {
+            cache.out_bytes(&mut self.counts);
+            cache.users.clear();
+            cache.written = false;
+            // As a copy into the pages leaves it ([`copy`]).
+            cache.changed = Changed::none();
+            cache.shapes.in_place_took_pages();
+            self.counts.downloads += 1;
+            self.counts.downloaded_bytes += cache.moved(Way::Out);
+            answers.done();
+            return Ok(());
+        }
         // The buffer's memory first, as for every copy through it ("Deferred memory"); none for
         // a copy that moves none of its bytes, which reads nothing of the buffer, nor for one
         // that goes straight from the dirty shapes into the pages ("Straight downloads").
-        let moves_none = cache.moves_none_out();
         let straight = self.straight && !moves_none && cache.straight_out().is_some();
         let Some(cb) = transfer.queue.command_buffer() else {
             self.not_copied_out(block, answers, "no command buffer");
@@ -10863,14 +10894,14 @@ impl<P: Platform> Caches<P> {
     }
 
     /// The shape `key` of the block at `block`'s cache made in place over its pages where it may
-    /// ([`shapes`]' "In place"), its image of `desc` but of the usage the texture declares
-    /// (`ask`): the pages' import made first where the cache holds none, with the lock let go
-    /// of, as the image is ([`Self::make_in_place`]). `Ok` with the shape where it was made, or
-    /// the cache held it meanwhile, `Ok(None)` where the block lost its cache meanwhile, or holds
-    /// another one, of pages named since, which the image does not lie over; `Err`
-    /// with the why where it is not made in place, counted by why, for the caller to make it as
-    /// before, with no import where the platform refused its descriptor so before
-    /// ([`SurfaceCaches::known_refusal`]); `None` where no make in place is asked here.
+    /// ([`shapes`]' "In place"), its image of `desc`, of the usage [`Self::in_place_make_usage`]
+    /// gives: the pages' import made first where the cache holds none, with the lock let go of, as
+    /// the image is ([`Self::make_in_place`]). `Ok` with the shape where it was made, or the cache
+    /// held it meanwhile, `Ok(None)` where the block lost its cache meanwhile, or holds another
+    /// one, of pages named since, which the image does not lie over; `Err` with the why where it
+    /// is not made in place, counted by why, for the caller to make it as before, with no import
+    /// where the platform refused its descriptor so before ([`SurfaceCaches::known_refusal`]);
+    /// `None` where no make in place is asked here.
     fn in_place_shape(
         &self,
         device: &P::Device,
@@ -10881,7 +10912,7 @@ impl<P: Platform> Caches<P> {
     ) -> Option<Result<Option<Held<P::Texture>>, &'static str>> {
         let maker = self.in_place_maker.get()?;
         let narrowed = TextureDesc {
-            usage: ask.usage,
+            usage: self.in_place_make_usage(device, block, &key, desc, ask.usage),
             ..*desc
         };
         let (source, pages) = {
@@ -10901,8 +10932,10 @@ impl<P: Platform> Caches<P> {
             (source, pages)
         };
         let made = (block, ask.generation, pages.as_ref());
-        let (image, import) = match self.make_in_place(maker, device, made, source, &narrowed, &key)
-        {
+        let own = (narrowed.usage != ask.usage).then_some(ask.usage);
+        let asked = (&narrowed, own);
+        let made = self.make_in_place(maker, device, made, source, asked, &key);
+        let (image, import, usage) = match made {
             Ok(made) => made,
             Err(why) => {
                 let mut st = self.lock();
@@ -10945,10 +10978,43 @@ impl<P: Platform> Caches<P> {
             return Some(Err(why));
         }
         st.keep_import(block, import);
-        let (shape, gone) = st.add_shape(block, key, image, (false, Some(ask.usage)));
+        let (shape, gone) = st.add_shape(block, key, image, (false, Some(usage)));
         drop(st);
         let_go_of_shapes(block, gone);
         Some(Ok(shape))
+    }
+
+    /// The usage the image in place of a new shape `key` of the block at `block`'s cache is made
+    /// of, for a texture that declares `usage` ([`shapes`]' "In place"): that and the usage of
+    /// `desc`, the shape's kind's, together, where the platform does not refuse such an image
+    /// before any import ([`InPlaceRefusedAhead`]); else `usage` alone. One that cannot tell
+    /// then may still refuse it over the import, which [`Self::make_in_place`] meets with `usage`
+    /// alone.
+    fn in_place_make_usage(
+        &self,
+        device: &P::Device,
+        block: u64,
+        key: &ShapeKey,
+        desc: &TextureDesc,
+        usage: u64,
+    ) -> u64 {
+        let every = shapes::usages_together(desc.usage, usage);
+        if every == usage {
+            return usage;
+        }
+        let pages = (self.lock().by_block.get(&block)).and_then(|c| c.in_place.unmade.clone());
+        let (Some(would_refuse), Some(pages)) = (self.refused_ahead.get(), pages) else {
+            return usage;
+        };
+        let rows = (key.offset, key.bytes_per_row);
+        let whole = TextureDesc {
+            usage: every,
+            ..*desc
+        };
+        match would_refuse(device, pages.length(), &whole, rows) {
+            None => every,
+            Some(_) => usage,
+        }
     }
 
     /// `unsettled` where a guest's CPU may hold the surface of the block at `block` locked for
@@ -10978,19 +11044,22 @@ impl<P: Platform> Caches<P> {
     /// it would are not imported, nor are those of one the block's hold refuses, which the import
     /// is made under ([`Self::import_under_hold`]). The import of an image refused only once asked
     /// for is let go of, but kept for the shape's move where the hold refused it for a why that
-    /// passes ([`SurfaceCaches::keep_refused_import`]). A make that copies
-    /// the pages' bytes out and back does so under the block's hold ([`HoldFence`]), the
-    /// surface's CPU generation `generation` and the block's `pages` ([`InPlace::unmade`]) as the
-    /// make was decided at, and is refused for the fence's why where it refuses.
+    /// passes ([`SurfaceCaches::keep_refused_import`]). An image the platform refuses over the
+    /// import, but for the hold's whys, is asked for once more of the usage `own` alone, where
+    /// given, as a platform that cannot tell of the usage before the import refuses it only
+    /// there. With both, the usage the image was made of. A make that copies the pages' bytes out
+    /// and back does so under the block's hold ([`HoldFence`]), the surface's CPU generation
+    /// `generation` and the block's `pages` ([`InPlace::unmade`]) as the make was decided at, and
+    /// is refused for the fence's why where it refuses.
     fn make_in_place(
         &self,
         maker: &InPlaceMaker<P>,
         device: &P::Device,
         (block, generation, pages): (u64, Option<u64>, Option<&Arc<Unmade<P>>>),
         source: Result<P::Buffer, Arc<Unmade<P>>>,
-        desc: &TextureDesc,
+        (desc, own): (&TextureDesc, Option<u64>),
         key: &ShapeKey,
-    ) -> Result<(P::Texture, P::Buffer), &'static str> {
+    ) -> Result<(P::Texture, P::Buffer, u64), &'static str> {
         let rows = (key.offset, key.bytes_per_row);
         let now = self.lock().shape_now.clone();
         let mut fence = HoldFence {
@@ -11018,7 +11087,16 @@ impl<P: Platform> Caches<P> {
             }
         };
         let start = now.as_ref().map(|now| now());
-        let made = maker(device, &import, desc, rows, &mut fence);
+        let mut asked = *desc;
+        let mut made = maker(device, &import, &asked, rows, &mut fence);
+        if let (Err(refused), Some(usage)) = (&made, own)
+            && !HOLD_PASSING.contains(&refused.why)
+            && refused.why != NO_LOCK_HOLD
+        {
+            self.lock().keep_refusal(&asked, *refused);
+            asked.usage = usage;
+            made = maker(device, &import, &asked, rows, &mut fence);
+        }
         let ns = match (now, start) {
             (Some(now), Some(start)) => now().saturating_duration_since(start).as_nanos(),
             _ => 0,
@@ -11026,9 +11104,9 @@ impl<P: Platform> Caches<P> {
         let mut st = self.lock();
         st.count_in_place_make(u64::try_from(ns).unwrap_or(u64::MAX), made.is_ok());
         match made {
-            Ok(image) => Ok((image, import)),
+            Ok(image) => Ok((image, import, asked.usage)),
             Err(refused) => {
-                st.keep_refusal(desc, refused);
+                st.keep_refusal(&asked, refused);
                 match HOLD_PASSING.contains(&refused.why) {
                     true => st.keep_refused_import(block, import, pages),
                     false => st.let_go.push(import),
@@ -11136,10 +11214,11 @@ impl<P: Platform> Caches<P> {
             };
             let pages = (state.by_block.get(&block)).and_then(|c| c.in_place.unmade.clone());
             let at = (block, Some(u.cpu_gen), pages.as_ref());
-            let made = state
-                .unlocked(|| self.make_in_place(maker, device, at, source, &desc, &moving.key));
+            let made = state.unlocked(|| {
+                self.make_in_place(maker, device, at, source, (&desc, None), &moving.key)
+            });
             let image = match made {
-                Ok((image, import)) => {
+                Ok((image, import, _)) => {
                     match state.same_pages(block, pages.as_ref()) {
                         true => state.keep_import(block, import),
                         false => state.let_go.push(import),
@@ -21773,6 +21852,11 @@ pub(super) mod tests {
             "the pages as they were, none of the other surface's bytes"
         );
         assert!(counted(COPY_REFUSED) > refusals, "counted");
+        // A copy that landed short leaves the pages behind, where its copy is not taken back yet.
+        let state = r.dec.surface_caches.lock();
+        let ended = state.by_block[&BLOCK].users_ended(&state.ends);
+        assert!(!ended, "nothing behind it is answered at once");
+        drop(state);
 
         let mark = r.p.call_log().mark();
         let (done, refused) = download_completing(&r, BLOCK, |_| false);
