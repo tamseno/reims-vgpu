@@ -843,6 +843,28 @@ pub(super) fn gauges() -> Option<rt::Gauges> {
     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())
 }
 
+/// What rt holds of the GPU's memory now and how it has gone short of it since the device was made,
+/// for a line that says why the host's video had none (core's `Platform::gpu_memory_held`).
+pub(super) fn memory_held() -> String {
+    let (Some(g), Some(m)) = (gauges(), metrics()) else {
+        return "no GPU device is made".to_owned();
+    };
+    let mib = |bytes: u64| bytes >> 20;
+    format!(
+        "the GPU's device holds {} MiB in Private allocations, {} of it idle, {} MiB in textures' \
+         own and {} MiB exported, with {} MiB spilled to the host's memory ({} allocations and {} \
+         submits tried again, {} command buffers out of memory)",
+        mib(g.private_allocation_bytes),
+        mib(g.private_idle_bytes),
+        mib(g.texture_own_bytes),
+        mib(g.export_bytes),
+        mib(g.spilled_bytes),
+        m.allocation_retries,
+        m.submit_retries,
+        m.command_buffers_out_of_memory,
+    )
+}
+
 /// The process's device's live `VkDeviceMemory` allocations now (rt's `Gauges::blocks`): a
 /// diagnostic's read, by reims-vgpu's trip line; `None` before the device is made.
 pub fn live_blocks_now() -> Option<u64> {
@@ -1964,7 +1986,13 @@ fn facts(
         float32_filtering: filtering,
         float32_msaa: msaa,
         // SAFETY: as above.
-        device_local: unsafe { identity::device_local_bytes_of(instance, physical) },
+        device_local: unsafe {
+            if device.has_unified_memory() {
+                identity::device_local_bytes_of(instance, physical)
+            } else {
+                identity::own_memory(&identity::device_local_heaps_of(instance, physical))
+            }
+        },
         shared_limit: None,
         buffers_apart: device.keeps_buffer_blocks_apart(),
         page_size,
@@ -2629,15 +2657,15 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         true
     }
 
-    /// The device-local heaps' budgets (`crate::gpu::identity::device_local_budget_of`), on a GPU
-    /// that shares the host's memory at most what the device may hold of it
-    /// ([`Facts::shared_limit`]): the surfaces' caches, which take a share of the answer, count
-    /// against that limit.
+    /// The device-local heaps' budgets (`crate::gpu::identity::device_local_budget_of`), no more
+    /// than the device's own memory ([`Facts::device_local`]), and on a GPU that shares the host's
+    /// at most what the device may hold of it ([`Facts::shared_limit`]): the surfaces' caches,
+    /// which take a share of the answer, count against that limit.
     fn own_memory_budget(&self) -> u64 {
         let raw = self.rt.raw();
         // SAFETY: the instance and physical device are rt's, read only, while the device lives.
         let budget = unsafe { identity::device_local_budget_of(raw.instance, raw.physical_device) };
-        within_limit(budget, self.facts.shared_limit)
+        within_limit(budget.min(self.facts.device_local), self.facts.shared_limit)
     }
 
     fn export_retire_room(&self) -> Option<u64> {

@@ -9,6 +9,7 @@
 
 pub(crate) mod encoder;
 pub(crate) mod ffi;
+pub(crate) mod in_room;
 mod locks;
 
 use std::cell::{OnceCell, RefCell};
@@ -20,8 +21,10 @@ use crate::nvidia::cuda::Gpu;
 use crate::nvidia::dl::{self, Library};
 use crate::nvidia::error::Error;
 use crate::nvidia::external::ImportedBuffer;
+use crate::nvidia::on_demand::GpuSource;
 use crate::nvidia::wait;
 use ffi::{GUID, NV_ENCODE_API_FUNCTION_LIST, NVENCSTATUS, NvencEntryPoints, Zeroed};
+use in_room::{Asked, in_room};
 use locks::{Finishing, Lock, LockCall, Locking, Locks};
 
 /// Set, a test's registrations of device memory as input name no memory, which NVENC refuses.
@@ -176,11 +179,18 @@ pub(crate) fn check_status(
 /// ([`Error::Stalled`]), and when it drops, its lock thread finishes it
 /// and destroys it once the lock returns. Its encoder may make another once
 /// it has ([`Session::late_work_done`]).
+///
+/// **Its memory is waited for** where the GPU is full ([`in_room()`]): what makes
+/// it, its configuration and its buffers takes an [`Asked`], which that wait alone gives, and each
+/// call of a session that runs and may take memory (a registration, a picture with its input's
+/// mapping, an input buffer's lock, a reconfiguration) waits here.
 pub(crate) struct Session {
     pub(crate) nvenc: &'static Nvenc,
     encoder: ffi::Encoder,
     /// The GPU, whose context the session runs on, held for as long.
     pub(crate) gpu: Arc<Gpu>,
+    /// Where the GPU was had from, whose owner gives some of its memory back.
+    pub(crate) source: GpuSource,
     /// The initialisation and the configuration NVENC was given, once
     /// initialised, the first pointing at the second.
     config: Option<(ffi::NV_ENC_INITIALIZE_PARAMS, Box<ffi::NV_ENC_CONFIG>)>,
@@ -203,6 +213,9 @@ pub(crate) struct Session {
     /// The buffer whose lock passed its deadline, and that lock's answer:
     /// the session is stalled.
     stuck: RefCell<Option<(*mut c_void, Locking)>>,
+    /// Whether the session went to its lock thread, which destroys it ([`Session::let_go`]): this
+    /// one is stalled for good.
+    gone: bool,
 }
 
 /// A buffer a [`Session`] made, by its place among the session's buffers.
@@ -281,9 +294,11 @@ pub(crate) struct PicturePlan {
 unsafe impl Send for Session {}
 
 impl Session {
-    /// Opens a session on `gpu`'s CUDA context.
-    pub(crate) fn open(gpu: Arc<Gpu>) -> Result<Self, Error> {
+    /// Opens a session on the CUDA context of `gpu`, had from `source`.
+    pub(crate) fn open(source: &GpuSource, gpu: &Arc<Gpu>, _: &Asked) -> Result<Self, Error> {
         let nvenc = Nvenc::get()?;
+        #[cfg(any(test, feature = "testkit"))]
+        crate::nvidia::room::refused::encoder_at("nvEncOpenEncodeSessionEx")?;
         let open = entry!(nvenc, nvEncOpenEncodeSessionEx)?;
         let mut params = ffi::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS::zeroed();
         params.version = ffi::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
@@ -311,7 +326,8 @@ impl Session {
         Ok(Self {
             nvenc,
             encoder,
-            gpu,
+            gpu: Arc::clone(gpu),
+            source: source.clone(),
             config: None,
             buffers: Vec::new(),
             imports: Vec::new(),
@@ -319,12 +335,21 @@ impl Session {
             mapped: RefCell::new(Vec::new()),
             locks: OnceCell::new(),
             stuck: RefCell::new(None),
+            gone: false,
+        })
+    }
+
+    /// A session asked what NVENC offers, and given no memory of its own.
+    pub(crate) fn to_ask(source: &GpuSource) -> Result<Self, Error> {
+        let gpu = source.gpu()?;
+        in_room(source, &gpu, "session", |asked| {
+            Self::open(source, &gpu, asked)
         })
     }
 
     /// `Err` where a lock of the session's passed its deadline.
     fn check_not_stalled(&self) -> Result<(), Error> {
-        if self.stuck.borrow().is_some() {
+        if self.gone || self.stuck.borrow().is_some() {
             return Err(Error::Stalled(
                 "an earlier picture of this NVENC session in time, which it may still be encoding"
                     .to_owned(),
@@ -336,7 +361,17 @@ impl Session {
     /// Whether a lock of the session's passed its deadline and has returned
     /// since, or never will be made.
     fn late_work_done(&self) -> bool {
-        (self.stuck.borrow().as_ref()).is_some_and(|(_, locking)| locking.is_given())
+        self.gone || (self.stuck.borrow().as_ref()).is_some_and(|(_, locking)| locking.is_given())
+    }
+
+    /// Has a stalled session destroyed now, by its lock thread, for the memory it holds on the GPU
+    /// to be there for the one made in its place; every later call of it fails as stalled.
+    fn let_go(&mut self) {
+        if let Some((output, locking)) = self.stuck.take() {
+            let locks = self.locks.take().flatten();
+            self.gone = true;
+            self.finish_on(locks, output, locking);
+        }
     }
 
     /// Initialises the session with `init`, which this points at
@@ -345,8 +380,11 @@ impl Session {
         &mut self,
         init: ffi::NV_ENC_INITIALIZE_PARAMS,
         config: ffi::NV_ENC_CONFIG,
+        _: &Asked,
     ) -> Result<(), Error> {
         let initialize = entry!(self.nvenc, nvEncInitializeEncoder)?;
+        #[cfg(any(test, feature = "testkit"))]
+        crate::nvidia::room::refused::encoder_at("nvEncInitializeEncoder")?;
         let _current = self.gpu.push()?;
         let encoder = self.encoder;
         let (init, config) = self.config.insert((init, Box::new(config)));
@@ -382,7 +420,10 @@ impl Session {
         params.version = ffi::NV_ENC_RECONFIGURE_PARAMS_VER;
         params.reInitEncodeParams = init;
         let encoder = self.encoder;
-        let result = self.gpu.push().and_then(|_current| {
+        let result = in_room(&self.source, &self.gpu, "new settings", |_| {
+            #[cfg(any(test, feature = "testkit"))]
+            crate::nvidia::room::refused::encoder_at("nvEncReconfigureEncoder")?;
+            let _current = self.gpu.push()?;
             // SAFETY: a live, initialised session; the parameters are live,
             // versioned, and point at the kept configuration.
             let status = unsafe { call(encoder, &raw mut params) };
@@ -420,8 +461,11 @@ impl Session {
         width: u32,
         height: u32,
         format: ffi::NV_ENC_BUFFER_FORMAT,
+        _: &Asked,
     ) -> Result<Buffer, Error> {
         let create = entry!(self.nvenc, nvEncCreateInputBuffer)?;
+        #[cfg(any(test, feature = "testkit"))]
+        crate::nvidia::room::refused::encoder_at("nvEncCreateInputBuffer")?;
         let mut input = ffi::NV_ENC_CREATE_INPUT_BUFFER::zeroed();
         input.version = ffi::NV_ENC_CREATE_INPUT_BUFFER_VER;
         input.width = width;
@@ -476,15 +520,17 @@ impl Session {
         }
         resource.bufferFormat = format;
         resource.bufferUsage = ffi::NV_ENC_INPUT_IMAGE;
-        {
+        in_room(&self.source, &self.gpu, "input of the GPU's copies", |_| {
+            #[cfg(any(test, feature = "testkit"))]
+            crate::nvidia::room::refused::encoder_at("nvEncRegisterResource")?;
             let _current = self.gpu.push()?;
             // SAFETY: a live, initialised session; the parameters are live
             // and versioned, and name the import's device memory, which the
             // session holds from here on.
             self.check("nvEncRegisterResource", unsafe {
                 register(self.encoder, &raw mut resource)
-            })?;
-        }
+            })
+        })?;
         self.imports.push(Arc::clone(import));
         let kind = BufferKind::Registered {
             width,
@@ -496,8 +542,10 @@ impl Session {
     }
 
     /// Makes a bitstream buffer, of NVENC's own size.
-    pub(crate) fn create_bitstream(&mut self) -> Result<Buffer, Error> {
+    pub(crate) fn create_bitstream(&mut self, _: &Asked) -> Result<Buffer, Error> {
         let create = entry!(self.nvenc, nvEncCreateBitstreamBuffer)?;
+        #[cfg(any(test, feature = "testkit"))]
+        crate::nvidia::room::refused::encoder_at("nvEncCreateBitstreamBuffer")?;
         let mut output = ffi::NV_ENC_CREATE_BITSTREAM_BUFFER::zeroed();
         output.version = ffi::NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         {
@@ -577,6 +625,8 @@ impl Session {
             });
         };
         let map = entry!(self.nvenc, nvEncMapInputResource)?;
+        #[cfg(any(test, feature = "testkit"))]
+        crate::nvidia::room::refused::encoder_at("nvEncMapInputResource")?;
         let mut mapping = ffi::NV_ENC_MAP_INPUT_RESOURCE::zeroed();
         mapping.version = ffi::NV_ENC_MAP_INPUT_RESOURCE_VER;
         mapping.registeredResource = handle;
@@ -637,11 +687,12 @@ impl Session {
         }
     }
 
-    /// Copies a 4:2:0 frame into `input`, one of the session's input
-    /// buffers, not locked: `rows` luma rows of `row_bytes` from `luma`,
-    /// then half as many chroma rows (rounded up) from `chroma`, each
-    /// plane's bytes with its bytes from one row to the next, at NVENC's
-    /// pitch, under the buffer's lock. Returns the pitch.
+    /// Copies a frame into `input`, one of the session's input buffers, not
+    /// locked: `rows` luma rows of `row_bytes` from `luma`, then from
+    /// `chroma` half as many rows (rounded up) in 4:2:0, or in 4:4:4 as many
+    /// of Cb and then of Cr, which its rows interleave, each plane's bytes
+    /// with its bytes from one row to the next, at NVENC's pitch, under the
+    /// buffer's lock. Returns the pitch.
     pub(crate) fn upload(
         &self,
         input: Buffer,
@@ -652,20 +703,30 @@ impl Session {
     ) -> Result<u32, Error> {
         let lock = entry!(self.nvenc, nvEncLockInputBuffer)?;
         let unlock = entry!(self.nvenc, nvEncUnlockInputBuffer)?;
-        let (input, ..) = self.input(input)?;
+        let (input, _, _, format) = self.input(input)?;
         self.check_not_stalled()?;
         let mut locked = ffi::NV_ENC_LOCK_INPUT_BUFFER::zeroed();
         locked.version = ffi::NV_ENC_LOCK_INPUT_BUFFER_VER;
         locked.inputBuffer = input;
-        let _current = self.gpu.push()?;
-        // SAFETY: a live session and one of its input buffers, not locked:
-        // each lock here is unlocked before the call returns.
-        self.check("nvEncLockInputBuffer", unsafe {
-            lock(self.encoder, &raw mut locked)
+        in_room(&self.source, &self.gpu, "lock of an input buffer", |_| {
+            #[cfg(any(test, feature = "testkit"))]
+            crate::nvidia::room::refused::encoder_at("nvEncLockInputBuffer")?;
+            let _current = self.gpu.push()?;
+            // SAFETY: a live session and one of its input buffers, not locked:
+            // each lock here is unlocked before the call returns.
+            self.check("nvEncLockInputBuffer", unsafe {
+                lock(self.encoder, &raw mut locked)
+            })
         })?;
+        let _current = self.gpu.push()?;
         let guard = Locked::new(self, input, unlock, "nvEncUnlockInputBuffer");
         let pitch = usize::try_from(locked.pitch).unwrap_or(0);
-        let chroma_rows = rows.div_ceil(2);
+        let chroma_rows = match format {
+            ffi::NV_ENC_BUFFER_FORMAT_YUV444 | ffi::NV_ENC_BUFFER_FORMAT_YUV444_10BIT => {
+                rows.saturating_mul(2)
+            }
+            _ => rows.div_ceil(2),
+        };
         let bytes = (pitch >= row_bytes && !locked.bufferDataPtr.is_null())
             .then(|| pitch.checked_mul(rows.checked_add(chroma_rows)?))
             .flatten()
@@ -674,11 +735,12 @@ impl Session {
             });
         let copied = bytes.and_then(|bytes| {
             // SAFETY: while locked, NVENC's buffer holds the luma's `rows`
-            // rows at `pitch`, then the chroma's half as many: the buffer
-            // it made for this size and a 4:2:0 format, whose chroma
-            // follows the luma at `pitch * rows`, as the SDK's samples and
-            // ffmpeg lay it out. Its bytes may be uninitialised, so they
-            // are lent as `MaybeUninit` and only written.
+            // rows at `pitch`, then the chroma's `chroma_rows`: the buffer
+            // it made for this size and format, whose chroma follows the
+            // luma at `pitch * rows`, in 4:4:4 Cb's rows and then Cr's, as
+            // the SDK's samples and ffmpeg lay it out. Its bytes may be
+            // uninitialised, so they are lent as `MaybeUninit` and only
+            // written.
             let buffer = unsafe {
                 std::slice::from_raw_parts_mut(
                     locked.bufferDataPtr.cast::<MaybeUninit<u8>>(),
@@ -687,14 +749,22 @@ impl Session {
             };
             let (luma_rows, chroma_plane) = buffer.split_at_mut(pitch * rows);
             copy_rows(luma_rows, pitch, luma, row_bytes, rows, "luma")?;
-            copy_rows(
-                chroma_plane,
-                pitch,
-                chroma,
-                row_bytes,
-                chroma_rows,
-                "chroma",
-            )
+            match format {
+                ffi::NV_ENC_BUFFER_FORMAT_YUV444 => {
+                    split_rows::<1>(chroma_plane, pitch, chroma, row_bytes, rows)
+                }
+                ffi::NV_ENC_BUFFER_FORMAT_YUV444_10BIT => {
+                    split_rows::<2>(chroma_plane, pitch, chroma, row_bytes, rows)
+                }
+                _ => copy_rows(
+                    chroma_plane,
+                    pitch,
+                    chroma,
+                    row_bytes,
+                    chroma_rows,
+                    "chroma",
+                ),
+            }
         });
         let unlocked = guard.unlock();
         copied.and(unlocked)?;
@@ -800,13 +870,22 @@ impl Session {
     /// Submits `submission` (`nvEncEncodePicture`), at its input buffer's
     /// size and format, as a progressive frame. "Need more input", NVENC's
     /// answer where it holds the frame back, is an error as any other: no
-    /// session here asks for what holds one (`encoder`).
+    /// session here asks for what holds one (`encoder`). A picture the GPU
+    /// has no memory for is submitted again as it is ([`in_room()`]):
+    /// NVENC took nothing of it, as of any it answers with an error.
     pub(crate) fn encode_picture(&self, submission: Submission) -> Result<(), Error> {
-        let encode = entry!(self.nvenc, nvEncEncodePicture)?;
         self.check_not_stalled()?;
-        let _current = self.gpu.push()?;
         let output = self.output(submission.output, &[BufferKind::Bitstream])?;
         self.submitted.borrow().check_free(output)?;
+        in_room(&self.source, &self.gpu, "picture", |_| {
+            self.submit_picture(&submission, output)
+        })
+    }
+
+    /// One try of [`Self::encode_picture`], into `output`, which is free.
+    fn submit_picture(&self, submission: &Submission, output: *mut c_void) -> Result<(), Error> {
+        let encode = entry!(self.nvenc, nvEncEncodePicture)?;
+        let _current = self.gpu.push()?;
         let input = self.picture_input(submission.input)?;
         let mut picture = ffi::NV_ENC_PIC_PARAMS::zeroed();
         picture.version = ffi::NV_ENC_PIC_PARAMS_VER;
@@ -833,11 +912,16 @@ impl Session {
             picture.pictureType = plan.picture_type;
             (picture.codecPicParams).set_order(plan.hevc, plan.display_poc, plan.reference);
         }
-        // SAFETY: a live session; the parameters are live and versioned,
-        // and name two of this session's own buffers, not locked, or a
-        // mapping of a registered input of its and one of its buffers.
-        let status = unsafe { encode(self.encoder, &raw mut picture) };
-        if let Err(e) = self.check("nvEncEncodePicture", status) {
+        let mut encoded = || {
+            #[cfg(any(test, feature = "testkit"))]
+            crate::nvidia::room::refused::encoder_at("nvEncEncodePicture")?;
+            // SAFETY: a live session; the parameters are live and versioned,
+            // and name two of this session's own buffers, not locked, or a
+            // mapping of a registered input of its and one of its buffers.
+            let status = unsafe { encode(self.encoder, &raw mut picture) };
+            self.check("nvEncEncodePicture", status)
+        };
+        if let Err(e) = encoded() {
             // Not taken: NVENC reads nothing of the input.
             if let Some(mapped) = input.mapped {
                 self.unmap(mapped);
@@ -1023,6 +1107,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.gone {
+            return;
+        }
         let locks = self.locks.take().flatten();
         if let Some((output, locking)) = self.stuck.take() {
             self.finish_on(locks, output, locking);
@@ -1080,6 +1167,8 @@ impl Session {
             nvenc: self.nvenc,
             encoder: self.encoder,
             gpu: Arc::clone(&self.gpu),
+            // The GPU is held, and no lease of it: nothing is made with it any more.
+            source: GpuSource::Held(Arc::clone(&self.gpu)),
             config: self.config.take(),
             buffers: std::mem::take(&mut self.buffers),
             imports: std::mem::take(&mut self.imports),
@@ -1087,6 +1176,7 @@ impl Session {
             mapped: RefCell::new(self.mapped.take()),
             locks: OnceCell::from(None),
             stuck: RefCell::new(None),
+            gone: false,
         };
         let Some(locks) = locks else {
             log::error!(kind:% = what; "{what}: no thread finishes it, and it is leaked");
@@ -1233,19 +1323,55 @@ fn copy_rows(
     if rows == 0 {
         return Ok(());
     }
-    let holds = |len: usize, stride: usize| {
-        stride >= row_bytes
-            && (rows - 1)
-                .checked_mul(stride)
-                .and_then(|n| n.checked_add(row_bytes))
-                .is_some_and(|needed| len >= needed)
-    };
-    if !holds(source.len(), stride) || !holds(destination.len(), pitch) {
+    if !holds(source.len(), stride, row_bytes, rows)
+        || !holds(destination.len(), pitch, row_bytes, rows)
+    {
         return Err(Error::PlaneTooSmall(plane));
     }
     for row in 0..rows {
         let from = &source[row * stride..][..row_bytes];
         destination[row * pitch..][..row_bytes].write_copy_of_slice(from);
+    }
+    Ok(())
+}
+
+/// Whether `length` bytes hold `rows` rows, one or more, of `row_bytes`, each
+/// `stride` after the last.
+fn holds(length: usize, stride: usize, row_bytes: usize, rows: usize) -> bool {
+    stride >= row_bytes
+        && (rows - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(row_bytes))
+            .is_some_and(|needed| length >= needed)
+}
+
+/// Splits `rows` rows of interleaved Cb and Cr samples of `SAMPLE` bytes from
+/// `source`, its rows its stride apart, into `destination` at `pitch`: Cb's
+/// rows, of `row_bytes`, and then Cr's; `PlaneTooSmall` as [`copy_rows`].
+fn split_rows<const SAMPLE: usize>(
+    destination: &mut [MaybeUninit<u8>],
+    pitch: usize,
+    (source, stride): (&[u8], usize),
+    row_bytes: usize,
+    rows: usize,
+) -> Result<(), Error> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if !holds(source.len(), stride, 2 * row_bytes, rows)
+        || !holds(destination.len(), pitch, row_bytes, 2 * rows)
+    {
+        return Err(Error::PlaneTooSmall("chroma"));
+    }
+    let (cb, cr) = destination.split_at_mut(pitch * rows);
+    for row in 0..rows {
+        let (samples, _) = source[row * stride..][..2 * row_bytes].as_chunks::<SAMPLE>();
+        let (cb, _) = cb[row * pitch..][..row_bytes].as_chunks_mut::<SAMPLE>();
+        let (cr, _) = cr[row * pitch..][..row_bytes].as_chunks_mut::<SAMPLE>();
+        for (([its_cb, its_cr], cb), cr) in samples.as_chunks().0.iter().zip(cb).zip(cr) {
+            *cb = its_cb.map(MaybeUninit::new);
+            *cr = its_cr.map(MaybeUninit::new);
+        }
     }
     Ok(())
 }
@@ -1282,6 +1408,26 @@ mod tests {
             copy_rows(&mut destination, 8, (&source, 3), 4, 2, "chroma"),
             Err(Error::PlaneTooSmall("chroma"))
         );
+    }
+
+    /// A 4:4:4 frame's chroma goes into Cb's rows and then Cr's, at either
+    /// depth, and nothing past a row; a plane short of its rows is refused.
+    #[test]
+    fn interleaved_chroma_splits_into_a_plane_of_each() {
+        fn check<const SAMPLE: usize>(planes: [[u8; 4]; 2]) {
+            let source: Vec<u8> = (0..20).collect();
+            let mut destination = [MaybeUninit::new(99u8); 24];
+            let mut split =
+                |source: &[u8]| split_rows::<SAMPLE>(&mut destination, 6, (source, 10), 4, 2);
+            assert_eq!(split(&source[..17]), Err(Error::PlaneTooSmall("chroma")));
+            assert_eq!(split(&source), Ok(()));
+            for (row, bytes) in written(&destination).chunks(6).enumerate() {
+                let want = planes[row / 2].map(|byte| byte + 10 * (row % 2) as u8);
+                assert_eq!(bytes, [&want[..], &[99, 99]].concat(), "row {row}");
+            }
+        }
+        check::<1>([[0, 2, 4, 6], [1, 3, 5, 7]]);
+        check::<2>([[0, 1, 4, 5], [2, 3, 6, 7]]);
     }
 
     #[test]

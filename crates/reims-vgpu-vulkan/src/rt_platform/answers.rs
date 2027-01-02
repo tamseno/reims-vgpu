@@ -184,7 +184,7 @@ pub struct Facts {
     pub float32_filtering: bool,
     /// Whether the device renders `R32G32B32A32_SFLOAT` at 4 samples.
     pub float32_msaa: bool,
-    /// The bytes of its device-local memory heaps, summed.
+    /// The bytes of its device-local memory heaps, each of them once (`identity::own_memory`).
     pub device_local: u64,
     /// On a GPU that shares the host's memory, the most of it the device may hold for the guest,
     /// rt's `DeviceOptions::host_memory_limit`, where it was opened with one.

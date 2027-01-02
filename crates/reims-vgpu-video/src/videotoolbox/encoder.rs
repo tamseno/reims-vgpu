@@ -15,6 +15,11 @@
 //!   refuses `MaxFrameDelayCount` 0 (`kVTPropertyNotSupportedErr`) is made without it: the M3
 //!   Max's hardware H.264 and HEVC sessions list the property as supported and refuse 0 (-12900,
 //!   macOS 27.0.1, **measured**, potluck jobs 85189 and 85229).
+//! - **A level too low for the stream is left to the encoder.** VideoToolbox takes a level whose
+//!   limits the stream's size or rate is past, and then refuses the session as it is prepared
+//!   (`kVTParameterErr`, an M3 Max, macOS 27.0.1, **measured**), which would end the guest's, told
+//!   that its `ProfileLevel` is taken. Another is then made at `AutoLevel`: the refused one, set to
+//!   it, says that it is prepared and fails each frame (-12902, **measured** there).
 //! - **Up to three frames are under way** ([`UNDER_WAY`]): [`Encoder::encode`] gives VideoToolbox
 //!   a frame while two are out, and returns what came out meanwhile; the rest is taken as it comes
 //!   ([`Encoder::come_out`], [`Encoder::rings`]) or at the flush, always in VideoToolbox's order.
@@ -36,11 +41,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::codec::encode::{Codec as EncodeCodec, InputFormat, Profile, RateControl};
-use crate::core::fourcc::FourCc;
 use crate::core::runtime::{Bell, Runtime};
 use crate::core::sync::Mutex;
 use crate::paravirt::encoder::{
-    auto_level_profile, colour_names, entropy_name, profile_level_name,
+    auto_level_profile, colour_names, entropy_name, profile_level_name, source_format,
 };
 use crate::paravirt::{EncoderConfig, Ready};
 
@@ -278,16 +282,6 @@ pub(crate) fn timing_properties(config: &EncoderConfig) -> Vec<(Key, Value)> {
     properties
 }
 
-/// The CoreVideo format of a stream's source frames: video range, as the guest's buffers are
-/// (`Epba`).
-pub(crate) fn source_format(format: InputFormat) -> FourCc {
-    FourCc(u32::from_be_bytes(match format {
-        InputFormat::Nv12 => *b"420v",
-        InputFormat::P010 => *b"x420",
-        InputFormat::P210 => *b"x422",
-    }))
-}
-
 /// The codec of a profile.
 fn codec_of(profile: Profile) -> Codec {
     match profile.codec() {
@@ -417,6 +411,18 @@ impl Encoder {
     /// A session of `config` on the hardware encoder, its waits on `runtime`'s clock; refused
     /// where the host has no hardware encoder of the stream, or takes none of its properties.
     pub fn new(config: &EncoderConfig, runtime: Arc<dyn Runtime>) -> Result<Self, VtError> {
+        match Self::made(config, Arc::clone(&runtime)) {
+            Err(error) if error.status == PARAMETER && config.settings.level.is_some() => {
+                let mut config = config.clone();
+                config.settings.level = None;
+                Self::made(&config, runtime)
+            }
+            made => made,
+        }
+    }
+
+    /// [`Self::new`], at the level `config` names.
+    fn made(config: &EncoderConfig, runtime: Arc<dyn Runtime>) -> Result<Self, VtError> {
         let s = &config.settings;
         let codec = codec_of(s.profile);
         let signed = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
@@ -835,6 +841,9 @@ pub struct EncoderOffer {
 
 /// `kVTPropertyNotSupportedErr`: a property, or its value, the session does not take.
 const PROPERTY_NOT_SUPPORTED: i32 = -12900;
+
+/// `kVTParameterErr`: what the session is refused with for a level that its stream is past.
+const PARAMETER: i32 = -12902;
 
 /// The size the encoder's properties are asked at: one every hardware encoder takes.
 const ASK_SIZE: (i32, i32) = (1920, 1080);

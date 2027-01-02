@@ -467,6 +467,61 @@ serves can wait for one spare. On Windows, not measured by us, the change's
 author had the longest decode command of a page of clips go from 33.2 ms to
 1.9 ms on an RTX 5080.
 
+### On a full GPU
+
+CUDA and NVDEC take the GPU's own memory or answer `CUDA_ERROR_OUT_OF_MEMORY`.
+The Vulkan device beside them goes on in the host's memory where the GPU's is
+full, so an app in the guest can fill the GPU and run on, slower, while no
+decoder can be made. One failed picture ends VideoToolbox's HEVC session in an
+x86-64 guest: AppleGVA answers every later frame of it with
+`kVTVideoDecoderMalfunctionErr`. So a decoder, and CUDA's context as it opens
+again, are waited for (`crates/reims-vgpu-video/src/nvidia/room.rs`):
+
+1. The kept decoders on that GPU are destroyed.
+2. The graphics device gives back what it can do without: the surfaces' images
+   that no texture references, and what metal2vulkan's runtime was given back
+   and has yet to free (`GraphicsDecoder::gives_back_memory`). It is asked again
+   before each try, 10 ms apart at first and 160 ms at most.
+3. After 250 ms a decoder without its two spare surfaces is taken too. Its
+   pictures are the same; a decode then waits until an earlier picture has
+   landed where no surface is free. For a 4K 10-bit stream each surface is
+   24 MiB.
+4. After 2 s the picture fails. For the next 10 s such a request is not waited
+   for: memory is given back and it is asked for once more, without the spare
+   surfaces too. So a player that asks again at each picture doesn't hold up the
+   guest's other work at each.
+
+Its make is the one call that needs the wait: a decoder takes its memory as it
+is made, and none as its pictures decode, are mapped and land. One of a 4K
+10-bit HEVC stream, of 8 surfaces, took 263 MiB of an RTX 2080's, and the
+card's free memory stayed the same through the two streams of 8 pictures it
+then decoded (**measured**, with `cuMemGetInfo` on a card nothing else used).
+
+NVENC's calls that take memory wait the same way (`nvenc/in_room.rs`): a
+session's open, its configuration, its input and bitstream buffers, a
+registration or a mapping of the memory the GPU copies frames into, an input
+buffer's lock, a picture and new settings. Each try of a session is a whole new
+one, and a late session is destroyed before the one made in its place, so that
+its memory is there for it. NVENC gives the same answer,
+`NV_ENC_ERR_OUT_OF_MEMORY`, where the host has as many encode sessions as the
+driver allows, so a session waits for another's end too. Once the wait ran out:
+
+- A session not made fails its frame, and the next frame asks again.
+- New settings refused fail their frame, and the next frame makes a session of
+  them.
+- A registration or a mapping refused has the session's frames uploaded by the
+  CPU from there on, none lost.
+- A picture or a lock refused fails that frame.
+
+A frame that fails has no access unit, and the guest is told so. The memory the
+GPU copies frames into is the Vulkan device's own: where it, or CUDA's import of
+it, is refused, the frames are uploaded by the CPU, with no wait.
+
+Each wait is logged at `warn`, with the decoder's size, its surfaces' memory, or
+the session's, the GPU's free memory (`cuMemGetInfo`) and what the runtime
+holds. The tests refuse
+the memory themselves (`nvidia::refused`), as no test fills a GPU.
+
 ### Concealment
 
 A frame lost from an H.264 stream whose SPS allows no gap in
@@ -538,8 +593,10 @@ DPB names it follows NVIDIA's parser, measured on 2026-10-24:
 ## The encoder
 
 `NvencEncoder` (`src/nvidia/nvenc/encoder.rs`) is an NVENC session in NVENC's
-synchronous mode, the only one on Linux: raw 4:2:0 frames in, NV12 or P010,
-H.264 or HEVC access units out, each frame's before the next frame goes in.
+synchronous mode, the only one on Linux: raw frames in, 4:2:0 in NV12 or P010,
+and HEVC's 4:4:4, where NVENC takes it (`NV_ENC_CAPS_SUPPORT_YUV444_ENCODE`),
+in a plane each of luma, Cb and Cr; H.264 or HEVC access units out, each
+frame's before the next frame goes in.
 
 - **Pictures in and out.** Each frame is copied into the session's one NVENC
   input buffer (`encode`), or read where another API's GPU wrote it, in
@@ -550,6 +607,8 @@ H.264 or HEVC access units out, each frame's before the next frame goes in.
   session holds the import, and the import the exporter's buffer
   (`ImportedBuffer::holding`), until it is destroyed: a late session's once
   NVENC is done with it, however long ago its encoder went.
+  A 4:4:4 frame comes with its Cb and Cr interleaved, as macOS has them, and
+  the copy, or the other API's GPU, parts them.
   Each is encoded with `frameIdx` counting from 0 in submission order, and
   its one bitstream buffer is locked, and read, before the next. Nothing
   here has NVENC hold a frame back (no B pictures of its own, no lookahead),

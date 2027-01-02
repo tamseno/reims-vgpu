@@ -35,6 +35,7 @@ use crate::core::sync::Mutex;
 
 use crate::nvidia::cuda::Gpu;
 use crate::nvidia::error::Error;
+use crate::nvidia::room::{Room, made_in_room};
 
 /// Default linger for pre-Blackwell GPUs (compute capability < 10) where a retained primary CUDA
 /// context can hold memory clocks slightly below P0 under full 3D load: 5 minutes avoids repeated
@@ -84,6 +85,8 @@ struct Shared<T> {
     runtime: Arc<dyn Runtime>,
     open: Opens<T>,
     before_let_go: Empties<T>,
+    /// What gives some of the GPU's memory back where it is full.
+    room: Arc<Room>,
     state: Mutex<State<T>>,
     /// Rung as `state.gpu` changes, and as the owner goes.
     bell: Bell,
@@ -132,16 +135,26 @@ impl OnDemand<Gpu> {
                 .as_deref(),
         );
         let selector = crate::nvidia::cuda::GpuSelector::PciBusId(address);
+        let room = Arc::new(Room::default());
+        let (clock, full) = (Arc::clone(runtime), Arc::clone(&room));
         Self::of(
             gpu,
             runtime,
             linger,
-            Box::new(move || Gpu::open(&selector)),
+            Box::new(move || {
+                made_in_room(
+                    &*clock,
+                    Some(&full),
+                    || "CUDA's context",
+                    |_| Gpu::open(&selector),
+                )
+            }),
             Box::new(move |gpu| {
                 before_let_go(gpu);
                 crate::nvidia::zero_copy::drop_registrations(gpu);
                 crate::nvidia::nvdec::decoder::destroy_kept_on(gpu);
             }),
+            room,
         )
     }
 }
@@ -153,11 +166,13 @@ impl<T: Send + Sync + 'static> OnDemand<T> {
         linger: Duration,
         open: Opens<T>,
         before_let_go: Empties<T>,
+        room: Arc<Room>,
     ) -> Self {
         let shared = Arc::new(Shared {
             runtime: Arc::clone(runtime),
             open,
             before_let_go,
+            room,
             state: Mutex::new(State {
                 gpu: Held::Open(gpu),
                 linger,
@@ -192,10 +207,18 @@ impl<T: Send + Sync + 'static> OnDemand<T> {
         })
     }
 
+    /// Has `gives` asked, from any thread, each time the GPU has not the memory a decoder or its
+    /// context takes: it gives back what of the GPU's memory it can do without, and says what, for
+    /// the log (`crate::nvidia::room`).
+    pub fn give_back_by(&self, gives: impl Fn() -> String + Send + Sync + 'static) {
+        self.shared.room.give_back_by(Box::new(gives));
+    }
+
     /// Has the context stay open for `linger` after its last lease from now on, for a test.
     #[cfg(any(test, feature = "testkit"))]
     pub fn linger_for(&self, linger: Duration) {
         self.shared.state.lock().linger = linger;
+        self.shared.bell.ring();
     }
 
     /// Whether the context is open, or being opened or let go.
@@ -319,9 +342,13 @@ impl<T: Send + Sync + 'static> Shared<T> {
                     Some(until)
                 }
             };
-            let gone = || self.state.lock().gone.then_some(());
+            // Or had another time to linger (`OnDemand::linger_for`).
+            let gone = |until| {
+                let state = self.state.lock();
+                (state.gone || state.idle_since.saturating_add(state.linger) < until).then_some(())
+            };
             match until {
-                Some(until) => self.bell.wait_until(&*self.runtime, until, gone),
+                Some(until) => (self.bell).wait_until(&*self.runtime, until, || gone(until)),
                 None => self.bell.wait(&*self.runtime, || {
                     let state = self.state.lock();
                     (state.gone || !matches!(state.gpu, Held::Opening)).then_some(())
@@ -487,6 +514,14 @@ impl GpuSource {
         match self {
             Self::Held(gpu) => Ok(Arc::clone(gpu)),
             Self::Leased(lease) => lease.gpu(),
+        }
+    }
+
+    /// What gives some of the GPU's memory back where it is full: a leased one's.
+    pub(crate) fn room(&self) -> Option<&Room> {
+        match self {
+            Self::Held(_) => None,
+            Self::Leased(lease) => Some(&lease.shared.room),
         }
     }
 

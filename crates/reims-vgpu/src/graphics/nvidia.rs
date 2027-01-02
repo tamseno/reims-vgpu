@@ -149,8 +149,8 @@ use super::gather::{Gatherer, Planar, Ungathered, gather_pipeline, gathers};
 use super::video_blit::Unblitted;
 use super::video_host::{
     BackendError, CONVERTED_CODE, DecodeOutput, Extent, Failed, HostDecoder, HostEncodeSession,
-    HostPicture, HostVideoSession, Landing, OutputPlane, SourcePlane, h264_entry, hevc_entry,
-    once_a_device, picture_error, vp9_entry,
+    HostPicture, HostVideoSession, Landing, OutputPlane, PassedPicture, SourcePlane, h264_entry,
+    hevc_entry, once_a_device, picture_error, vp9_entry,
 };
 use super::video_pass::{Pipeline, exportable};
 use super::vt::surface_view;
@@ -266,6 +266,9 @@ struct NvidiaVideo<P: Platform> {
     /// The kernel that writes VideoToolbox's 4:4:4 pictures into their surfaces' two planes, for
     /// the device's decoders (module doc).
     gathers: Arc<Pipeline<P>>,
+    /// The kernel that writes a 4:4:4 frame into NVENC's input, for the device's encode sessions
+    /// (`encode`'s module doc).
+    splits: Arc<Pipeline<P>>,
 }
 
 impl<P: Platform> NvidiaVideo<P> {
@@ -393,6 +396,7 @@ impl<P: Platform> NvidiaVideo<P> {
             lands: OnceLock::new(),
             imports,
             gathers: gather_pipeline(device),
+            splits: encode::split_pipeline(device),
         })
     }
 }
@@ -441,7 +445,7 @@ impl<P: Platform> NvidiaVideo<P> {
     /// exportable buffers (`encode`'s module doc), or why it has none.
     fn filler(&self, gpu: &GpuSource) -> Result<encode::Filler<P>, String> {
         match self.imports() {
-            Some(_) => Ok(encode::Filler::new(&self.device, gpu, &self.runtime)),
+            Some(_) => Ok(encode::Filler::new(&self.splits, gpu, &self.runtime)),
             None => Err(NO_IMPORTS.to_owned()),
         }
     }
@@ -817,6 +821,12 @@ impl<P: Platform> GraphicsVideo<P> for Shared<P> {
         self.0.lands()
     }
 
+    /// For a decoder, or CUDA's context, that the GPU has no memory for (the NVIDIA crate's
+    /// `OnDemand::give_back_by`).
+    fn gives_back_memory(&self, gives: Box<dyn Fn() -> String + Send + Sync>) {
+        self.0.gpu.give_back_by(gives);
+    }
+
     /// NVDEC's decoders land in any memory: by the GPU, into its view registered with CUDA, or
     /// by the CPU.
     fn guest_decodes(&self) -> bool {
@@ -903,6 +913,28 @@ struct NvdecDecoder<P: Platform> {
     declined: Arc<AtomicBool>,
 }
 
+impl<P: Platform> NvdecDecoder<P> {
+    /// The picture of the access unit `au`, its decode handed to NVDEC.
+    fn picture(&mut self, au: &[u8]) -> Result<Option<AnnexBPicture>, BackendError> {
+        match self.decoder.decode(au) {
+            Ok(picture) => Ok(picture),
+            Err(error) if error.is_picture_error() => Err(picture_error(error)),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// A picture of an access unit decoded again, which lands nowhere. NVDEC decodes its pictures in
+/// order and read the access unit within the call, so nothing waits for it: its surface goes back
+/// to the decoder as it drops.
+struct NvdecPassed;
+
+impl PassedPicture for NvdecPassed {
+    fn wait(self: Box<Self>) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
 impl<P: Platform> HostDecoder<P> for NvdecDecoder<P> {
     fn parameter_sets(&mut self, sets: &[u8]) -> Result<(), BackendError> {
         Ok(self.decoder.parameter_sets(sets)?)
@@ -913,12 +945,7 @@ impl<P: Platform> HostDecoder<P> for NvdecDecoder<P> {
         au: &[u8],
         _output: &DecodeOutput<P>,
     ) -> Result<Option<Box<dyn HostPicture<P>>>, BackendError> {
-        let picture = match self.decoder.decode(au) {
-            Ok(picture) => picture,
-            Err(error) if error.is_picture_error() => return Err(picture_error(error)),
-            Err(error) => return Err(error.into()),
-        };
-        Ok(picture.map(|picture| {
+        Ok(self.picture(au)?.map(|picture| {
             Box::new(NvdecPicture {
                 picture,
                 gpu: self.gpu.clone(),
@@ -926,6 +953,20 @@ impl<P: Platform> HostDecoder<P> for NvdecDecoder<P> {
                 declined: Arc::clone(&self.declined),
             }) as Box<dyn HostPicture<P>>
         }))
+    }
+
+    fn passes(&self) -> bool {
+        true
+    }
+
+    /// No session on an NVIDIA GPU is saved: a VM that uses one is not suspended to disk.
+    fn saves(&self) -> bool {
+        false
+    }
+
+    fn pass(&mut self, au: &[u8]) -> Result<Option<Box<dyn PassedPicture>>, BackendError> {
+        let picture = self.picture(au)?;
+        Ok(picture.map(|_| Box::new(NvdecPassed) as Box<dyn PassedPicture>))
     }
 
     /// The GPU's context, opened on a thread as the session was made (module doc).

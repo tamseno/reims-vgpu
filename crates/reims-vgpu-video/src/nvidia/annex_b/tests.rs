@@ -3,6 +3,7 @@
 //! CUDA, as it reads back.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::codec::encode::Profile;
 use crate::core::device_memory::{DeviceMemory, HostView, MemoryIdentity, MemoryLife};
@@ -472,6 +473,40 @@ fn picture_md5s(decoder: &mut AnnexBDecoder, stream: &(Vec<u8>, Vec<Vec<u8>>)) -
     hashes
 }
 
+/// An H.264 stream that lost a picture on the host goes on right once its decoder is handed it
+/// again from its IDR picture on, each picture let go of as soon as its decode was sent, as
+/// reims-vgpu's sessions do after a picture the host failed: the pictures after it are those of the
+/// stream decoded whole.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_stream_handed_over_again_goes_on_as_if_it_had_lost_nothing() {
+    let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
+    let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
+    let params = EncodeParams {
+        width: 1920,
+        height: 1080,
+        coding_order: false,
+        ..params(Profile::H264High)
+    };
+    let (sets, units) = encoded(&gpu, &params, 32);
+    let whole = (sets.clone(), units.clone());
+    let want = picture_md5s(
+        &mut AnnexBDecoder::new(&gpu, AnnexBCodec::H264, &runtime),
+        &whole,
+    );
+    let mut decoder = AnnexBDecoder::new(&gpu, AnnexBCodec::H264, &runtime);
+    // The 21st picture never reached it.
+    let first = (sets.clone(), units[..20].to_vec());
+    assert_eq!(picture_md5s(&mut decoder, &first), want[..20]);
+    decoder.parameter_sets(&sets).expect("the parameter sets");
+    for (n, unit) in units[..=20].iter().enumerate() {
+        let picture = decoder.decode(unit);
+        drop(picture.unwrap_or_else(|error| panic!("picture {n} again: {error}")));
+    }
+    let rest = (sets, units[21..].to_vec());
+    assert_eq!(picture_md5s(&mut decoder, &rest), want[21..]);
+}
+
 /// A 400x258 H.264, HEVC Main and HEVC Main 10 stream, a movie's thumbnail's size, decodes on a
 /// kept 1920x1088 decoder of its codec and bit depth, taken rather than made, to the pictures it
 /// decodes to on a decoder made for it; and a 1920x1080 stream decodes on the same decoder after
@@ -723,6 +758,121 @@ fn a_kept_decoder_short_of_surfaces_is_given_more_and_decodes_as_one_made() {
     }
 }
 
+/// The pictures `units` decode to, each landed on another thread `lands_in` after its decode, as a
+/// session's landing threads do, its surface its own until then: hashed as they read back.
+fn landed_md5s(decoder: &mut AnnexBDecoder, units: &[Vec<u8>], lands_in: Duration) -> Vec<String> {
+    use reims_vgpu_video_conformance::md5::Md5;
+
+    std::thread::scope(|scope| {
+        let (lands, pictures) = std::sync::mpsc::channel::<AnnexBPicture>();
+        let landed = scope.spawn(move || {
+            let hashed = |picture: AnnexBPicture| {
+                std::thread::sleep(lands_in);
+                let (_, _, width, height) = picture.crop();
+                let read = picture.read_back((width, height)).expect("a read back");
+                let mut md5 = Md5::new();
+                for plane in read.planes() {
+                    md5.update(plane.bytes);
+                }
+                md5.hex()
+            };
+            pictures.into_iter().map(hashed).collect::<Vec<_>>()
+        });
+        for (n, unit) in units.iter().enumerate() {
+            let decoded = decoder.decode(unit);
+            let picture = decoded.unwrap_or_else(|error| panic!("unit {n}: {error}"));
+            lands.send(picture.expect("a picture")).expect("the thread");
+        }
+        drop(lands);
+        landed.join().expect("the landings")
+    })
+}
+
+/// A session on a GPU with no memory left for its decoder gets one all the same, and every
+/// picture: once the GPU's owner gave enough back, with every surface, else without the spare ones,
+/// its decodes waiting for the surfaces of pictures that have yet to land. So does one whose CUDA
+/// context finds the GPU full. The GPU's memory is refused by the test
+/// ([`crate::nvidia::refused`]), and is free.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_session_on_a_full_gpu_waits_for_its_decoder_and_loses_no_picture() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::nvidia::nvdec::decoder::{destroy_kept, kept_surfaces};
+    use crate::nvidia::{OnDemand, refused};
+
+    let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
+    let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
+    let on_demand = OnDemand::new(Arc::clone(&gpu), &runtime, |_| {});
+    let asked = Arc::new(AtomicU32::new(0));
+    let gives = Arc::clone(&asked);
+    on_demand.give_back_by(move || {
+        gives.fetch_add(1, Ordering::SeqCst);
+        "nothing of a test's".to_owned()
+    });
+    for (profile, codec) in [
+        (Profile::HevcMain10, AnnexBCodec::Hevc),
+        (Profile::H264High, AnnexBCodec::H264),
+    ] {
+        // Too large for a spare to be made ahead of it (`nvdec::decoder`'s `reserve`).
+        let params = EncodeParams {
+            width: 1920,
+            height: 1080,
+            coding_order: false,
+            ..params(profile)
+        };
+        let (sets, units) = encoded(&gpu, &params, 10);
+        let landed = |lands_in| {
+            let mut decoder = AnnexBDecoder::new(on_demand.lease(), codec, &runtime);
+            decoder.parameter_sets(&sets).expect("the parameter sets");
+            landed_md5s(&mut decoder, &units, lands_in)
+        };
+        let one_by_one = || {
+            let mut decoder = AnnexBDecoder::new(on_demand.lease(), codec, &runtime);
+            decoder.parameter_sets(&sets).expect("the parameter sets");
+            let each = units.iter().map(std::slice::from_ref);
+            each.flat_map(|unit| landed_md5s(&mut decoder, unit, Duration::ZERO))
+                .collect::<Vec<_>>()
+        };
+        destroy_kept();
+        let want = one_by_one();
+        let [all] = kept_surfaces()[..] else {
+            panic!("{profile:?}: one decoder kept")
+        };
+
+        destroy_kept();
+        asked.store(0, Ordering::SeqCst);
+        refused::DECODERS.store(3, Ordering::SeqCst);
+        assert_eq!(one_by_one(), want, "{profile:?}: refused three times");
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            3,
+            "{profile:?}: asked for more"
+        );
+        assert_eq!(kept_surfaces(), [all], "{profile:?}: every surface");
+
+        destroy_kept();
+        refused::MOST_SURFACES.store(all - 1, Ordering::SeqCst);
+        let few = landed(Duration::from_millis(10));
+        refused::MOST_SURFACES.store(0, Ordering::SeqCst);
+        assert_eq!(few, want, "{profile:?}: without the spare surfaces");
+        assert_eq!(
+            kept_surfaces(),
+            [all - 2],
+            "{profile:?}: the spare ones gone"
+        );
+    }
+    destroy_kept();
+    on_demand.linger_for(Duration::ZERO);
+    drop(on_demand.lease());
+    while on_demand.is_open() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    refused::CONTEXTS.store(3, Ordering::SeqCst);
+    on_demand.lease().gpu().expect("the context, opened again");
+    assert_eq!(refused::CONTEXTS.load(Ordering::SeqCst), 0);
+}
+
 /// A picture's copy holds the decoder's handle for each call alone, not while the GPU runs the
 /// copies: the next picture's decode reaches NVDEC while the picture before it is mapped and its
 /// copies run (NVIDIA's NVDEC programming guide 13.0, sections 4.2.4 and 4.4;
@@ -733,7 +883,6 @@ fn a_kept_decoder_short_of_surfaces_is_given_more_and_decodes_as_one_made() {
 #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
 fn a_decode_reaches_nvdec_while_the_picture_before_it_is_copied() {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use crate::nvidia::nvdec::decoder::tests::{COPIES_QUEUED, MAPPED};
 
@@ -932,6 +1081,8 @@ fn pictures_placed_in_one_stream_decode_as_in_their_own() {
         (Profile::HevcMain, 4, (640, 360)),
         (Profile::HevcMain, 7, (640, 360)),
         (Profile::HevcMain10, 4, (640, 360)),
+        (Profile::HevcMain444, 1, (640, 360)),
+        (Profile::HevcMain44410, 1, (640, 360)),
         // Where the GPU has two NVENCs, each codes a slice of such a picture.
         (Profile::HevcMain, 1, (3840, 2160)),
     ] {
@@ -972,6 +1123,7 @@ fn pictures_placed_in_one_stream_decode_as_in_their_own() {
                     .collect()
             };
             let mut decoder = AnnexBDecoder::new(&gpu, AnnexBCodec::Hevc, &runtime);
+            decoder.lands_range_extensions();
             let sets = DecoderConfiguration::parse(record).expect("a record");
             (decoder.parameter_sets(&annex_b(&sets.nal_units))).expect("the parameter sets");
             let picture = |sample: &Vec<u8>| {

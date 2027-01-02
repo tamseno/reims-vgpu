@@ -1,5 +1,5 @@
-//! An NVENC encode session: raw 4:2:0 frames in, H.264 or HEVC access
-//! units out, in decode order.
+//! An NVENC encode session: raw 4:2:0 frames in, or 4:4:4 ones of HEVC's
+//! range extensions, H.264 or HEVC access units out, in decode order.
 //!
 //! NVENC decides each picture's type (`enablePTD`), writes its own
 //! parameter sets and slice headers, and keeps its own references; this
@@ -59,12 +59,16 @@
 use std::sync::Arc;
 
 use super::ffi::{self, GUID, Zeroed};
+use super::in_room::{Asked, in_room};
 use super::{Buffer, PicturePlan, Session, Submission};
 use crate::codec::encode::gop::CodingOrder;
-use crate::codec::encode::{Codec, FrameRate, FrameType, Profile, RateControl, level_holds};
+use crate::codec::encode::{
+    Codec, FrameRate, FrameType, InputFormat, Profile, RateControl, level_holds,
+};
 use crate::nvidia::cuda::Gpu;
 use crate::nvidia::error::Error;
 use crate::nvidia::external::ImportedBuffer;
+use crate::nvidia::on_demand::GpuSource;
 
 /// NVENC's GUID of `codec`.
 fn codec_guid(codec: Codec) -> GUID {
@@ -83,6 +87,7 @@ fn profile_guid(profile: Profile) -> Option<GUID> {
         Profile::H264High => ffi::NV_ENC_H264_PROFILE_HIGH_GUID,
         Profile::HevcMain => ffi::NV_ENC_HEVC_PROFILE_MAIN_GUID,
         Profile::HevcMain10 => ffi::NV_ENC_HEVC_PROFILE_MAIN10_GUID,
+        Profile::HevcMain444 | Profile::HevcMain44410 => ffi::NV_ENC_HEVC_PROFILE_FREXT_GUID,
         Profile::HevcMain42210 => return None,
     })
 }
@@ -96,10 +101,11 @@ fn has_b_pictures(profile: Profile) -> bool {
 
 /// The format of an input frame of `profile`.
 fn buffer_format(profile: Profile) -> ffi::NV_ENC_BUFFER_FORMAT {
-    if profile.bit_depth() > 8 {
-        ffi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT
-    } else {
-        ffi::NV_ENC_BUFFER_FORMAT_NV12
+    match profile.input_format() {
+        InputFormat::Nv24 => ffi::NV_ENC_BUFFER_FORMAT_YUV444,
+        InputFormat::P410 => ffi::NV_ENC_BUFFER_FORMAT_YUV444_10BIT,
+        _ if profile.bit_depth() > 8 => ffi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+        _ => ffi::NV_ENC_BUFFER_FORMAT_NV12,
     }
 }
 
@@ -212,8 +218,9 @@ pub struct Packet {
     pub average_qp: u32,
 }
 
-/// One raw frame: a luma plane and an interleaved chroma plane half as
-/// tall, at the profile's bit depth (16-bit samples, high bits, for 10).
+/// One raw frame: a luma plane and an interleaved chroma plane, half as
+/// tall in 4:2:0, or as tall with rows twice as long in 4:4:4, at the
+/// profile's bit depth (16-bit samples, high bits, for 10).
 #[derive(Clone, Copy, Debug)]
 pub struct RawFrame<'a> {
     /// The luma plane and its bytes per row.
@@ -229,8 +236,9 @@ pub struct RawFrame<'a> {
 
 /// One raw frame in device memory another API's GPU wrote, imported on the
 /// encoder's GPU ([`NvencEncoder::encode_device`]): its luma's rows from
-/// the import's first byte, `pitch` apart, then its chroma's rows, half as
-/// many (rounded up), at the same pitch, at the profile's bit depth.
+/// the import's first byte, `pitch` apart, then its chroma's at the same
+/// pitch, half as many (rounded up) in 4:2:0, or in 4:4:4 as many of Cb and
+/// then of Cr, at the profile's bit depth.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceFrame<'a> {
     /// The memory the frame lies in.
@@ -367,20 +375,25 @@ impl Interactive {
 }
 
 impl NvencEncoder {
-    /// Opens a session on `gpu` and configures it for `params`.
-    pub fn new(gpu: Arc<Gpu>, params: &EncodeParams) -> Result<Self, Error> {
-        Self::open(gpu, params, false, false)
+    /// Opens a session on `gpu` and configures it for `params`. Where the GPU has no memory for it,
+    /// it is asked again for a while, each try a session of its own, before the error
+    /// ([`in_room`]).
+    pub fn new(gpu: impl Into<GpuSource>, params: &EncodeParams) -> Result<Self, Error> {
+        Self::open(&gpu.into(), params, false, false)
     }
 
     /// H.264 in display order with explicit reference decisions. An enhancement
     /// picture uses the last reference and does not enter the reference chain.
-    pub fn new_interactive(gpu: Arc<Gpu>, params: &EncodeParams) -> Result<Self, Error> {
+    pub fn new_interactive(
+        gpu: impl Into<GpuSource>,
+        params: &EncodeParams,
+    ) -> Result<Self, Error> {
         if params.profile.codec() == Codec::Hevc || params.coding_order {
             return Err(Error::Unsupported(
                 "interactive H.264 requires display order".into(),
             ));
         }
-        Self::open(gpu, params, false, true)
+        Self::open(&gpu.into(), params, false, true)
     }
 
     /// Select whether subsequent P pictures can be omitted by the decoder.
@@ -392,17 +405,34 @@ impl NvencEncoder {
 
     /// [`Self::new`] of a session that codes frames in place (module doc),
     /// with a state buffer. `Err` where NVENC refuses the state buffer.
-    pub fn new_in_place(gpu: Arc<Gpu>, params: &EncodeParams) -> Result<Self, Error> {
-        Self::open(gpu, params, true, false)
+    pub fn new_in_place(gpu: impl Into<GpuSource>, params: &EncodeParams) -> Result<Self, Error> {
+        Self::open(&gpu.into(), params, true, false)
     }
 
     fn open(
-        gpu: Arc<Gpu>,
+        source: &GpuSource,
         params: &EncodeParams,
         holds: bool,
         interactive: bool,
     ) -> Result<Self, Error> {
-        let mut session = Session::open(gpu)?;
+        let gpu = source.gpu()?;
+        let what = format!(
+            "{:?} session at {}x{}",
+            params.profile, params.width, params.height
+        );
+        in_room(source, &gpu, &what, |asked| {
+            Self::try_open((source, &gpu, asked), params, holds, interactive)
+        })
+    }
+
+    /// One try of [`Self::open`].
+    fn try_open(
+        (source, gpu, asked): (&GpuSource, &Arc<Gpu>, &Asked),
+        params: &EncodeParams,
+        holds: bool,
+        interactive: bool,
+    ) -> Result<Self, Error> {
+        let mut session = Session::open(source, gpu, asked)?;
         let codec = codec_guid(params.profile.codec());
         let profile = check_params(&session, params, codec)?;
         let preset = preset_guid(params.preset)?;
@@ -437,10 +467,10 @@ impl NvencEncoder {
         init.maxEncodeHeight = params.height;
         init.tuningInfo = tuning;
         init.numStateBuffers = u32::from(holds);
-        session.initialize(init, config)?;
+        session.initialize(init, config, asked)?;
         let format = buffer_format(params.profile);
-        let input = session.create_input(params.width, params.height, format)?;
-        let output = session.create_bitstream()?;
+        let input = session.create_input(params.width, params.height, format, asked)?;
+        let output = session.create_bitstream(asked)?;
         let sequence_parameters = session.sequence_parameters(SEQUENCE_PARAMETERS_BYTES)?;
         Ok(Self {
             params: params.clone(),
@@ -466,7 +496,8 @@ impl NvencEncoder {
     /// deadline (`crate::nvidia::wait`) and NVENC still has it. Once NVENC
     /// is done with it, another session is made in its place, of the same
     /// parameters as changed since, whose first frame is an IDR picture; one
-    /// not made is made at the next call.
+    /// not made is made at the next call. The late one is let go of first, so
+    /// that a full GPU has its memory for the new one.
     pub fn renew(&mut self) -> Result<(), Error> {
         let Err(stalled) = self.session.check_not_stalled() else {
             return Ok(());
@@ -474,8 +505,14 @@ impl NvencEncoder {
         if !self.session.late_work_done() {
             return Err(stalled);
         }
-        let gpu = Arc::clone(&self.session.gpu);
-        let mut made = Self::open(gpu, &self.params, self.holds, self.interactive.is_some())?;
+        self.session.let_go();
+        let source = self.session.source.clone();
+        let mut made = Self::open(
+            &source,
+            &self.params,
+            self.holds,
+            self.interactive.is_some(),
+        )?;
         made.set_disposable(self.interactive.as_ref().is_some_and(|i| i.disposable));
         *self = made;
         Ok(())
@@ -638,8 +675,13 @@ impl NvencEncoder {
             ));
         }
         let rows = self.rows();
+        let chroma_rows = if self.params.profile.input_format().is_444() {
+            2 * rows
+        } else {
+            rows.div_ceil(2)
+        };
         let wide = usize::try_from(pitch).unwrap_or(0);
-        let needed = wide.checked_mul(rows + rows.div_ceil(2));
+        let needed = wide.checked_mul(rows + chroma_rows);
         if pitch % 4 != 0 || wide < self.row_bytes() || needed.is_none_or(|n| n > import.length()) {
             return Err(Error::Unsupported(format!(
                 "device memory of {} bytes for {}x{} frames at a pitch of {pitch}",
@@ -842,17 +884,46 @@ fn listed(session: &Session, codec: GUID, profile: Profile) -> Result<Option<GUI
     Ok(profile_guid(profile).filter(|guid| listed.contains(guid)))
 }
 
+/// What `profile` takes that the caps of `codec` say NVENC does not encode,
+/// if anything.
+fn lacking(
+    session: &Session,
+    codec: GUID,
+    profile: Profile,
+) -> Result<Option<&'static str>, Error> {
+    for (takes, cap, what) in [
+        (
+            profile.bit_depth() > 8,
+            ffi::caps::SUPPORT_10BIT_ENCODE,
+            "10 bits",
+        ),
+        (
+            profile.input_format().is_444(),
+            ffi::caps::SUPPORT_YUV444_ENCODE,
+            "4:4:4",
+        ),
+    ] {
+        if takes && session.capability(codec, cap)? == 0 {
+            return Ok(Some(what));
+        }
+    }
+    Ok(None)
+}
+
 /// The profiles NVENC on `gpu` encodes, as its session lists them: each
-/// codec's profile GUIDs, with 10 bits only where the codec's caps say so.
-pub fn encode_profiles(gpu: Arc<Gpu>) -> Result<Vec<EncodeProfileSupport>, Error> {
-    const ALL: [Profile; 5] = [
+/// codec's profile GUIDs, with 10 bits and 4:4:4 only where the codec's caps
+/// say so.
+pub fn encode_profiles(gpu: impl Into<GpuSource>) -> Result<Vec<EncodeProfileSupport>, Error> {
+    const ALL: [Profile; 7] = [
         Profile::H264ConstrainedBaseline,
         Profile::H264Main,
         Profile::H264High,
         Profile::HevcMain,
         Profile::HevcMain10,
+        Profile::HevcMain444,
+        Profile::HevcMain44410,
     ];
-    let session = Session::open(gpu)?;
+    let session = Session::to_ask(&gpu.into())?;
     let codecs = session.codec_guids()?;
     let mut supported = Vec::new();
     for profile in ALL {
@@ -863,7 +934,7 @@ pub fn encode_profiles(gpu: Arc<Gpu>) -> Result<Vec<EncodeProfileSupport>, Error
         let cap = |capability| -> Result<u32, Error> {
             Ok(u32::try_from(session.capability(codec, capability)?).unwrap_or(0))
         };
-        if profile.bit_depth() > 8 && cap(ffi::caps::SUPPORT_10BIT_ENCODE)? == 0 {
+        if lacking(&session, codec, profile)?.is_some() {
             continue;
         }
         // The modes' own values, bits past CONSTQP's 0, ORed.
@@ -893,7 +964,7 @@ pub fn encode_profiles(gpu: Arc<Gpu>) -> Result<Vec<EncodeProfileSupport>, Error
 /// place at another QP, and a frame after it. `Err`, with why, where it does
 /// not.
 pub fn codes_in_place(
-    gpu: Arc<Gpu>,
+    gpu: impl Into<GpuSource>,
     profile: Profile,
     width: u32,
     height: u32,
@@ -980,10 +1051,8 @@ fn check_params(session: &Session, params: &EncodeParams, codec: GUID) -> Result
             params.profile, params.width, params.height
         )));
     }
-    if params.profile.bit_depth() > 8 && cap(ffi::caps::SUPPORT_10BIT_ENCODE)? == 0 {
-        return Err(Error::Unsupported(
-            "NVENC does not encode 10 bits".to_owned(),
-        ));
+    if let Some(what) = lacking(session, codec, params.profile)? {
+        return Err(Error::Unsupported(format!("NVENC does not encode {what}")));
     }
     if params.cabac == Some(true) && cap(ffi::caps::SUPPORT_CABAC)? == 0 {
         return Err(Error::Unsupported("NVENC has no CABAC".to_owned()));
@@ -1110,7 +1179,8 @@ fn configure(config: &mut ffi::NV_ENC_CONFIG, params: &EncodeParams, bidirection
         hevc.tier = 0;
         hevc.idrPeriod = gop;
         hevc.flags = ffi::bits::hevc::repeatSPSPPS.put(hevc.flags, 1);
-        hevc.flags = ffi::bits::hevc::chromaFormatIDC.put(hevc.flags, 1);
+        let chroma_format_idc = params.profile.chroma_format_idc().into();
+        hevc.flags = ffi::bits::hevc::chromaFormatIDC.put(hevc.flags, chroma_format_idc);
         hevc.useBFramesAsRef = ffi::NV_ENC_BFRAME_REF_MODE_DISABLED;
         if params.one_reference {
             hevc.numRefL0 = 1; // NV_ENC_NUM_REF_FRAMES_1
@@ -1267,7 +1337,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn baseline_is_cavlc_and_hevc_main_10_is_ten_bits() {
+    fn baseline_is_cavlc_and_hevcs_depth_and_chroma_are_its_profiles() {
         let mut config = ffi::NV_ENC_CONFIG::zeroed();
         let mut baseline = params(Profile::H264ConstrainedBaseline);
         baseline.cabac = Some(true);
@@ -1278,12 +1348,19 @@ pub(crate) mod tests {
             h264.entropyCodingMode,
             ffi::NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC
         );
-        let mut config = ffi::NV_ENC_CONFIG::zeroed();
-        configure(&mut config, &params(Profile::HevcMain10), false);
-        // SAFETY: an HEVC config was made.
-        let hevc = unsafe { config.encodeCodecConfig.hevcConfig };
-        assert_eq!(hevc.outputBitDepth, ffi::NV_ENC_BIT_DEPTH_10);
-        assert_eq!(hevc.flags & ffi::bits::hevc::chromaFormatIDC.mask(), 1 << 9);
+        for (profile, depth, chroma_format_idc) in [
+            (Profile::HevcMain10, ffi::NV_ENC_BIT_DEPTH_10, 1),
+            (Profile::HevcMain444, ffi::NV_ENC_BIT_DEPTH_8, 3),
+            (Profile::HevcMain44410, ffi::NV_ENC_BIT_DEPTH_10, 3),
+        ] {
+            let mut config = ffi::NV_ENC_CONFIG::zeroed();
+            configure(&mut config, &params(profile), false);
+            // SAFETY: an HEVC config was made.
+            let hevc = unsafe { config.encodeCodecConfig.hevcConfig };
+            assert_eq!((hevc.inputBitDepth, hevc.outputBitDepth), (depth, depth));
+            let chroma = hevc.flags & ffi::bits::hevc::chromaFormatIDC.mask();
+            assert_eq!(chroma, chroma_format_idc << 9, "{profile:?}");
+        }
     }
 
     /// NVENC's rate control of each of the encoders': QPs held to 51, a rate
